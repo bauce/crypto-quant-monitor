@@ -1054,22 +1054,26 @@ if (riskToggleBtn) {
   });
 }
 
+function collectRiskPayload() {
+  return {
+    enabled: document.getElementById("risk-enabled").checked,
+    max_daily_loss_pct: Number(document.getElementById("risk-max-daily").value) || 3.0,
+    max_total_dd_pct: Number(document.getElementById("risk-max-dd").value) || 10.0,
+    auto_pause_on_trip: document.getElementById("risk-auto-pause").checked,
+    webhook_url: document.getElementById("risk-webhook-url").value.trim(),
+    webhook_type: document.getElementById("risk-webhook-type").value || "auto",
+    telegram_chat_id: document.getElementById("risk-tg-chat-id").value.trim(),
+    notify_trades: document.getElementById("risk-notify-trades").checked,
+    notify_alerts: true,
+  };
+}
+
 const riskForm = document.getElementById("risk-form");
 if (riskForm) {
   riskForm.addEventListener("submit", async (e) => {
     e.preventDefault();
     const fb = document.getElementById("risk-feedback");
-    const payload = {
-      enabled: document.getElementById("risk-enabled").checked,
-      max_daily_loss_pct: Number(document.getElementById("risk-max-daily").value) || 3.0,
-      max_total_dd_pct: Number(document.getElementById("risk-max-dd").value) || 10.0,
-      auto_pause_on_trip: document.getElementById("risk-auto-pause").checked,
-      webhook_url: document.getElementById("risk-webhook-url").value.trim(),
-      webhook_type: document.getElementById("risk-webhook-type").value || "auto",
-      telegram_chat_id: document.getElementById("risk-tg-chat-id").value.trim(),
-      notify_trades: document.getElementById("risk-notify-trades").checked,
-      notify_alerts: true,
-    };
+    const payload = collectRiskPayload();
     const resp = await fetch("/api/risk", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1085,7 +1089,12 @@ const testWebhookBtn = document.getElementById("btn-test-webhook");
 if (testWebhookBtn) {
   testWebhookBtn.addEventListener("click", async () => {
     const fb = document.getElementById("risk-feedback");
-    if (fb) fb.textContent = "正在发送测试通知...";
+    if (fb) fb.textContent = "正在自动保存并发送测试通知...";
+    await fetch("/api/risk", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(collectRiskPayload()),
+    });
     const resp = await fetch("/api/notifications/test", { method: "POST" });
     const data = await resp.json();
     if (fb) fb.textContent = data.ok ? `✅ 推送成功 (${data.detail})` : `❌ 推送失败: ${data.detail}`;

@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime
 from typing import Literal
@@ -194,6 +197,8 @@ class AccountRiskGuard:
 class WebhookNotifier:
     """Multi-platform non-blocking Webhook notifier (Feishu / DingTalk / WeCom / Telegram)."""
 
+    _TG_TOKEN_RE = re.compile(r"^\d{5,}:[A-Za-z0-9_-]{20,}$")
+
     def __init__(self, proxy: str | None = None) -> None:
         self._proxy = proxy.strip() if proxy and proxy.strip() else None
         self._lock = threading.Lock()
@@ -203,18 +208,55 @@ class WebhookNotifier:
         with self._lock:
             self._proxy = proxy.strip() if proxy and proxy.strip() else None
 
-    @staticmethod
-    def detect_webhook_type(url: str) -> str:
-        low = url.lower()
+    @classmethod
+    def detect_webhook_type(cls, url: str) -> str:
+        clean = url.strip()
+        low = clean.lower()
         if "feishu.cn" in low or "larksuite.com" in low:
             return "feishu"
         if "dingtalk.com" in low:
             return "dingtalk"
         if "qyapi.weixin.qq.com" in low:
             return "wecom"
-        if "api.telegram.org" in low:
+        if "api.telegram.org" in low or cls._TG_TOKEN_RE.match(clean):
             return "telegram"
         return "generic"
+
+    @classmethod
+    def normalize_url(cls, url: str, webhook_type: str = "auto") -> tuple[str, str]:
+        """Normalize user-entered Webhook URLs (e.g. bare Telegram token or /getUpdates)."""
+        clean = url.strip()
+        kind = cls.detect_webhook_type(clean) if webhook_type == "auto" else webhook_type
+        if not clean:
+            return "", kind
+
+        is_tg = (
+            kind == "telegram"
+            or "api.telegram.org" in clean.lower()
+            or bool(cls._TG_TOKEN_RE.match(clean))
+        )
+        if is_tg:
+            if cls._TG_TOKEN_RE.match(clean):
+                return f"https://api.telegram.org/bot{clean}/sendMessage", "telegram"
+            if clean.startswith(("http://", "https://")):
+                parsed = urllib.parse.urlsplit(clean)
+                m = re.match(r"^(/bot[^/]+)(?:/(.*))?$", parsed.path)
+                if m:
+                    bot_prefix = m.group(1)
+                    method = (m.group(2) or "").strip("/")
+                    if method.lower() != "sendmessage":
+                        rebuilt = urllib.parse.urlunsplit(
+                            (
+                                parsed.scheme,
+                                parsed.netloc,
+                                f"{bot_prefix}/sendMessage",
+                                parsed.query,
+                                parsed.fragment,
+                            )
+                        )
+                        return rebuilt, "telegram"
+            return clean, "telegram"
+        return clean, kind
 
     @classmethod
     def build_payload(
@@ -243,6 +285,7 @@ class WebhookNotifier:
         self,
         url: str,
         payload: dict[str, object],
+        kind: str = "generic",
         timeout: float = 5.0,
     ) -> tuple[bool, str]:
         clean_url = url.strip()
@@ -266,7 +309,69 @@ class WebhookNotifier:
                 opener = urllib.request.build_opener()
             with opener.open(req, timeout=timeout) as resp:
                 code = int(getattr(resp, "status", 200) or 200)
-                return (200 <= code < 300), f"HTTP {code}"
+                if not (200 <= code < 300):
+                    return False, f"HTTP {code}"
+                raw_body = ""
+                if hasattr(resp, "read"):
+                    raw_body = resp.read(4096).decode("utf-8", errors="replace").strip()
+
+                low_head = raw_body[:200].lower()
+                if "<!doctype" in low_head or "<html" in low_head:
+                    return (
+                        False,
+                        "目标地址返回了网页而非 Webhook API，请检查 URL"
+                        "（Telegram 请填 Bot Token 或 "
+                        "https://api.telegram.org/bot<TOKEN>/sendMessage）",
+                    )
+
+                if raw_body.startswith("{"):
+                    try:
+                        parsed = json.loads(raw_body)
+                    except ValueError:
+                        parsed = None
+                    if isinstance(parsed, dict):
+                        if kind == "telegram":
+                            if parsed.get("ok") is not True:
+                                desc = parsed.get("description") or raw_body[:160]
+                                return False, f"Telegram 报错: {desc}"
+                            res_obj = parsed.get("result")
+                            if not isinstance(res_obj, dict) or "message_id" not in res_obj:
+                                return (
+                                    False,
+                                    "Telegram 接口返回成功但未发出消息"
+                                    "（请检查 URL 是否为 /sendMessage）",
+                                )
+                            return True, f"HTTP {code} · message_id={res_obj['message_id']}"
+                        if kind in ("dingtalk", "wecom") and int(parsed.get("errcode") or 0) != 0:
+                            return False, f"接口报错({parsed['errcode']}): {parsed.get('errmsg')}"
+                        if (
+                            kind == "feishu"
+                            and int(parsed.get("code") or parsed.get("StatusCode") or 0) != 0
+                        ):
+                            err_m = parsed.get("msg") or parsed.get("StatusMessage")
+                            return False, f"飞书报错: {err_m}"
+
+                return True, f"HTTP {code}"
+        except urllib.error.HTTPError as exc:
+            err_desc = ""
+            try:
+                err_raw = exc.read(1024).decode("utf-8", errors="replace").strip()
+                err_json = json.loads(err_raw) if err_raw.startswith("{") else None
+                if isinstance(err_json, dict):
+                    err_desc = str(
+                        err_json.get("description")
+                        or err_json.get("errmsg")
+                        or err_json.get("msg")
+                        or err_json.get("detail")
+                        or ""
+                    )
+            except Exception:  # noqa: BLE001
+                err_desc = ""
+            hint = ""
+            if kind == "telegram" and "chat not found" in err_desc.lower():
+                hint = "（请确认已先在 Telegram 给机器人发送 /start 且 Chat ID 正确）"
+            msg = f"HTTP {exc.code} · {err_desc}{hint}" if err_desc else f"HTTP {exc.code}"
+            return False, msg
         except Exception as exc:  # noqa: BLE001
             return False, str(exc)
 
@@ -279,8 +384,14 @@ class WebhookNotifier:
         level: str = "INFO",
         min_interval_sec: float = 5.0,
     ) -> bool:
-        url = config.webhook_url.strip()
-        if not url:
+        norm_url, kind = self.normalize_url(config.webhook_url, config.webhook_type)
+        if not norm_url:
+            return False
+        if (
+            kind == "telegram"
+            and not config.telegram_chat_id.strip()
+            and "chat_id=" not in norm_url
+        ):
             return False
         now = time.monotonic()
         with self._lock:
@@ -293,11 +404,14 @@ class WebhookNotifier:
             title=title,
             message=message,
             level=level,
-            webhook_url=url,
-            webhook_type=config.webhook_type,
+            webhook_url=norm_url,
+            webhook_type=kind,
             chat_id=config.telegram_chat_id,
         )
         threading.Thread(
-            target=self.send_sync, args=(url, payload), name="quant-webhook", daemon=True
+            target=self.send_sync,
+            args=(norm_url, payload, kind),
+            name="quant-webhook",
+            daemon=True,
         ).start()
         return True

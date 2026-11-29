@@ -939,17 +939,24 @@ class DashboardState:
 
     def send_test_notification(self) -> tuple[bool, str]:
         cfg = self._risk_guard.config
-        if not cfg.webhook_url.strip():
-            return False, "请先填写并保存 Webhook URL"
+        norm_url, kind = self._notifier.normalize_url(cfg.webhook_url, cfg.webhook_type)
+        if not norm_url:
+            return False, "请先填写并保存 Webhook URL（Telegram 可直接填 Bot Token）"
+        if kind == "telegram" and not cfg.telegram_chat_id.strip() and "chat_id=" not in norm_url:
+            return (
+                False,
+                "Telegram 必须填写 Chat ID（请先在 Telegram 给你的机器人发 /start，"
+                "再向 @userinfobot 获取数字 ID）",
+            )
         payload = self._notifier.build_payload(
             title="Quant Monitor 推送测试",
             message="Webhook 通知通道配置成功，7×24 风控与交易通知已就绪。",
             level="INFO",
-            webhook_url=cfg.webhook_url,
-            webhook_type=cfg.webhook_type,
+            webhook_url=norm_url,
+            webhook_type=kind,
             chat_id=cfg.telegram_chat_id,
         )
-        return self._notifier.send_sync(cfg.webhook_url, payload)
+        return self._notifier.send_sync(norm_url, payload, kind=kind)
 
     def get_equity_history(self, range_key: HistoryRange = "24h") -> list[EquityPoint]:
         if self._history_store is None:

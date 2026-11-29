@@ -1408,3 +1408,93 @@ def test_sqlite_history_store_persists_equity_and_strategy_attribution(tmp_path:
     assert client.post("/api/reset").status_code == 200
     assert client.get("/api/analytics/strategies?days=30").json() == []
     assert isinstance(HistoryStore(db_file), HistoryStore)
+
+
+def test_telegram_webhook_normalization_and_body_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import urllib.request
+
+    # 1. URL normalization for bare token, /getUpdates, and missing method
+    u1, k1 = WebhookNotifier.normalize_url("123456:ABCdefGHIjklMNOpqrstUVWxyz12345")
+    assert u1 == "https://api.telegram.org/bot123456:ABCdefGHIjklMNOpqrstUVWxyz12345/sendMessage"
+    assert k1 == "telegram"
+
+    u2, k2 = WebhookNotifier.normalize_url("https://api.telegram.org/bot12345:XYZ/getUpdates")
+    assert u2 == "https://api.telegram.org/bot12345:XYZ/sendMessage"
+    assert k2 == "telegram"
+
+    u3, k3 = WebhookNotifier.normalize_url("https://api.telegram.org/bot12345:XYZ")
+    assert u3 == "https://api.telegram.org/bot12345:XYZ/sendMessage"
+    assert k3 == "telegram"
+
+    # 2. Missing chat_id is caught cleanly before making any request
+    state = _demo_state()
+    state.update_risk_config(
+        RiskConfig(
+            webhook_url="123456:ABCdefGHIjklMNOpqrstUVWxyz12345",
+            telegram_chat_id="",
+        )
+    )
+    ok_no_chat, msg_no_chat = state.send_test_notification()
+    assert ok_no_chat is False
+    assert "Chat ID" in msg_no_chat
+
+    # 3. Response body validation against false HTTP 200 success pages
+    class _FakeResp:
+        def __init__(self, status: int, body: str) -> None:
+            self.status = status
+            self._body = body.encode("utf-8")
+
+        def read(self, _n: int = -1) -> bytes:
+            return self._body
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            pass
+
+    class _FakeOpener:
+        def __init__(self, status: int, body: str) -> None:
+            self._resp = _FakeResp(status, body)
+
+        def open(self, _req: object, timeout: float = 5.0) -> _FakeResp:
+            return self._resp
+
+    notifier = WebhookNotifier()
+    monkeypatch.setattr(
+        urllib.request,
+        "build_opener",
+        lambda *_a: _FakeOpener(200, "<!DOCTYPE html><html><body>Telegram</body></html>"),
+    )
+    ok_html, msg_html = notifier.send_sync(u1, {"text": "hi", "chat_id": "1"}, kind="telegram")
+    assert ok_html is False
+    assert "网页" in msg_html
+
+    monkeypatch.setattr(
+        urllib.request,
+        "build_opener",
+        lambda *_a: _FakeOpener(200, '{"ok": false, "description": "Bad Request: chat not found"}'),
+    )
+    ok_err, msg_err = notifier.send_sync(u1, {"text": "hi", "chat_id": "1"}, kind="telegram")
+    assert ok_err is False
+    assert "chat not found" in msg_err
+
+    monkeypatch.setattr(
+        urllib.request,
+        "build_opener",
+        lambda *_a: _FakeOpener(200, '{"ok": true, "result": []}'),
+    )
+    ok_list, msg_list = notifier.send_sync(u1, {"text": "hi", "chat_id": "1"}, kind="telegram")
+    assert ok_list is False
+    assert "未发出消息" in msg_list
+
+    monkeypatch.setattr(
+        urllib.request,
+        "build_opener",
+        lambda *_a: _FakeOpener(200, '{"ok": true, "result": {"message_id": 42}}'),
+    )
+    ok_real, msg_real = notifier.send_sync(u1, {"text": "hi", "chat_id": "1"}, kind="telegram")
+    assert ok_real is True
+    assert "message_id=42" in msg_real

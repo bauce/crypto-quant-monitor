@@ -108,7 +108,7 @@
       <div class="card-header">
         <div>
           <h2>账户级风控熔断与 Webhook 手机通知</h2>
-          <p class="hint">触发单日亏损或总回撤上限时自动熔断并停止新开仓；支持飞书 / 钉钉 / 企业微信 / Telegram 机器人推送（自动识别）。</p>
+          <p class="hint">触发单日亏损或总回撤上限时自动熔断并停止新开仓；支持飞书 / 钉钉 / 企业微信 / Telegram 机器人推送。Telegram 可直接填 Bot Token 或 https://api.telegram.org/bot&lt;TOKEN&gt;/sendMessage（需先给 Bot 发 /start）。</p>
         </div>
         <div class="btn-group">
           <span id="risk-status-badge" class="tag up">风控正常</span>
@@ -126,8 +126,8 @@
           <input id="risk-max-dd" type="number" step="0.5" min="1.0" max="80" value="10.0" />
         </label>
         <label class="field">
-          <span>Webhook 推送地址</span>
-          <input id="risk-webhook-url" type="text" placeholder="飞书/钉钉/企微/Telegram Webhook URL" autocomplete="off" />
+          <span>Webhook 推送地址 / TG Token</span>
+          <input id="risk-webhook-url" type="text" placeholder="可直接填 Bot Token 或 Webhook URL" autocomplete="off" />
         </label>
         <label class="field">
           <span>推送平台</span>
@@ -416,6 +416,6 @@
   </nav>
 
   <div id="log-tooltip" class="log-tooltip hidden"></div>
-  <script src="/static/app.js?v=14"></script>
+  <script src="/static/app.js?v=15"></script>
 </body>
 </html>

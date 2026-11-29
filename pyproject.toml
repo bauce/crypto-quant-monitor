@@ -14,7 +14,8 @@ dependencies = [
     "pydantic>=2.9.0",
     "scipy>=1.14.0",
     "statsmodels>=0.14.0",
-    "uvicorn>=0.32.0",
+    "uvicorn[standard]>=0.32.0",
+    "websockets>=13.0",
 ]
 
 [dependency-groups]
