@@ -8,6 +8,8 @@ let latestStrategies = [];
 let latestMarkets = [];
 let latestLogs = [];
 let tooltipPinned = false;
+let activeMobileView = "overview";
+let strategyFilter = "all";
 
 function escHtml(val) {
   return String(val ?? "")
@@ -198,11 +200,11 @@ function renderSnapshot(data) {
 
       return `
       <tr>
-        <td><strong>${b.asset}</strong></td>
-        <td class="num ${freeCls}">${fmtCoinQty(b.free, b.asset)}</td>
-        <td class="num">${posCell}</td>
-        <td class="num">${fmtUsd(b.usd_value)} <span class="unit">USDT</span></td>
-        <td class="num ${upnlCls}">${fmtSigned(upnl)} <span class="unit">USDT</span></td>
+        <td class="card-primary" data-label="币种"><strong>${b.asset}</strong></td>
+        <td class="num card-accent ${freeCls}" data-label="账户可用">${fmtCoinQty(b.free, b.asset)}</td>
+        <td class="num card-span2" data-label="策略持仓 / 冻结">${posCell}</td>
+        <td class="num" data-label="折合估值">${fmtUsd(b.usd_value)} <span class="unit">USDT</span></td>
+        <td class="num ${upnlCls}" data-label="策略浮盈">${fmtSigned(upnl)} <span class="unit">USDT</span></td>
       </tr>`;
     })
     .join("");
@@ -224,14 +226,14 @@ function renderSnapshot(data) {
           const coin = String(p.symbol).split("/")[0];
           return `
           <tr>
-            <td><strong>${p.symbol}</strong></td>
-            <td><span class="${isLong ? "side-buy" : "side-sell"}">${isLong ? "做多 LONG" : "做空 SHORT"}</span> <span class="tag">${p.leverage}x</span></td>
-            <td class="num">${fmtCoinQty(p.contracts, coin)}</td>
-            <td class="num">${fmtUsd(p.entry_price)} <span class="unit">USDT</span></td>
-            <td class="num">${fmtUsd(p.mark_price)} <span class="unit">USDT</span></td>
-            <td class="num">${p.liquidation_price > 0 ? `${fmtUsd(p.liquidation_price)} <span class="unit">USDT</span>` : "--"}</td>
-            <td class="num">${fmtUsd(p.margin_usdt)} <span class="unit">USDT</span></td>
-            <td class="num ${pnlCls}">${fmtSigned(p.unrealized_pnl)} <span class="unit">USDT</span></td>
+            <td class="card-primary" data-label="合约标的"><strong>${p.symbol}</strong></td>
+            <td data-label="方向 / 杠杆"><span class="${isLong ? "side-buy" : "side-sell"}">${isLong ? "做多 LONG" : "做空 SHORT"}</span> <span class="tag">${p.leverage}x</span></td>
+            <td class="num" data-label="持仓数量">${fmtCoinQty(p.contracts, coin)}</td>
+            <td class="num" data-label="开仓均价">${fmtUsd(p.entry_price)} <span class="unit">USDT</span></td>
+            <td class="num" data-label="标记价">${fmtUsd(p.mark_price)} <span class="unit">USDT</span></td>
+            <td class="num" data-label="强平价">${p.liquidation_price > 0 ? `${fmtUsd(p.liquidation_price)} <span class="unit">USDT</span>` : "--"}</td>
+            <td class="num" data-label="保证金">${fmtUsd(p.margin_usdt)} <span class="unit">USDT</span></td>
+            <td class="num card-accent ${pnlCls}" data-label="未实现盈亏">${fmtSigned(p.unrealized_pnl)} <span class="unit">USDT</span></td>
           </tr>`;
         })
         .join("");
@@ -254,13 +256,13 @@ function renderSnapshot(data) {
         const isBuy = o.side === "BUY";
         return `
         <tr>
-          <td class="mono">${o.timestamp}</td>
-          <td><strong>${o.symbol}</strong></td>
-          <td><span class="${isBuy ? "side-buy" : "side-sell"}">${o.side}</span> <span class="tag">${o.order_type}</span></td>
-          <td class="num">${fmtUsd(o.price)} <span class="unit">USDT</span></td>
-          <td class="num">${fmtCoinQty(o.amount, coin)} / ${fmtCoinQty(o.remaining, coin)}</td>
-          <td class="num"><span class="tag">${o.status}</span></td>
-          <td class="num"><button class="btn btn-outline btn-sm" onclick="cancelOrder('${o.order_id}', '${o.symbol}')">撤单</button></td>
+          <td class="mono card-accent" data-label="时间">${o.timestamp}</td>
+          <td class="card-primary" data-label="标的"><strong>${o.symbol}</strong></td>
+          <td data-label="方向 / 类型"><span class="${isBuy ? "side-buy" : "side-sell"}">${o.side}</span> <span class="tag">${o.order_type}</span></td>
+          <td class="num" data-label="委托价">${fmtUsd(o.price)} <span class="unit">USDT</span></td>
+          <td class="num" data-label="委托 / 剩余">${fmtCoinQty(o.amount, coin)} / ${fmtCoinQty(o.remaining, coin)}</td>
+          <td class="num" data-label="状态"><span class="tag">${o.status}</span></td>
+          <td class="num card-span2" data-label="操作"><button class="btn btn-outline btn-sm" onclick="cancelOrder('${o.order_id}', '${o.symbol}')">撤单</button></td>
         </tr>`;
       })
       .join("");
@@ -284,15 +286,15 @@ function renderSnapshot(data) {
         m.whale_tone === "bull" ? "sig-bull" : m.whale_tone === "bear" ? "sig-bear" : "sig-neutral";
       return `
       <tr>
-        <td><strong>${m.symbol}</strong></td>
-        <td class="num">$${m.price.toLocaleString("en-US", { maximumFractionDigits: 4 })}</td>
-        <td class="num ${cls}">${fmtSigned(m.change_24h_pct, "%")}</td>
-        <td class="num">${m.high_24h} / ${m.low_24h}</td>
-        <td class="num">${fmtVolume(m.quote_volume_24h)}</td>
-        <td class="num ${m.funding_rate_pct >= 0 ? "up" : "down"}">${fmtSigned(m.funding_rate_pct, "%")}</td>
-        <td class="num"><span class="sig-pill ${sigToneCls}" title="${escHtml(m.tech_detail)}" onclick="showSignalTooltip(event, ${idx}, 'tech')">${escHtml(m.tech_signal || "预热中")}</span></td>
-        <td class="num"><span class="sig-pill ${whaleToneCls}" title="${escHtml(m.whale_detail)}" onclick="showSignalTooltip(event, ${idx}, 'whale')">${escHtml(m.whale_signal || "分析中")}</span></td>
-        <td class="num">${renderSparkline(m.sparkline, m.change_24h_pct >= 0)}</td>
+        <td class="card-primary" data-label="交易对"><strong>${m.symbol}</strong></td>
+        <td class="num card-accent" data-label="最新价">$${m.price.toLocaleString("en-US", { maximumFractionDigits: 4 })}</td>
+        <td class="num ${cls}" data-label="24h 涨跌幅">${fmtSigned(m.change_24h_pct, "%")}</td>
+        <td class="num" data-label="24h 最高 / 最低">${m.high_24h} / ${m.low_24h}</td>
+        <td class="num" data-label="24h 成交额">${fmtVolume(m.quote_volume_24h)}</td>
+        <td class="num ${m.funding_rate_pct >= 0 ? "up" : "down"}" data-label="资金费率">${fmtSigned(m.funding_rate_pct, "%")}</td>
+        <td class="num" data-label="技术信号"><span class="sig-pill ${sigToneCls}" title="${escHtml(m.tech_detail)}" onclick="showSignalTooltip(event, ${idx}, 'tech')">${escHtml(m.tech_signal || "预热中")}</span></td>
+        <td class="num" data-label="主力流向"><span class="sig-pill ${whaleToneCls}" title="${escHtml(m.whale_detail)}" onclick="showSignalTooltip(event, ${idx}, 'whale')">${escHtml(m.whale_signal || "分析中")}</span></td>
+        <td class="num card-span2 card-spark" data-label="实时走势">${renderSparkline(m.sparkline, m.change_24h_pct >= 0)}</td>
       </tr>`;
     })
     .join("");
@@ -321,25 +323,89 @@ function renderSnapshot(data) {
     latestStrategyMaxPct[s.id] = Math.max(0, Math.min(100, Math.round(100 - otherRunningPct)));
   }
 
+  updateStrategyFilterCounts();
   if (!isEditingAlloc) {
-    const stratList = document.getElementById("strategies-list");
-    stratList.innerHTML = data.strategies
-      .map((s) => {
-        const running = s.status === "running";
-        const pnlCls = s.pnl >= 0 ? "up" : "down";
-        const pct = Math.min(100, Math.max(0, Number(s.allocation_pct || 0)));
-        const maxPct = latestStrategyMaxPct[s.id] ?? 100;
-        const maxUsd = Math.round(availCap * (maxPct / 100));
-        const cap = Number(s.allocated_capital || 0);
-        const lockAttr = running ? "disabled" : "";
-        const lockTitle = running
-          ? "策略运行中，分配资金已冻结；点击「暂停平仓」后可调整"
-          : `可自由拖动至最高 ${maxPct}%（超出部分自动扣减其他已暂停策略配资）`;
-        const tierBadge =
-          s.tier === "aggressive"
-            ? `<span class="tag-aggressive">🔥 激进追击</span>`
-            : `<span class="tag">稳健</span>`;
+    renderStrategyCards();
+  }
+
+  // Execution logs
+  latestLogs = data.logs || [];
+  const logsBody = document.getElementById("logs-body");
+  if (latestLogs.length === 0) {
+    logsBody.innerHTML = `<tr><td colspan="7" style="text-align:center;color:#94a3b8;padding:24px 0;">当前暂无成交记录，启动策略并在满足共振条件后将自动出手...</td></tr>`;
+  } else {
+    logsBody.innerHTML = latestLogs
+      .map((l, idx) => {
+        const baseCoin = String(l.symbol || "").split("/")[0] || "";
+        const hasPnl = l.realized_pnl !== null && l.realized_pnl !== undefined;
+        const pnlHtml = hasPnl
+          ? `<span class="${l.realized_pnl >= 0 ? "up" : "down"}">${fmtSigned(l.realized_pnl)} <span class="unit">USDT</span></span>`
+          : `<span class="muted-zero">开仓</span>`;
         return `
+      <tr class="log-row" onmouseenter="showLogTooltip(event, ${idx})" onmousemove="moveLogTooltip(event)" onmouseleave="hideLogTooltip()" onclick="toggleLogTooltip(event, ${idx})">
+        <td class="mono" data-label="成交时间">${l.timestamp}</td>
+        <td class="card-span2" data-label="所属策略">${escHtml(l.strategy_name)}</td>
+        <td class="card-primary" data-label="标的 / 方向"><strong>${l.symbol}</strong> <span class="${l.side === "BUY" ? "side-buy" : "side-sell"}">${l.side}</span></td>
+        <td class="num" data-label="成交价">${Number(l.price).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 4 })} <span class="unit">USDT</span></td>
+        <td class="num" data-label="成交数量">${fmtCoinQty(l.qty, baseCoin)}</td>
+        <td class="num card-accent" data-label="本笔盈亏">${pnlHtml}</td>
+        <td class="num" data-label="执行状态"><span class="tag">${l.status === "FILLED" ? "TESTNET成交" : "实时跟单"}</span></td>
+      </tr>`;
+      })
+      .join("");
+  }
+}
+
+function updateStrategyFilterCounts() {
+  const allCount = latestStrategies.length;
+  const runCount = latestStrategies.filter((s) => s.status === "running").length;
+  const pauseCount = allCount - runCount;
+  const bar = document.getElementById("strategy-filter-bar");
+  if (!bar) return;
+  const labels = {
+    all: `全部 (${allCount})`,
+    running: `运行中 (${runCount})`,
+    paused: `已暂停 (${pauseCount})`,
+  };
+  for (const btn of bar.querySelectorAll(".filter-pill")) {
+    const f = btn.dataset.filter || "all";
+    btn.textContent = labels[f] || f;
+    btn.classList.toggle("active", f === strategyFilter);
+  }
+}
+
+function renderStrategyCards() {
+  const stratList = document.getElementById("strategies-list");
+  if (!stratList) return;
+  const availCap = latestAvailableCapital;
+  const filtered = latestStrategies.filter((s) => {
+    if (strategyFilter === "running") return s.status === "running";
+    if (strategyFilter === "paused") return s.status === "paused";
+    return true;
+  });
+
+  if (filtered.length === 0) {
+    stratList.innerHTML = `<div class="meta-text" style="text-align:center;padding:24px 12px;">当前暂无${strategyFilter === "running" ? "运行中" : "已暂停"}策略，可点击上方「一键全开」或切换「全部」筛选查看。</div>`;
+    return;
+  }
+
+  stratList.innerHTML = filtered
+    .map((s) => {
+      const running = s.status === "running";
+      const pnlCls = s.pnl >= 0 ? "up" : "down";
+      const pct = Math.min(100, Math.max(0, Number(s.allocation_pct || 0)));
+      const maxPct = latestStrategyMaxPct[s.id] ?? 100;
+      const maxUsd = Math.round(availCap * (maxPct / 100));
+      const cap = Number(s.allocated_capital || 0);
+      const lockAttr = running ? "disabled" : "";
+      const lockTitle = running
+        ? "策略运行中，分配资金已冻结；点击「暂停平仓」后可调整"
+        : `可自由拖动至最高 ${maxPct}%（超出部分自动扣减其他已暂停策略配资）`;
+      const tierBadge =
+        s.tier === "aggressive"
+          ? `<span class="tag-aggressive">🔥 激进追击</span>`
+          : `<span class="tag">稳健</span>`;
+      return `
       <div class="strategy-item">
         <div class="strategy-top">
           <div class="strategy-title">
@@ -394,36 +460,32 @@ function renderSnapshot(data) {
         <div class="strategy-pos">持仓: ${s.position_summary}</div>
         <div class="strategy-signal">${s.signal_summary}</div>
       </div>`;
-      })
-      .join("");
-  }
+    })
+    .join("");
+}
 
-  // Execution logs
-  latestLogs = data.logs || [];
-  const logsBody = document.getElementById("logs-body");
-  if (latestLogs.length === 0) {
-    logsBody.innerHTML = `<tr><td colspan="7" style="text-align:center;color:#94a3b8;padding:24px 0;">策略正在过滤散户噪音并扫描主力资金流向，满足共振条件后将自动出手...</td></tr>`;
-  } else {
-    logsBody.innerHTML = latestLogs
-      .map((l, idx) => {
-        const baseCoin = String(l.symbol || "").split("/")[0] || "";
-        const hasPnl = l.realized_pnl !== null && l.realized_pnl !== undefined;
-        const pnlHtml = hasPnl
-          ? `<span class="${l.realized_pnl >= 0 ? "up" : "down"}">${fmtSigned(l.realized_pnl)} <span class="unit">USDT</span></span>`
-          : `<span class="muted-zero">开仓</span>`;
-        return `
-      <tr class="log-row" onmouseenter="showLogTooltip(event, ${idx})" onmousemove="moveLogTooltip(event)" onmouseleave="hideLogTooltip()" onclick="toggleLogTooltip(event, ${idx})">
-        <td class="mono">${l.timestamp}</td>
-        <td>${l.strategy_name}</td>
-        <td><strong>${l.symbol}</strong> <span class="${l.side === "BUY" ? "side-buy" : "side-sell"}">${l.side}</span></td>
-        <td class="num">${Number(l.price).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 4 })} <span class="unit">USDT</span></td>
-        <td class="num">${fmtCoinQty(l.qty, baseCoin)}</td>
-        <td class="num">${pnlHtml}</td>
-        <td class="num"><span class="tag">${l.status === "FILLED" ? "TESTNET成交" : "实时跟单"}</span></td>
-      </tr>`;
-      })
-      .join("");
+function setMobileView(view) {
+  activeMobileView = view || "overview";
+  document.body.dataset.activeView = activeMobileView;
+  const nav = document.getElementById("mobile-nav");
+  if (nav) {
+    for (const btn of nav.querySelectorAll(".mobile-nav-btn")) {
+      const selected = btn.dataset.view === activeMobileView;
+      if (selected) {
+        btn.setAttribute("aria-current", "page");
+      } else {
+        btn.removeAttribute("aria-current");
+      }
+    }
   }
+  closeTooltip();
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+function setStrategyFilter(filter) {
+  strategyFilter = filter || "all";
+  updateStrategyFilterCounts();
+  renderStrategyCards();
 }
 
 async function fetchSnapshot() {
@@ -674,11 +736,16 @@ window.showSignalTooltip = showSignalTooltip;
 window.moveLogTooltip = moveLogTooltip;
 window.hideLogTooltip = hideLogTooltip;
 window.closeTooltip = closeTooltip;
+window.setMobileView = setMobileView;
+window.setStrategyFilter = setStrategyFilter;
 
 document.getElementById("btn-toggle-api").addEventListener("click", () => {
   const panel = document.getElementById("api-panel");
   const hidden = panel.classList.toggle("hidden");
   document.getElementById("btn-toggle-api").textContent = hidden ? "API 配置" : "收起配置";
+  if (!hidden) {
+    panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
 });
 
 document.getElementById("btn-refresh").addEventListener("click", () => {
@@ -755,5 +822,6 @@ document.getElementById("btn-disconnect").addEventListener("click", async () => 
   await fetchSnapshot();
 });
 
+document.body.dataset.activeView = activeMobileView;
 fetchSnapshot();
 pollTimer = setInterval(fetchSnapshot, POLL_INTERVAL_MS);

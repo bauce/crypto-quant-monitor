@@ -244,10 +244,22 @@ def test_futures_mode_fetches_positions_and_reports_leverage() -> None:
     assert pos.leverage == 5
 
 
+def test_default_initialization_starts_all_strategies_paused() -> None:
+    state = _demo_state()
+    assert len(state._engine.strategies) == 10
+    assert all(s.status == "paused" for s in state._engine.strategies)
+    assert state._engine.total_strategy_pnl == 0.0
+    assert state._engine.logs == []
+
+
 def test_strategy_allocation_slider_and_amount() -> None:
     state = _demo_state()
     client = TestClient(create_app(state))
     avail = state.current_available_capital()
+
+    # Explicitly start futures-pro-v4 (50%) and whale-flow-pro (25%) for this lock/rebalance test
+    assert client.post("/api/strategies/futures-pro-v4/toggle").json()["status"] == "running"
+    assert client.post("/api/strategies/whale-flow-pro/toggle").json()["status"] == "running"
 
     # Running strategy (whale-flow-pro) is frozen and MUST reject allocation edits with HTTP 409
     r_locked = client.post(
@@ -310,10 +322,9 @@ def test_futures_pro_live_engine_rebalances_and_closes_multi_coin_legs() -> None
     prices = {sym: 100.0 for sym in DEFAULT_SYMBOLS}
     chgs = {sym: 0.5 for sym in DEFAULT_SYMBOLS}
 
-    # Pause other strategies so only futures-pro-v4 trades
+    # Enable only futures-pro-v4 for this multi-coin test
     for s in state._engine.strategies:
-        if s.id != "futures-pro-v4":
-            s.status = "paused"
+        s.status = "running" if s.id == "futures-pro-v4" else "paused"
 
     targets = {"BTC/USDT": -0.40, "ARB/USDT": 0.35}
     state._engine.on_market_tick(prices, chgs, futures_pro_targets=targets)
@@ -356,8 +367,9 @@ def test_runtime_state_persists_and_recovers_across_restart(tmp_path: Path) -> N
         auto_load_saved=False,
     )
     client1 = TestClient(create_app(s1))
-    # Enable grid-eth and update leader-rotation allocation (auto-reclaimed from paused strategies)
+    # Enable grid-eth & futures-pro-v4, and update leader-rotation allocation
     assert client1.post("/api/strategies/grid-eth/toggle").status_code == 200
+    assert client1.post("/api/strategies/futures-pro-v4/toggle").status_code == 200
     assert client1.post(
         "/api/strategies/leader-rotation/allocation", json={"allocation_pct": 15.0}
     ).status_code == 200
@@ -449,8 +461,8 @@ def test_whale_flow_strategy_follows_smart_money_and_filters_noise() -> None:
     state._engine.leverage = 3
     prices = {sym: 100.0 for sym in DEFAULT_SYMBOLS}
     chgs = {sym: 1.0 for sym in DEFAULT_SYMBOLS}
-    # Pause futures-pro-v4 so only whale-flow-pro trades
-    state._engine.toggle_strategy("futures-pro-v4", prices)
+    # Enable only whale-flow-pro for this smart-money test
+    state._engine.toggle_strategy("whale-flow-pro", prices)
 
     # Seed an uptrend on SOL/USDT so EMA7 > EMA25 trend filter is aligned bullishly
     for i in range(15):
@@ -557,8 +569,7 @@ def test_futures_pro_allows_small_initial_entry_weights_with_rebalance_hysteresi
     prices = {sym: 100.0 for sym in DEFAULT_SYMBOLS}
     chgs = {sym: 0.0 for sym in DEFAULT_SYMBOLS}
     for s in state._engine.strategies:
-        if s.id != "futures-pro-v4":
-            s.status = "paused"
+        s.status = "running" if s.id == "futures-pro-v4" else "paused"
 
     # Initial -0.07x weight (>= 0.05 threshold, < 0.08 hysteresis) must still enter
     state._engine.on_market_tick(prices, chgs, futures_pro_targets={"BTC/USDT": -0.07})
@@ -577,8 +588,8 @@ def test_sync_capital_pool_resyncs_flat_running_but_freezes_active_positions() -
     state = _demo_state()
     prices = {sym: 100.0 for sym in DEFAULT_SYMBOLS}
     chgs = {sym: 0.0 for sym in DEFAULT_SYMBOLS}
-    # Pause whale-flow-pro, keep futures-pro-v4 running with no position first
-    state._engine.toggle_strategy("whale-flow-pro", prices)
+    # Start futures-pro-v4 running with no position first (others remain paused)
+    state._engine.toggle_strategy("futures-pro-v4", prices)
     state._engine.sync_capital_pool(4000.0)
 
     pro = next(s for s in state._engine.strategies if s.id == "futures-pro-v4")
