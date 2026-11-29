@@ -179,6 +179,10 @@ class RuntimeStrategy:
     grid_last_slot: int = -1
     # Multi-asset portfolio legs for FuturesPro: symbol -> (signed_qty, entry_price)
     pro_legs: dict[str, tuple[float, float]] = field(default_factory=dict)
+    # Cross-asset funding carry tracking
+    last_funding_bucket: int = 0
+    entry_funding_bucket: int = 0
+    funding_income_total: float = 0.0
 
     @property
     def total_pnl(self) -> float:
@@ -201,6 +205,8 @@ class LiveStrategyEngine:
         self._lock = threading.Lock()
         self.testnet_order_enabled: bool = True
         self.use_maker_orders: bool = True
+        self.hard_stop_enabled: bool = True
+        self.order_qty_scale: float = 0.1
         self.market_type: Literal["spot", "future"] = "spot"
         self.leverage: int = 1
         self._fee_rate: float = 0.0005  # 0.05% Binance USDT-M VIP0 taker fee
@@ -327,10 +333,10 @@ class LiveStrategyEngine:
             ),
             RuntimeStrategy(
                 id="funding-btc",
-                name="BTC 期现资金费率套利",
-                strategy_type="Funding Arb",
+                name="💰 跨币高费率资金费套利",
+                strategy_type="Cross-Coin Funding Carry",
                 tier="neutral",
-                symbol="BTC/USDT",
+                symbol="ALL-18 高费率永续",
                 status="paused",
                 allocated_capital=200.0,
                 allocation_pct=2.0,
@@ -365,6 +371,8 @@ class LiveStrategyEngine:
                         # Close open position(s) cleanly at current market price when pausing
                         if s.pro_legs:
                             self._close_all_pro_legs_locked(s, prices, None, False)
+                        elif s.id == "funding-btc" and s.pos_side != 0:
+                            self._close_funding_carry_locked(s, prices, None, False)
                         elif s.pos_side != 0 and s.pos_symbol and s.pos_symbol in prices:
                             self._close_position_locked(s, prices[s.pos_symbol], None, False)
                         s.status = "paused"
@@ -382,6 +390,8 @@ class LiveStrategyEngine:
                 if not running:
                     if s.pro_legs:
                         self._close_all_pro_legs_locked(s, prices, None, False)
+                    elif s.id == "funding-btc" and s.pos_side != 0:
+                        self._close_funding_carry_locked(s, prices, None, False)
                     elif s.pos_side != 0 and s.pos_symbol and s.pos_symbol in prices:
                         self._close_position_locked(s, prices[s.pos_symbol], None, False)
                 s.status = "running" if running else "paused"
@@ -393,6 +403,8 @@ class LiveStrategyEngine:
                 if not running:
                     if s.pro_legs:
                         self._close_all_pro_legs_locked(s, prices, None, False)
+                    elif s.id == "funding-btc" and s.pos_side != 0:
+                        self._close_funding_carry_locked(s, prices, None, False)
                     elif s.pos_side != 0 and s.pos_symbol and s.pos_symbol in prices:
                         self._close_position_locked(s, prices[s.pos_symbol], None, False)
                 s.status = "running" if running else "paused"
@@ -499,6 +511,7 @@ class LiveStrategyEngine:
         whale_signals: dict[str, WhaleSignal] | None = None,
         exchange: ccxt.Exchange | None = None,
         is_sandbox: bool = False,
+        funding_bucket: int | None = None,
     ) -> None:
         """Ingest latest 1s market prices, update all live signals, and execute active trades."""
         with self._lock:
@@ -559,12 +572,13 @@ class LiveStrategyEngine:
                 elif s.id == "pairs-eth-btc":
                     self._eval_pairs(s, prices, exchange, can_send_testnet_order)
                 elif s.id == "funding-btc":
-                    btc_p = prices.get("BTC/USDT", 0.0)
-                    fr_pct = (funding_rates_pct or {}).get("BTC/USDT", 0.01)
-                    ann_fr = fr_pct * 3.0 * 365.0
-                    s.signal_summary = (
-                        f"BTC 实时 ${btc_p:,.2f} · 真实资金费率 {fr_pct:+.4f}%/8h "
-                        f"(折合年化 {ann_fr:+.2f}%) · Delta 中性套利"
+                    self._eval_funding_carry(
+                        s,
+                        prices,
+                        funding_rates_pct or {},
+                        exchange,
+                        can_send_testnet_order,
+                        funding_bucket=funding_bucket,
                     )
                 # Refresh summary immediately if this tick opened/closed a trade
                 self._sync_position_summary(s, prices)
@@ -586,6 +600,17 @@ class LiveStrategyEngine:
             extra = f" 等{len(parts)}币" if len(parts) > 4 else ""
             s.position_summary = (
                 f"{' · '.join(parts[:4])}{extra} (总浮盈 {total_upnl:+.2f} USDT)"
+            )
+            return
+
+        if s.id == "funding-btc" and s.pos_side != 0 and s.pos_symbol:
+            cur_p = prices.get(s.pos_symbol, s.entry_price)
+            notional = s.pos_qty * cur_p
+            coin = s.pos_symbol.split("/")[0]
+            s.unrealized_pnl = 0.0
+            s.position_summary = (
+                f"Delta中性套利: 多现货/空永续 {coin} (${notional:,.0f}) · "
+                f"累计收息 {s.funding_income_total:+.2f} USDT"
             )
             return
 
@@ -724,6 +749,8 @@ class LiveStrategyEngine:
             rebalanced = True
 
             eff_lev = self.leverage if self.market_type == "future" else 1
+            is_flat_after = abs(new_qty) * exec_p < 5.0
+            hard_sl = 0.08 if (self.hard_stop_enabled and not is_flat_after) else 0.0
             status = self._dispatch_testnet_order(
                 exchange,
                 send_order,
@@ -734,6 +761,9 @@ class LiveStrategyEngine:
                 eff_lev,
                 order_style=order_style,
                 ref_price=cur_p,
+                stop_loss_pct=hard_sl,
+                cancel_stop_orders=is_flat_after,
+                order_qty_scale=self.order_qty_scale,
             )
             self._logs.appendleft(
                 LiveLogRecord(
@@ -784,7 +814,15 @@ class LiveStrategyEngine:
             s.trades_count += 1
             eff_lev = self.leverage if self.market_type == "future" else 1
             status = self._dispatch_testnet_order(
-                exchange, send_order, sym, side_str, abs(signed_qty), self.market_type, eff_lev
+                exchange,
+                send_order,
+                sym,
+                side_str,
+                abs(signed_qty),
+                self.market_type,
+                eff_lev,
+                cancel_stop_orders=True,
+                order_qty_scale=self.order_qty_scale,
             )
             self._logs.appendleft(
                 LiveLogRecord(
@@ -829,6 +867,9 @@ class LiveStrategyEngine:
                         "realized_pnl": s.realized_pnl,
                         "fees_paid": s.fees_paid,
                         "trades_count": s.trades_count,
+                        "last_funding_bucket": s.last_funding_bucket,
+                        "entry_funding_bucket": s.entry_funding_bucket,
+                        "funding_income_total": s.funding_income_total,
                         "pro_legs": {
                             sym: [float(qty), float(ep)]
                             for sym, (qty, ep) in s.pro_legs.items()
@@ -859,6 +900,7 @@ class LiveStrategyEngine:
             return {
                 "testnet_order_enabled": self.testnet_order_enabled,
                 "use_maker_orders": self.use_maker_orders,
+                "hard_stop_enabled": self.hard_stop_enabled,
                 "strategies": strategies_data,
                 "logs": logs_data,
             }
@@ -870,6 +912,8 @@ class LiveStrategyEngine:
                 self.testnet_order_enabled = bool(payload["testnet_order_enabled"])
             if "use_maker_orders" in payload:
                 self.use_maker_orders = bool(payload["use_maker_orders"])
+            if "hard_stop_enabled" in payload:
+                self.hard_stop_enabled = bool(payload["hard_stop_enabled"])
 
             by_id = {s.id: s for s in self._strategies}
             saved_strats = payload.get("strategies")
@@ -896,6 +940,9 @@ class LiveStrategyEngine:
                     s.realized_pnl = float(item.get("realized_pnl") or 0.0)
                     s.fees_paid = float(item.get("fees_paid") or 0.0)
                     s.trades_count = int(item.get("trades_count") or 0)
+                    s.last_funding_bucket = int(item.get("last_funding_bucket") or 0)
+                    s.entry_funding_bucket = int(item.get("entry_funding_bucket") or 0)
+                    s.funding_income_total = float(item.get("funding_income_total") or 0.0)
                     raw_legs = item.get("pro_legs")
                     s.pro_legs = {}
                     if isinstance(raw_legs, dict):
@@ -1409,6 +1456,281 @@ class LiveStrategyEngine:
         elif s.pos_side < 0 and (z <= 0.2 or z >= 3.8):
             self._close_position_locked(s, prices["ETH/USDT"], exchange, send_order)
 
+    def _eval_funding_carry(
+        self,
+        s: RuntimeStrategy,
+        prices: dict[str, float],
+        funding_rates_pct: dict[str, float],
+        exchange: ccxt.Exchange | None,
+        send_order: bool,
+        funding_bucket: int | None = None,
+    ) -> None:
+        """Scan all universe coins for highest positive 8h funding rate carry."""
+        ranked = sorted(
+            ((sym, float(funding_rates_pct.get(sym, 0.0))) for sym in self._symbols),
+            key=lambda item: item[1],
+            reverse=True,
+        )
+        if not ranked:
+            s.signal_summary = "正在扫描 18 币永续 8h 资金费率矩阵..."
+            return
+
+        top3 = [
+            f"{sym.split('/')[0]}({r:+.3f}%·年化{r * 1095:.0f}%)" for sym, r in ranked[:3]
+        ]
+        s.signal_summary = f"Top3: {' | '.join(top3)} (入场门槛 ≥+0.020%/8h)"
+
+        if s.status != "running" or s.allocated_capital <= 0:
+            return
+
+        bucket = funding_bucket if funding_bucket is not None else int(time.time() // 28800)
+        best_sym, best_rate = ranked[0]
+
+        if s.pos_side != 0 and s.pos_symbol:
+            cur_sym = s.pos_symbol
+            cur_p = prices.get(cur_sym, s.entry_price)
+            cur_rate = float(funding_rates_pct.get(cur_sym, 0.0))
+
+            if s.last_funding_bucket > 0 and bucket > s.last_funding_bucket and cur_p > 0:
+                periods = min(3, bucket - s.last_funding_bucket)
+                carry_usd = (s.pos_qty * cur_p) * (cur_rate / 100.0) * periods
+                s.realized_pnl += carry_usd
+                s.funding_income_total += carry_usd
+                s.last_funding_bucket = bucket
+
+            low_rate = cur_rate < 0.005
+            can_rotate = (
+                best_sym != cur_sym
+                and (best_rate - cur_rate) >= 0.015
+                and bucket > s.entry_funding_bucket
+            )
+            if low_rate or can_rotate:
+                self._close_funding_carry_locked(s, prices, exchange, send_order)
+                if can_rotate and best_rate >= 0.020 and prices.get(best_sym, 0.0) > 0:
+                    self._open_funding_carry_locked(
+                        s, best_sym, prices[best_sym], bucket, exchange, send_order
+                    )
+        else:
+            if best_rate >= 0.020 and prices.get(best_sym, 0.0) > 0:
+                self._open_funding_carry_locked(
+                    s, best_sym, prices[best_sym], bucket, exchange, send_order
+                )
+
+    def _open_funding_carry_locked(
+        self,
+        s: RuntimeStrategy,
+        symbol: str,
+        price: float,
+        bucket: int,
+        exchange: ccxt.Exchange | None,
+        send_order: bool,
+    ) -> None:
+        if price <= 0:
+            return
+        notional = s.allocated_capital * 0.90
+        slip_bps = 0.5
+        slip_ratio = slip_bps / 10_000.0
+        exec_p = price * (1.0 - slip_ratio)
+        qty = notional / exec_p
+        fee_rate = 0.0004  # 2-leg Maker entry (spot 0.02% + perp 0.02%)
+        fee = notional * fee_rate
+        now = time.monotonic()
+
+        s.pos_symbol = symbol
+        s.pos_side = -1
+        s.pos_qty = qty
+        s.entry_price = exec_p
+        s.peak_price = exec_p
+        s.unrealized_pnl = 0.0
+        s.fees_paid += fee
+        s.trades_count += 1
+        s.last_trade_mono = now
+        s.entry_mono = now
+        s.last_funding_bucket = bucket
+        s.entry_funding_bucket = bucket
+
+        status = self._dispatch_testnet_order(
+            exchange,
+            send_order,
+            symbol,
+            "SELL",
+            qty,
+            self.market_type,
+            1,
+            order_style="maker_post_only",
+            ref_price=price,
+            order_qty_scale=self.order_qty_scale,
+        )
+        self._logs.appendleft(
+            LiveLogRecord(
+                timestamp=_now_hms(),
+                strategy_id=s.id,
+                strategy_name=s.name,
+                symbol=symbol,
+                side="SELL",
+                price=round(exec_p, 4),
+                signal_price=round(price, 4),
+                qty=round(qty, 5),
+                notional_usdt=round(notional, 2),
+                fee=round(fee, 4),
+                fee_rate_pct=round(fee_rate * 100.0, 3),
+                slippage_usdt=round(notional * slip_ratio, 4),
+                slippage_bps=slip_bps,
+                realized_pnl=None,
+                order_type="LIMIT (Maker-Carry)",
+                status=status,
+            )
+        )
+
+    def _close_funding_carry_locked(
+        self,
+        s: RuntimeStrategy,
+        prices: dict[str, float],
+        exchange: ccxt.Exchange | None,
+        send_order: bool,
+    ) -> None:
+        if s.pos_side == 0 or not s.pos_symbol or s.pos_qty <= 0:
+            return
+        symbol = s.pos_symbol
+        cur_p = prices.get(symbol, s.entry_price)
+        if cur_p <= 0:
+            return
+        notional = s.pos_qty * cur_p
+        slip_bps = 0.5
+        slip_ratio = slip_bps / 10_000.0
+        exec_p = cur_p * (1.0 + slip_ratio)
+        fee_rate = 0.0004  # 2-leg Maker exit
+        fee = notional * fee_rate
+        qty_closed = s.pos_qty
+
+        s.unrealized_pnl = 0.0
+        s.fees_paid += fee
+        s.trades_count += 1
+        s.pos_side = 0
+        s.pos_qty = 0.0
+        s.pos_symbol = None
+        s.entry_price = 0.0
+        s.peak_price = 0.0
+        s.entry_mono = 0.0
+        s.last_funding_bucket = 0
+        s.entry_funding_bucket = 0
+        s.last_trade_mono = time.monotonic()
+
+        status = self._dispatch_testnet_order(
+            exchange,
+            send_order,
+            symbol,
+            "BUY",
+            qty_closed,
+            self.market_type,
+            1,
+            order_style="maker_post_only",
+            ref_price=cur_p,
+            order_qty_scale=self.order_qty_scale,
+        )
+        self._logs.appendleft(
+            LiveLogRecord(
+                timestamp=_now_hms(),
+                strategy_id=s.id,
+                strategy_name=s.name,
+                symbol=symbol,
+                side="BUY",
+                price=round(exec_p, 4),
+                signal_price=round(cur_p, 4),
+                qty=round(qty_closed, 5),
+                notional_usdt=round(notional, 2),
+                fee=round(fee, 4),
+                fee_rate_pct=round(fee_rate * 100.0, 3),
+                slippage_usdt=round(notional * slip_ratio, 4),
+                slippage_bps=slip_bps,
+                realized_pnl=round(-fee, 2),
+                order_type="LIMIT (Maker-Carry)",
+                status=status,
+            )
+        )
+
+    def sync_missing_exchange_positions(
+        self, missing_symbols: list[str], prices: dict[str, float]
+    ) -> list[str]:
+        """Auto-clear ghost internal legs confirmed missing on exchange (e.g. hard-stop hit)."""
+        if not missing_symbols:
+            return []
+        missing_set = set(missing_symbols)
+        actions: list[str] = []
+        now = time.monotonic()
+        with self._lock:
+            for s in self._strategies:
+                if s.last_trade_mono > 0 and (now - s.last_trade_mono) < 45.0:
+                    continue
+                for sym in list(s.pro_legs.keys()):
+                    if sym not in missing_set:
+                        continue
+                    signed_qty, entry_p = s.pro_legs.pop(sym)
+                    cur_p = prices.get(sym, entry_p)
+                    pnl = signed_qty * (cur_p - entry_p)
+                    s.realized_pnl += pnl
+                    side_lbl: Literal["BUY", "SELL"] = "SELL" if signed_qty > 0 else "BUY"
+                    self._logs.appendleft(
+                        LiveLogRecord(
+                            timestamp=_now_hms(),
+                            strategy_id=s.id,
+                            strategy_name=s.name,
+                            symbol=sym,
+                            side=side_lbl,
+                            price=round(cur_p, 4),
+                            signal_price=round(cur_p, 4),
+                            qty=round(abs(signed_qty), 5),
+                            notional_usdt=round(abs(signed_qty) * cur_p, 2),
+                            fee=0.0,
+                            fee_rate_pct=0.0,
+                            slippage_usdt=0.0,
+                            slippage_bps=0.0,
+                            realized_pnl=round(pnl, 2),
+                            order_type="RECONCILE",
+                            status="FILLED",
+                        )
+                    )
+                    actions.append(f"同步核销 {s.id} 缺失仓位 {sym} (结算 {pnl:+.2f} USDT)")
+                if s.pos_side != 0 and s.pos_symbol in missing_set:
+                    sym = s.pos_symbol
+                    cur_p = prices.get(sym, s.entry_price)
+                    pnl = (
+                        0.0
+                        if s.id == "funding-btc"
+                        else s.pos_side * s.pos_qty * (cur_p - s.entry_price)
+                    )
+                    qty_closed = s.pos_qty
+                    side_lbl = "SELL" if s.pos_side > 0 else "BUY"
+                    s.realized_pnl += pnl
+                    s.unrealized_pnl = 0.0
+                    s.pos_side = 0
+                    s.pos_qty = 0.0
+                    s.pos_symbol = None
+                    s.entry_price = 0.0
+                    s.peak_price = 0.0
+                    self._logs.appendleft(
+                        LiveLogRecord(
+                            timestamp=_now_hms(),
+                            strategy_id=s.id,
+                            strategy_name=s.name,
+                            symbol=sym,
+                            side=side_lbl,
+                            price=round(cur_p, 4),
+                            signal_price=round(cur_p, 4),
+                            qty=round(qty_closed, 5),
+                            notional_usdt=round(qty_closed * cur_p, 2),
+                            fee=0.0,
+                            fee_rate_pct=0.0,
+                            slippage_usdt=0.0,
+                            slippage_bps=0.0,
+                            realized_pnl=round(pnl, 2),
+                            order_type="RECONCILE",
+                            status="FILLED",
+                        )
+                    )
+                    actions.append(f"同步核销 {s.id} 缺失仓位 {sym}")
+        return actions
+
     def _open_position_locked(
         self,
         s: RuntimeStrategy,
@@ -1445,8 +1767,20 @@ class LiveStrategyEngine:
         s.recent_open_monos.append(now)
 
         side_str: Literal["BUY", "SELL"] = "BUY" if side_int > 0 else "SELL"
+        hard_sl = 0.0
+        if self.hard_stop_enabled:
+            hard_sl = 0.015 if s.id == "whale-flow-pro" else 0.02
         status = self._dispatch_testnet_order(
-            exchange, send_order, symbol, side_str, qty, self.market_type, eff_lev
+            exchange,
+            send_order,
+            symbol,
+            side_str,
+            qty,
+            self.market_type,
+            eff_lev,
+            ref_price=price,
+            stop_loss_pct=hard_sl,
+            order_qty_scale=self.order_qty_scale,
         )
         self._logs.appendleft(
             LiveLogRecord(
@@ -1503,7 +1837,15 @@ class LiveStrategyEngine:
 
         eff_lev = self.leverage if self.market_type == "future" else 1
         status = self._dispatch_testnet_order(
-            exchange, send_order, symbol, side_str, qty_closed, self.market_type, eff_lev
+            exchange,
+            send_order,
+            symbol,
+            side_str,
+            qty_closed,
+            self.market_type,
+            eff_lev,
+            cancel_stop_orders=True,
+            order_qty_scale=self.order_qty_scale,
         )
         self._logs.appendleft(
             LiveLogRecord(
@@ -1591,6 +1933,69 @@ class LiveStrategyEngine:
         )
 
     @staticmethod
+    def _cancel_symbol_stop_orders(exchange: ccxt.Exchange, order_symbol: str) -> None:
+        """Cancel existing STOP / STOP_MARKET orders for an exchange futures symbol."""
+        if not hasattr(exchange, "fetch_open_orders") or not hasattr(exchange, "cancel_order"):
+            return
+        try:
+            open_orders = exchange.fetch_open_orders(order_symbol) or []
+        except Exception:  # noqa: BLE001
+            return
+        for o in open_orders:
+            o_type = str(o.get("type") or "").upper()
+            if "STOP" in o_type and o.get("id"):
+                try:
+                    exchange.cancel_order(str(o["id"]), order_symbol)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    @staticmethod
+    def _place_hard_stop_order(
+        exchange: ccxt.Exchange,
+        order_symbol: str,
+        entry_side_lower: str,
+        qty: float,
+        ref_price: float,
+        stop_loss_pct: float,
+    ) -> None:
+        """Place exchange-side STOP_MARKET reduceOnly protective order."""
+        if qty <= 1e-6 or ref_price <= 0.0 or stop_loss_pct <= 0.0:
+            return
+        LiveStrategyEngine._cancel_symbol_stop_orders(exchange, order_symbol)
+        close_side = "sell" if entry_side_lower == "buy" else "buy"
+        raw_stop = (
+            ref_price * (1.0 - stop_loss_pct)
+            if entry_side_lower == "buy"
+            else ref_price * (1.0 + stop_loss_pct)
+        )
+        stop_price = raw_stop
+        if hasattr(exchange, "price_to_precision"):
+            try:
+                stop_price = float(exchange.price_to_precision(order_symbol, raw_stop))
+            except Exception:  # noqa: BLE001
+                stop_price = round(raw_stop, 4)
+
+        params_full: dict[str, object] = {
+            "stopPrice": stop_price,
+            "reduceOnly": True,
+            "workingType": "MARK_PRICE",
+        }
+        try:
+            exchange.create_order(order_symbol, "STOP_MARKET", close_side, qty, None, params_full)
+        except Exception:  # noqa: BLE001
+            try:
+                exchange.create_order(
+                    order_symbol,
+                    "STOP_MARKET",
+                    close_side,
+                    qty,
+                    None,
+                    {"stopPrice": stop_price, "reduceOnly": True},
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+    @staticmethod
     def _dispatch_testnet_order(
         exchange: ccxt.Exchange | None,
         send_order: bool,
@@ -1604,13 +2009,16 @@ class LiveStrategyEngine:
         maker_timeout_sec: float = 20.0,
         maker_poll_sec: float = 2.0,
         sync_exec: bool = False,
+        stop_loss_pct: float = 0.0,
+        cancel_stop_orders: bool = False,
+        order_qty_scale: float = 0.1,
     ) -> Literal["FILLED", "SIMULATED"]:
-        """Execute Sandbox/Testnet order with optional Maker Post-Only + market fallback."""
+        """Execute Sandbox/Testnet order with optional Maker Post-Only + hard stop order."""
         if not send_order or exchange is None:
             return "SIMULATED"
 
         # Cap single testnet order size so test balances aren't exhausted immediately
-        capped_qty = round(max(0.001, qty * 0.1), 4)
+        capped_qty = round(max(0.001, qty * max(0.0, order_qty_scale)), 4)
         order_symbol = f"{symbol}:USDT" if market_type == "future" and ":" not in symbol else symbol
         side_lower = side.lower()
 
@@ -1618,6 +2026,16 @@ class LiveStrategyEngine:
             if amt <= 1e-6:
                 return
             exchange.create_order(order_symbol, "market", side_lower, amt)
+
+        def _post_execution(stop_ref_price: float) -> None:
+            if market_type != "future":
+                return
+            if cancel_stop_orders:
+                LiveStrategyEngine._cancel_symbol_stop_orders(exchange, order_symbol)
+            elif stop_loss_pct > 0.0 and stop_ref_price > 0.0:
+                LiveStrategyEngine._place_hard_stop_order(
+                    exchange, order_symbol, side_lower, capped_qty, stop_ref_price, stop_loss_pct
+                )
 
         def _execute() -> None:
             try:
@@ -1629,6 +2047,7 @@ class LiveStrategyEngine:
 
                 if order_style != "maker_post_only":
                     _place_market(capped_qty)
+                    _post_execution(ref_price)
                     return
 
                 limit_p = 0.0
@@ -1648,6 +2067,7 @@ class LiveStrategyEngine:
 
                 if limit_p <= 0.0:
                     _place_market(capped_qty)
+                    _post_execution(ref_price)
                     return
 
                 if hasattr(exchange, "price_to_precision"):
@@ -1665,11 +2085,13 @@ class LiveStrategyEngine:
                     )
                 except Exception:  # noqa: BLE001
                     _place_market(capped_qty)
+                    _post_execution(ref_price if ref_price > 0 else limit_p)
                     return
 
                 order_id = str((order or {}).get("id") or "")
                 init_status = str((order or {}).get("status") or "").lower()
                 if init_status in ("closed", "filled") or not order_id:
+                    _post_execution(limit_p)
                     return
 
                 deadline = time.monotonic() + max(0.0, maker_timeout_sec)
@@ -1682,6 +2104,7 @@ class LiveStrategyEngine:
                             if info.get("remaining") is not None:
                                 remaining = float(info["remaining"])
                             if st in ("closed", "filled") or remaining <= 1e-6:
+                                _post_execution(limit_p)
                                 return
                         except Exception:  # noqa: BLE001
                             pass
@@ -1703,10 +2126,12 @@ class LiveStrategyEngine:
                         if info.get("remaining") is not None:
                             remaining = float(info["remaining"])
                         if st in ("closed", "filled") or remaining <= 1e-6:
+                            _post_execution(limit_p)
                             return
                     except Exception:  # noqa: BLE001
                         pass
                 _place_market(round(max(0.0, remaining), 4))
+                _post_execution(ref_price if ref_price > 0 else limit_p)
             except Exception:  # noqa: BLE001
                 pass
 

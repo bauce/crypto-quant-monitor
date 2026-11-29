@@ -1,0 +1,184 @@
+"""Exchange-vs-strategy position reconciler for live/sandbox futures verification."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from datetime import datetime
+from typing import Protocol
+
+from pydantic import BaseModel
+
+
+class _StrategyLike(Protocol):
+    id: str
+    pos_symbol: str | None
+    pos_side: int
+    pos_qty: float
+    pro_legs: dict[str, tuple[float, float]]
+
+
+class _PositionLike(Protocol):
+    symbol: str
+    side: str
+    contracts: float
+
+
+def _now_hms() -> str:
+    return datetime.now().astimezone().strftime("%H:%M:%S")
+
+
+class PositionDrift(BaseModel):
+    symbol: str
+    drift_type: str  # ORPHAN_EXCHANGE | MISSING_ON_EXCHANGE | QTY_OR_SIDE_DRIFT
+    expected_qty: float
+    actual_qty: float
+    notional_diff_usd: float
+    detail: str
+
+
+class ReconcileReport(BaseModel):
+    status: str  # OK | DRIFT | REPAIRED | IDLE
+    mismatches: int = 0
+    drifts: list[PositionDrift] = []
+    repaired_actions: list[str] = []
+    confirmed_missing_symbols: list[str] = []
+    summary: str = "等待对账"
+    checked_at: str = ""
+
+
+class PositionReconciler:
+    """Reconciles strategy net targets against exchange futures positions."""
+
+    def __init__(self) -> None:
+        self._missing_streaks: dict[str, int] = {}
+
+    @staticmethod
+    def compute_expected_net(
+        strategies: Sequence[_StrategyLike],
+        order_scale: float = 0.1,
+    ) -> dict[str, float]:
+        """Aggregate expected net futures contracts per symbol scaled to live orders."""
+        scale = max(0.0, float(order_scale))
+        expected: dict[str, float] = {}
+        for s in strategies:
+            if s.pro_legs:
+                for sym, (signed_qty, _) in s.pro_legs.items():
+                    if abs(signed_qty) > 1e-8:
+                        expected[sym] = expected.get(sym, 0.0) + signed_qty * scale
+            elif s.pos_side != 0 and s.pos_symbol and s.pos_qty > 1e-8:
+                # For delta-neutral funding-btc, only short perp leg (pos_side < 0) sits on futures
+                if s.id == "funding-btc" and s.pos_side > 0:
+                    continue
+                signed = s.pos_side * s.pos_qty * scale
+                expected[s.pos_symbol] = expected.get(s.pos_symbol, 0.0) + signed
+        return {sym: qty for sym, qty in expected.items() if abs(qty) > 1e-8}
+
+    def reconcile(
+        self,
+        strategies: Sequence[_StrategyLike],
+        actual_positions: Sequence[_PositionLike],
+        prices: dict[str, float],
+        open_order_symbols: set[str] | None = None,
+        order_scale: float = 0.1,
+    ) -> ReconcileReport:
+        """Compare internal expected positions against actual exchange positions."""
+        expected_map = self.compute_expected_net(strategies, order_scale=order_scale)
+        actual_map: dict[str, float] = {}
+        for p in actual_positions:
+            contracts = float(p.contracts or 0.0)
+            if abs(contracts) <= 1e-8:
+                continue
+            signed = -abs(contracts) if str(p.side).upper() == "SHORT" else abs(contracts)
+            actual_map[p.symbol] = actual_map.get(p.symbol, 0.0) + signed
+
+        in_flight = open_order_symbols or set()
+        all_syms = sorted(set(expected_map.keys()) | set(actual_map.keys()))
+
+        drifts: list[PositionDrift] = []
+        missing_now: set[str] = set()
+
+        for sym in all_syms:
+            if sym in in_flight:
+                continue
+            exp_q = expected_map.get(sym, 0.0)
+            act_q = actual_map.get(sym, 0.0)
+            ref_p = float(prices.get(sym, 0.0))
+            if ref_p <= 0.0:
+                ref_p = 1.0
+            diff_usd = abs(act_q - exp_q) * ref_p
+
+            if abs(exp_q) <= 1e-6 and abs(act_q) > 1e-6:
+                if abs(act_q) * ref_p >= 10.0:
+                    drifts.append(
+                        PositionDrift(
+                            symbol=sym,
+                            drift_type="ORPHAN_EXCHANGE",
+                            expected_qty=0.0,
+                            actual_qty=round(act_q, 5),
+                            notional_diff_usd=round(diff_usd, 2),
+                            detail=(
+                                f"{sym} 交易所存在未知孤儿仓 {act_q:+.4f} 币 "
+                                f"(~${diff_usd:,.0f})"
+                            ),
+                        )
+                    )
+            elif abs(exp_q) > 1e-6 and abs(act_q) <= 1e-6:
+                if abs(exp_q) * ref_p >= 10.0:
+                    missing_now.add(sym)
+                    drifts.append(
+                        PositionDrift(
+                            symbol=sym,
+                            drift_type="MISSING_ON_EXCHANGE",
+                            expected_qty=round(exp_q, 5),
+                            actual_qty=0.0,
+                            notional_diff_usd=round(diff_usd, 2),
+                            detail=(
+                                f"{sym} 策略预期 {exp_q:+.4f} 币但交易所空仓 "
+                                f"(可能已被止损/强平, ~${diff_usd:,.0f})"
+                            ),
+                        )
+                    )
+            else:
+                same_sign = (exp_q * act_q) > 0
+                rel_diff = abs(act_q - exp_q) / max(abs(exp_q), 1e-8)
+                if (not same_sign or rel_diff > 0.25) and diff_usd >= 15.0:
+                    drifts.append(
+                        PositionDrift(
+                            symbol=sym,
+                            drift_type="QTY_OR_SIDE_DRIFT",
+                            expected_qty=round(exp_q, 5),
+                            actual_qty=round(act_q, 5),
+                            notional_diff_usd=round(diff_usd, 2),
+                            detail=(
+                                f"{sym} 仓位数量偏差: 预期 {exp_q:+.4f} vs "
+                                f"实际 {act_q:+.4f} (~${diff_usd:,.0f})"
+                            ),
+                        )
+                    )
+
+        # Update consecutive missing streaks (reset resolved symbols)
+        for sym in list(self._missing_streaks.keys()):
+            if sym not in missing_now:
+                self._missing_streaks.pop(sym, None)
+        for sym in missing_now:
+            self._missing_streaks[sym] = self._missing_streaks.get(sym, 0) + 1
+
+        confirmed_missing = sorted(
+            sym for sym, streak in self._missing_streaks.items() if streak >= 2
+        )
+
+        status = "DRIFT" if drifts else "OK"
+        summary = (
+            "交易所与策略仓位完全一致"
+            if not drifts
+            else "; ".join(d.detail for d in drifts[:3])
+        )
+        return ReconcileReport(
+            status=status,
+            mismatches=len(drifts),
+            drifts=drifts,
+            repaired_actions=[],
+            confirmed_missing_symbols=confirmed_missing,
+            summary=summary,
+            checked_at=_now_hms(),
+        )

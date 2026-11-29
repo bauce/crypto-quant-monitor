@@ -126,9 +126,15 @@ function renderSnapshot(data) {
     badge.textContent = "演示模式 (实时大盘影子跟单)";
     badge.className = "badge badge-demo";
   }
-  document.getElementById("updated-at").textContent = conn.worker_running
-    ? `7×24 引擎运行中 · 更新于 ${conn.updated_at}`
-    : `更新于 ${conn.updated_at}`;
+  let statusPrefix = "更新于";
+  if (conn.ws_connected && conn.worker_running) {
+    statusPrefix = "WS 实时流 · 7×24 引擎 ·";
+  } else if (conn.worker_running) {
+    statusPrefix = "7×24 引擎运行中 · 更新于";
+  } else if (conn.ws_connected) {
+    statusPrefix = "WS 实时流 · 更新于";
+  }
+  document.getElementById("updated-at").textContent = `${statusPrefix} ${conn.updated_at}`;
   document.getElementById("masked-key-display").textContent = conn.masked_api_key
     ? `当前 Key: ${conn.masked_api_key}${conn.saved_locally ? "（已本地保存）" : ""}`
     : "";
@@ -218,6 +224,30 @@ function renderSnapshot(data) {
     posPanel.classList.remove("hidden");
     document.getElementById("positions-meta").textContent =
       `${conn.exchange_id.toUpperCase()} U本位永续 · 默认 ${conn.leverage}x 杠杆 · 持仓 ${(data.positions || []).length} 个`;
+    const recBadge = document.getElementById("reconcile-badge");
+    const recBtn = document.getElementById("btn-reconcile");
+    if (recBadge) {
+      const st = conn.reconcile_status || "IDLE";
+      const mm = Number(conn.reconcile_mismatches || 0);
+      if (st === "OK") {
+        recBadge.textContent = "✅ 仓位已对账";
+        recBadge.className = "tag up";
+      } else if (st === "REPAIRED") {
+        recBadge.textContent = "🛠️ 已自动对齐";
+        recBadge.className = "tag up";
+      } else if (st === "DRIFT") {
+        recBadge.textContent = `⚠️ 偏差 ${mm} 处`;
+        recBadge.className = "tag down";
+      } else {
+        recBadge.textContent = "待对账";
+        recBadge.className = "tag";
+      }
+      recBadge.title = conn.reconcile_detail || "尚未执行对账";
+    }
+    if (recBtn) {
+      recBtn.textContent = conn.sandbox ? "仓位对账/修复" : "仅审计对账";
+      recBtn.dataset.repair = conn.sandbox ? "1" : "0";
+    }
     if (!data.positions || data.positions.length === 0) {
       posBody.innerHTML = `<tr><td colspan="8" style="text-align:center;color:#94a3b8;padding:18px 0;">当前合约账户暂无持仓（策略触发多/空信号后将自动建仓）</td></tr>`;
     } else {
@@ -786,6 +816,21 @@ document.getElementById("btn-testnet-order").addEventListener("click", async () 
   await fetch("/api/execution/testnet-order/toggle", { method: "POST" });
   await fetchSnapshot();
 });
+
+const recBtnEl = document.getElementById("btn-reconcile");
+if (recBtnEl) {
+  recBtnEl.addEventListener("click", async () => {
+    const repair = recBtnEl.dataset.repair === "1";
+    recBtnEl.disabled = true;
+    recBtnEl.textContent = "对账中...";
+    try {
+      await fetch(`/api/reconcile?repair=${repair ? "true" : "false"}`, { method: "POST" });
+      await fetchSnapshot();
+    } finally {
+      recBtnEl.disabled = false;
+    }
+  });
+}
 
 document.getElementById("api-form").addEventListener("submit", async (e) => {
   e.preventDefault();

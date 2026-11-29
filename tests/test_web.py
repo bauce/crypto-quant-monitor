@@ -10,8 +10,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 from quant.web.live_engine import LiveStrategyEngine, WhaleSignal, compute_tech_indicators
+from quant.web.reconciler import PositionReconciler
 from quant.web.server import create_app
-from quant.web.state import DEFAULT_SYMBOLS, ConnectRequest, DashboardState
+from quant.web.state import DEFAULT_SYMBOLS, ConnectRequest, DashboardState, PositionItem
+from quant.web.ws_feed import BinanceWebSocketFeed
 
 
 def _demo_state() -> DashboardState:
@@ -866,3 +868,268 @@ def test_maker_post_only_order_fills_and_falls_back_to_market_on_timeout() -> No
     assert len(ex_rej.calls) == 2
     assert ex_rej.calls[0][1] == "limit"
     assert ex_rej.calls[1][1] == "market"
+
+
+def test_ws_feed_ingests_binance_ticker_and_drives_public_markets() -> None:
+    feed = BinanceWebSocketFeed(DEFAULT_SYMBOLS[:6])
+    with feed._lock:
+        feed._connected = True
+    for i, sym in enumerate(DEFAULT_SYMBOLS[:5]):
+        ok = feed.ingest_message(
+            {
+                "stream": f"{sym.replace('/', '').lower()}@ticker",
+                "data": {
+                    "s": sym.replace("/", ""),
+                    "c": str(100.0 + i * 10.0),
+                    "P": str(2.5 + i * 0.2),
+                    "h": "160.0",
+                    "l": "90.0",
+                    "q": "150000000",
+                },
+            }
+        )
+        assert ok is True
+    assert feed.is_fresh() is True
+
+    state = _demo_state()
+    state._enable_public_market_fetch = True
+    state._ws_feed = feed
+    # Prevent actual background REST calls if loop triggers refreshers
+    state._history_seeded = True
+    state._funding_fetching = True
+    state._futures_pro_fetching = True
+    state._whale_fetching = True
+
+    markets = state._fetch_public_markets()
+    assert markets is not None
+    assert len(markets) == 5
+    assert state._market_source == "BINANCE WebSocket 实时推送"
+    assert state._prices["BTC/USDT"] == 100.0
+
+
+def test_exchange_hard_stop_placed_on_entry_and_canceled_on_close() -> None:
+    class _HardStopExchange:
+        def __init__(self) -> None:
+            self.created: list[tuple[str, str, str, float, float | None, object]] = []
+            self.canceled: list[tuple[str, str]] = []
+            self.open_orders: list[dict[str, object]] = []
+
+        def set_leverage(self, lev: int, sym: str) -> None:
+            pass
+
+        def fetch_order_book(self, sym: str, limit: int = 5) -> dict[str, list[list[float]]]:
+            return {"bids": [[60000.0, 2.0]], "asks": [[60005.0, 2.0]]}
+
+        def price_to_precision(self, sym: str, price: float) -> str:
+            return f"{price:.2f}"
+
+        def fetch_open_orders(self, sym: str | None = None) -> list[dict[str, object]]:
+            return list(self.open_orders)
+
+        def cancel_order(self, order_id: str, sym: str) -> dict[str, object]:
+            self.canceled.append((order_id, sym))
+            self.open_orders = [o for o in self.open_orders if o.get("id") != order_id]
+            return {"id": order_id, "status": "canceled"}
+
+        def create_order(
+            self,
+            sym: str,
+            order_type: str,
+            side: str,
+            amount: float,
+            price: float | None = None,
+            params: dict[str, object] | None = None,
+        ) -> dict[str, object]:
+            self.created.append((sym, order_type, side, amount, price, params))
+            if order_type == "STOP_MARKET":
+                self.open_orders.append({"id": "sl-99", "type": "STOP_MARKET", "symbol": sym})
+                return {"id": "sl-99", "status": "open"}
+            return {"id": "ent-1", "status": "closed", "remaining": 0.0}
+
+    ex = _HardStopExchange()
+    LiveStrategyEngine._dispatch_testnet_order(
+        ex,  # type: ignore[arg-type]
+        True,
+        "BTC/USDT",
+        "BUY",
+        1.0,
+        market_type="future",
+        leverage=3,
+        order_style="maker_post_only",
+        ref_price=60000.0,
+        stop_loss_pct=0.05,
+        maker_timeout_sec=0.01,
+        maker_poll_sec=0.005,
+        sync_exec=True,
+    )
+    assert len(ex.created) == 2
+    assert ex.created[1][1] == "STOP_MARKET"
+    assert ex.created[1][2] == "sell"
+    sl_params = ex.created[1][5]
+    assert isinstance(sl_params, dict)
+    assert sl_params["reduceOnly"] is True
+    assert sl_params["stopPrice"] == 57000.0
+
+    LiveStrategyEngine._dispatch_testnet_order(
+        ex,  # type: ignore[arg-type]
+        True,
+        "BTC/USDT",
+        "SELL",
+        1.0,
+        market_type="future",
+        leverage=3,
+        order_style="market",
+        cancel_stop_orders=True,
+        sync_exec=True,
+    )
+    assert ex.canceled == [("sl-99", "BTC/USDT:USDT")]
+
+
+def test_position_reconciler_detects_drift_and_auto_heals_missing_legs() -> None:
+    prices = {sym: 100.0 for sym in DEFAULT_SYMBOLS}
+    engine = LiveStrategyEngine(DEFAULT_SYMBOLS)
+    pro = next(s for s in engine.strategies if s.id == "futures-pro-v4")
+    pro.status = "running"
+    pro.pro_legs["BTC/USDT"] = (5.0, 100.0)   # scaled 0.1 -> expected 0.5
+    pro.pro_legs["SOL/USDT"] = (10.0, 100.0)  # scaled 0.1 -> expected 1.0
+    pro.last_trade_mono = 0.0  # > 45s old so confirmed missing triggers sync
+
+    rec = PositionReconciler()
+    actual = [
+        PositionItem(
+            symbol="BTC/USDT",
+            side="LONG",
+            contracts=0.1,
+            entry_price=100.0,
+            mark_price=100.0,
+            liquidation_price=0.0,
+            leverage=3,
+            unrealized_pnl=0.0,
+            margin_usdt=3.0,
+        ),
+        PositionItem(
+            symbol="ETH/USDT",
+            side="SHORT",
+            contracts=0.5,
+            entry_price=100.0,
+            mark_price=100.0,
+            liquidation_price=0.0,
+            leverage=3,
+            unrealized_pnl=0.0,
+            margin_usdt=16.0,
+        ),
+    ]
+    # Cycle 1: detects all 3 drift classes; 0 confirmed missing until cycle 2
+    r1 = rec.reconcile(engine.strategies, actual, prices, order_scale=0.1)
+    drift_types = {d.symbol: d.drift_type for d in r1.drifts}
+    assert drift_types["BTC/USDT"] == "QTY_OR_SIDE_DRIFT"
+    assert drift_types["ETH/USDT"] == "ORPHAN_EXCHANGE"
+    assert drift_types["SOL/USDT"] == "MISSING_ON_EXCHANGE"
+    assert r1.confirmed_missing_symbols == []
+
+    # Cycle 2: SOL still missing -> confirmed for safe auto-sync
+    r2 = rec.reconcile(engine.strategies, actual, prices, order_scale=0.1)
+    assert r2.confirmed_missing_symbols == ["SOL/USDT"]
+    actions = engine.sync_missing_exchange_positions(r2.confirmed_missing_symbols, prices)
+    assert len(actions) == 1
+    assert "SOL/USDT" not in pro.pro_legs
+
+    # Test API POST /api/reconcile?repair=true: repairs on Sandbox, strictly read-only on Mainnet
+    class _ReconcileExchange:
+        def __init__(self) -> None:
+            self.repaired_orders: list[tuple[str, str, str, float]] = []
+
+        def fetch_positions(self) -> list[dict[str, object]]:
+            return [
+                {
+                    "symbol": "BTC/USDT:USDT",
+                    "side": "long",
+                    "contracts": 0.1,
+                    "entryPrice": 100.0,
+                    "markPrice": 100.0,
+                    "liquidationPrice": 0.0,
+                    "leverage": 3,
+                    "unrealizedPnl": 0.0,
+                    "initialMargin": 3.0,
+                }
+            ]
+
+        def fetch_open_orders(self, sym: str | None = None) -> list[dict[str, object]]:
+            return []
+
+        def create_order(
+            self,
+            sym: str,
+            order_type: str,
+            side: str,
+            amount: float,
+            price: float | None = None,
+            params: dict[str, object] | None = None,
+        ) -> dict[str, object]:
+            self.repaired_orders.append((sym, order_type, side, amount))
+            return {"id": "rep-1", "status": "closed"}
+
+    state = _demo_state()
+    ex = _ReconcileExchange()
+    state._mode = "live"
+    state._market_type = "future"
+    state._exchange = ex  # type: ignore[assignment]
+    state._prices = dict(prices)
+    pro_st = next(s for s in state._engine.strategies if s.id == "futures-pro-v4")
+    pro_st.status = "running"
+    pro_st.pro_legs["BTC/USDT"] = (5.0, 100.0)
+    pro_st.last_trade_mono = 0.0
+
+    # Mainnet (sandbox=False) MUST remain strictly read-only even with repair=True
+    state._sandbox = False
+    client = TestClient(create_app(state))
+    rep_main = client.post("/api/reconcile?repair=true").json()
+    assert rep_main["status"] == "DRIFT"
+    assert ex.repaired_orders == []
+
+    # Sandbox (sandbox=True) repairs the delta
+    state._sandbox = True
+    rep_sbx = client.post("/api/reconcile?repair=true").json()
+    assert rep_sbx["status"] == "REPAIRED"
+    assert ex.repaired_orders == [("BTC/USDT:USDT", "market", "buy", 0.4)]
+
+
+def test_cross_coin_funding_carry_enters_settles_rotates_and_exits() -> None:
+    prices = {sym: 100.0 for sym in DEFAULT_SYMBOLS}
+    chgs = {sym: 0.0 for sym in DEFAULT_SYMBOLS}
+    engine = LiveStrategyEngine(DEFAULT_SYMBOLS)
+    carry = next(s for s in engine.strategies if s.id == "funding-btc")
+    engine.toggle_strategy("funding-btc", prices)
+    assert carry.status == "running"
+
+    # 1. Enter highest positive-funding coin (SUI at +0.035%/8h)
+    rates = {sym: 0.005 for sym in DEFAULT_SYMBOLS}
+    rates["SUI/USDT"] = 0.035
+    engine.on_market_tick(prices, chgs, funding_rates_pct=rates, funding_bucket=100)
+    assert carry.pos_symbol == "SUI/USDT"
+    assert carry.pos_side == -1
+    assert engine.logs[0].order_type == "LIMIT (Maker-Carry)"
+
+    # Spot+Perp hedge keeps unrealized_pnl == 0.0 even on +/-10% spot swings
+    swung = dict(prices)
+    swung["SUI/USDT"] = 112.0
+    engine.on_market_tick(swung, chgs, funding_rates_pct=rates, funding_bucket=100)
+    assert carry.unrealized_pnl == 0.0
+
+    # 2. Advance 8h settlement bucket -> collects funding income
+    engine.on_market_tick(prices, chgs, funding_rates_pct=rates, funding_bucket=101)
+    assert carry.funding_income_total > 0.0
+    expected_carry = (carry.pos_qty * 100.0) * (0.035 / 100.0)
+    assert abs(carry.funding_income_total - expected_carry) < 1e-6
+
+    # 3. Spread >= +0.015%/8h on DOGE (+0.060%) -> clean rotation after settlement bucket
+    rates["DOGE/USDT"] = 0.060
+    engine.on_market_tick(prices, chgs, funding_rates_pct=rates, funding_bucket=102)
+    assert carry.pos_symbol == "DOGE/USDT"
+
+    # 4. Funding turns negative -> exits carry cleanly to flat
+    rates["DOGE/USDT"] = -0.002
+    rates["SUI/USDT"] = 0.001
+    engine.on_market_tick(prices, chgs, funding_rates_pct=rates, funding_bucket=103)
+    assert carry.pos_side == 0
+    assert carry.pos_symbol is None

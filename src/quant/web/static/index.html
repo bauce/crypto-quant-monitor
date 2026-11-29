@@ -163,8 +163,14 @@
     <!-- Futures Open Positions (Shown automatically in Futures mode) -->
     <section id="positions-panel" class="card hidden" data-mobile-view="overview">
       <div class="card-header">
-        <h2>永续合约实时持仓 (USDT-M Futures)</h2>
-        <span id="positions-meta" class="meta-text">多空双向 · 实时强平价与浮盈监控</span>
+        <div>
+          <h2>永续合约实时持仓 (USDT-M Futures)</h2>
+          <span id="positions-meta" class="meta-text">多空双向 · 实时强平价与浮盈监控</span>
+        </div>
+        <div class="btn-group">
+          <span id="reconcile-badge" class="tag">待对账</span>
+          <button id="btn-reconcile" type="button" class="btn btn-outline btn-sm">仓位对账</button>
+        </div>
       </div>
       <div tabindex="0" role="region" aria-label="永续合约实时持仓" class="table-wrap">
         <table id="positions-table" class="sticky-table sticky-first-col mobile-cards-table">
@@ -306,6 +312,6 @@
   </nav>
 
   <div id="log-tooltip" class="log-tooltip hidden"></div>
-  <script src="/static/app.js?v=12"></script>
+  <script src="/static/app.js?v=13"></script>
 </body>
 </html>

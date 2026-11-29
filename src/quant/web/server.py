@@ -13,6 +13,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from quant.web.reconciler import ReconcileReport
 from quant.web.state import (
     AllocationRequest,
     ConnectionStatus,
@@ -111,6 +112,10 @@ def create_app(state: DashboardState | None = None) -> FastAPI:
     @app.post("/api/execution/testnet-order/toggle", response_model=ConnectionStatus)
     def toggle_testnet_order() -> ConnectionStatus:
         return dashboard_state.toggle_testnet_auto_order()
+
+    @app.post("/api/reconcile", response_model=ReconcileReport)
+    def reconcile_positions(repair: bool = False) -> ReconcileReport:
+        return dashboard_state.reconcile_now(repair=repair)
 
     @app.post("/api/orders/{order_id}/cancel")
     def cancel_open_order(order_id: str, symbol: str) -> dict[str, object]:

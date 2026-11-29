@@ -20,6 +20,8 @@ from pydantic import BaseModel, Field
 
 from quant.strategies.futures_pro import FuturesProConfig, generate_futures_pro_weights
 from quant.web.live_engine import LiveStrategyEngine, RuntimeStrategy, WhaleSignal
+from quant.web.reconciler import PositionReconciler, ReconcileReport
+from quant.web.ws_feed import BinanceWebSocketFeed
 
 DEFAULT_SYMBOLS = [
     "BTC/USDT",
@@ -96,6 +98,11 @@ class ConnectionStatus(BaseModel):
     worker_running: bool = False
     worker_ticks: int = 0
     worker_last_tick_at: str = ""
+    ws_connected: bool = False
+    reconcile_status: str = "IDLE"
+    reconcile_mismatches: int = 0
+    reconcile_detail: str = ""
+    reconcile_last_at: str = ""
 
 
 class PnLSummary(BaseModel):
@@ -270,11 +277,13 @@ class DashboardState:
         auto_load_saved: bool = True,
         enable_background_worker: bool = True,
         worker_interval_sec: float = 1.5,
+        enable_ws_feed: bool = True,
     ) -> None:
         self._rng = random.Random(seed)
         self._enable_public_market_fetch = enable_public_market_fetch
         self._enable_background_worker = enable_background_worker
         self._worker_interval_sec = max(0.05, float(worker_interval_sec))
+        self._enable_ws_feed = enable_ws_feed and enable_public_market_fetch
         self._credentials_path = credentials_path
         self._runtime_state_path = runtime_state_path
         self._saved_locally = False
@@ -337,6 +346,14 @@ class DashboardState:
         self._snapshot_lock = threading.Lock()
         self._step_lock = threading.Lock()
         self._ohlcv_1h_cache: dict[str, pd.DataFrame] = {}
+        self._ws_feed: BinanceWebSocketFeed | None = (
+            BinanceWebSocketFeed(DEFAULT_SYMBOLS, proxy=self._proxy)
+            if self._enable_ws_feed
+            else None
+        )
+        self._reconciler = PositionReconciler()
+        self._last_reconcile_ts: float = 0.0
+        self._last_reconcile_report: ReconcileReport | None = None
 
         # Real-time tick-by-tick strategy engine
         self._engine = LiveStrategyEngine(DEFAULT_SYMBOLS)
@@ -532,6 +549,10 @@ class DashboardState:
             self._mode = "demo"
             self._last_error = f"连接 {self._exchange_id} 失败（已回退演示模式）: {exc}"
 
+        if self._ws_feed is not None:
+            self._ws_feed.set_proxy(self._proxy)
+        self._last_reconcile_report = None
+        self._last_reconcile_ts = 0.0
         self._invalidate_snapshot_cache()
         return self._connection_status()
 
@@ -548,6 +569,10 @@ class DashboardState:
         self._live_open_orders = []
         self._live_account_fees = 0.0
         self._last_error = None
+        if self._ws_feed is not None:
+            self._ws_feed.set_proxy(None)
+        self._last_reconcile_report = None
+        self._last_reconcile_ts = 0.0
         self._engine.reset(clear_ticks=False)
         self._delete_saved_credentials()
         self._save_runtime_state()
@@ -653,6 +678,8 @@ class DashboardState:
         self._equity_history = deque(
             [EquityPoint(timestamp=_now_iso(), equity=self._initial_equity)], maxlen=90
         )
+        self._last_reconcile_report = None
+        self._last_reconcile_ts = 0.0
         self._save_runtime_state()
         self._invalidate_snapshot_cache()
         return {
@@ -701,7 +728,9 @@ class DashboardState:
         return t is not None and t.is_alive() and not self._worker_stop_event.is_set()
 
     def start_background_loop(self) -> None:
-        """Start independent 7x24 daemon worker so strategies run without open browsers."""
+        """Start independent 7x24 daemon worker & Binance WebSocket ticker feed."""
+        if self._ws_feed is not None:
+            self._ws_feed.start()
         if not self._enable_background_worker or self.is_background_worker_running():
             return
         self._worker_stop_event.clear()
@@ -719,7 +748,9 @@ class DashboardState:
         t.start()
 
     def stop_background_loop(self) -> None:
-        """Gracefully stop the 7x24 background worker and flush state to disk."""
+        """Gracefully stop the 7x24 background worker, WebSocket feed, and flush state."""
+        if self._ws_feed is not None:
+            self._ws_feed.stop()
         self._worker_stop_event.set()
         t = self._worker_thread
         if t is not None and t.is_alive():
@@ -728,6 +759,7 @@ class DashboardState:
         self._save_runtime_state()
 
     def _connection_status(self) -> ConnectionStatus:
+        rep = self._last_reconcile_report
         return ConnectionStatus(
             mode=self._mode,
             exchange_id=self._exchange_id,
@@ -746,6 +778,11 @@ class DashboardState:
             worker_running=self.is_background_worker_running(),
             worker_ticks=self._worker_ticks,
             worker_last_tick_at=self._worker_last_tick_at,
+            ws_connected=(self._ws_feed is not None and self._ws_feed.is_connected()),
+            reconcile_status=(rep.status if rep else "IDLE"),
+            reconcile_mismatches=(rep.mismatches if rep else 0),
+            reconcile_detail=(rep.summary if rep else ""),
+            reconcile_last_at=(rep.checked_at if rep else ""),
         )
 
     def _build_public_exchange(self, exchange_id: str) -> ccxt.Exchange:
@@ -1130,11 +1167,52 @@ class DashboardState:
         threading.Thread(target=_worker, daemon=True).start()
 
     def _fetch_public_markets(self) -> list[MarketTicker] | None:
-        """Fetch real-time public tickers via ccxt (no API key required) with fallback."""
+        """Fetch real-time public tickers via Binance WebSocket first, with ccxt REST fallback."""
         if not self._enable_public_market_fetch:
             return None
 
         now = time.monotonic()
+        if self._ws_feed is not None and self._ws_feed.is_fresh():
+            ws_ticks = self._ws_feed.get_latest_tickers()
+            ws_markets: list[MarketTicker] = []
+            for sym in DEFAULT_SYMBOLS:
+                tick = ws_ticks.get(sym)
+                if tick is None or tick.price <= 0.0:
+                    continue
+                last_p = tick.price
+                self._prices[sym] = last_p
+                self._changes_24h[sym] = tick.change_24h_pct
+                spark = self._sparklines[sym]
+                if spark and abs(spark[-1] - last_p) / last_p > 0.12:
+                    spark.clear()
+                    for _ in range(12):
+                        spark.append(round(last_p, 4))
+                elif not spark or abs(spark[-1] - last_p) / last_p >= 0.0001:
+                    spark.append(round(last_p, 4))
+
+                digits = 4 if last_p < 10 else 2
+                ws_markets.append(
+                    MarketTicker(
+                        symbol=sym,
+                        price=round(last_p, digits),
+                        change_24h_pct=tick.change_24h_pct,
+                        high_24h=round(tick.high_24h, digits),
+                        low_24h=round(tick.low_24h, digits),
+                        quote_volume_24h=tick.quote_volume_24h,
+                        funding_rate_pct=self._funding_rates_pct.get(sym, 0.01),
+                        sparkline=list(spark),
+                    )
+                )
+            if ws_markets:
+                self._cached_markets = ws_markets
+                self._last_market_fetch_ts = now
+                self._market_source = "BINANCE WebSocket 实时推送"
+                self._seed_history_async("binance")
+                self._refresh_funding_rates_async()
+                self._refresh_futures_pro_targets_async()
+                self._refresh_whale_flow_async()
+                return ws_markets
+
         if self._cached_markets and (now - self._last_market_fetch_ts) < self._market_cache_ttl_sec:
             return self._cached_markets
         if now < self._public_retry_after_ts:
@@ -1552,6 +1630,87 @@ class DashboardState:
                 m.whale_detail = w.detail
         return markets
 
+    def _run_reconcile(
+        self, positions: list[PositionItem], repair: bool = False
+    ) -> ReconcileReport:
+        """Reconcile strategy expected positions vs exchange positions; repair only in sandbox."""
+        open_syms = {o.symbol for o in self._live_open_orders}
+        report = self._reconciler.reconcile(
+            self._engine.strategies,
+            positions,
+            self._prices,
+            open_order_symbols=open_syms,
+            order_scale=self._engine.order_qty_scale,
+        )
+        if report.confirmed_missing_symbols:
+            actions = self._engine.sync_missing_exchange_positions(
+                report.confirmed_missing_symbols, self._prices
+            )
+            if actions:
+                report.repaired_actions.extend(actions)
+                report.status = "REPAIRED"
+                report.summary = "; ".join(actions)
+                self._save_runtime_state()
+
+        if (
+            repair
+            and self._sandbox
+            and self._engine.testnet_order_enabled
+            and self._exchange is not None
+        ):
+            running_syms: set[str] = set()
+            for s in self._engine.strategies:
+                if s.status != "running":
+                    continue
+                running_syms.update(s.pro_legs.keys())
+                if s.pos_side != 0 and s.pos_symbol:
+                    running_syms.add(s.pos_symbol)
+
+            repair_msgs: list[str] = []
+            for drift in report.drifts:
+                if drift.drift_type != "QTY_OR_SIDE_DRIFT" or drift.symbol not in running_syms:
+                    continue
+                delta = round(drift.expected_qty - drift.actual_qty, 4)
+                if abs(delta) <= 1e-6:
+                    continue
+                side = "buy" if delta > 0 else "sell"
+                target_sym = f"{drift.symbol}:USDT"
+                try:
+                    with self._exchange_io_lock:
+                        self._exchange.create_order(target_sym, "market", side, abs(delta))
+                    repair_msgs.append(f"已对账补齐 {drift.symbol} {delta:+.4f} 币")
+                except Exception as exc:  # noqa: BLE001
+                    repair_msgs.append(f"补齐 {drift.symbol} 失败: {exc}")
+
+            if repair_msgs:
+                report.repaired_actions.extend(repair_msgs)
+                report.status = "REPAIRED"
+                report.summary = "; ".join(report.repaired_actions)
+                self._save_runtime_state()
+
+        self._last_reconcile_report = report
+        self._last_reconcile_ts = time.monotonic()
+        return report
+
+    def reconcile_now(self, repair: bool = False) -> ReconcileReport:
+        """Run immediate position reconciliation against connected futures account."""
+        if self._mode != "live" or self._market_type != "future" or self._exchange is None:
+            rep = ReconcileReport(
+                status="IDLE",
+                summary="仅在连接 U本位永续合约账户后支持实盘对账",
+                checked_at=_now_iso(),
+            )
+            self._last_reconcile_report = rep
+            return rep
+
+        with self._step_lock:
+            with self._exchange_io_lock:
+                positions = self._fetch_live_positions(self._exchange)
+                self._refresh_open_orders(self._exchange)
+            report = self._run_reconcile(positions, repair=repair)
+            self._invalidate_snapshot_cache()
+            return report
+
     def get_snapshot(self) -> DashboardSnapshot:
         """Return latest snapshot; 7x24 background worker drives ticks autonomously when active."""
         if self.is_background_worker_running():
@@ -1584,6 +1743,8 @@ class DashboardState:
                     positions = self._fetch_live_positions(exchange)
                     if (now - self._last_open_orders_ts) > 6.0:
                         self._refresh_open_orders(exchange)
+                if self._market_type == "future" and (now - self._last_reconcile_ts) >= 30.0:
+                    self._run_reconcile(positions, repair=False)
                 avail_cap = self.current_available_capital()
                 self._engine.sync_capital_pool(avail_cap)
                 # Drive real-time strategies against live market prices!
