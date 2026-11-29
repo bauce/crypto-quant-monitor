@@ -2317,3 +2317,83 @@ def test_reduce_only_2022_with_smaller_exchange_position_retries_exact_size() ->
     assert len(ex.calls) == 2
     assert ex.calls[1] == ("market", "buy", 0.08, {"reduceOnly": True})
     assert len(fills) == 1 and fills[0].filled_qty == 0.08
+
+
+def test_futures_multi_asset_margin_balance_no_false_drop_and_connect_resets_risk_baseline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ccxt
+
+    class _BinanceMultiAssetExchange:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def enable_demo_trading(self, enabled: bool) -> None:
+            pass
+
+        def load_markets(self) -> dict[str, object]:
+            return {}
+
+        def fetch_tickers(self, symbols: list[str]) -> dict[str, dict[str, float]]:
+            return {sym: {"last": 100.0, "percentage": 0.0} for sym in symbols}
+
+        def fetch_balance(self) -> dict[str, object]:
+            # CCXT Binance Futures already populates totals["USDT"] with marginBalance (4987.65)
+            # while USDC holds 5588.37; info.totalMarginBalance is USDT-only!
+            return {
+                "total": {"USDT": 4987.65, "USDC": 5588.37},
+                "free": {"USDT": 4000.0, "USDC": 5588.37},
+                "used": {"USDT": 987.65, "USDC": 0.0},
+                "info": {
+                    "assets": [
+                        {"asset": "USDT", "marginBalance": "4987.65"},
+                        {"asset": "USDC", "marginBalance": "5588.37"},
+                    ],
+                    "totalMarginBalance": "4987.65",
+                    "totalWalletBalance": "5000.00",
+                },
+            }
+
+        def fetch_positions(self) -> list[dict[str, object]]:
+            return [
+                {
+                    "symbol": "BTC/USDT:USDT",
+                    "side": "long",
+                    "contracts": 0.1,
+                    "entryPrice": 60000.0,
+                    "markPrice": 59876.5,
+                    "leverage": 3,
+                    "unrealizedPnl": -12.35,
+                    "initialMargin": 987.65,
+                }
+            ]
+
+        def fetch_my_trades(self, symbol: str, limit: int = 8) -> list[dict[str, object]]:
+            return []
+
+        def fetch_open_orders(self, sym: str | None = None) -> list[dict[str, object]]:
+            return []
+
+    monkeypatch.setattr(ccxt, "binance", _BinanceMultiAssetExchange)
+    state = _demo_state()
+    # Pretend Demo mode built a $20,000 peak/daily baseline before switching to live/testnet
+    state._risk_guard.evaluate(20_000.0)
+    assert state._risk_guard.status().peak_equity == 20_000.0
+
+    st = state.connect(
+        ConnectRequest(
+            exchange_id="binance",
+            market_type="future",
+            leverage=3,
+            api_key="k" * 16,
+            api_secret="s" * 16,
+            sandbox=True,
+            remember=False,
+        )
+    )
+    assert st.connected is True
+    # Risk baseline reset on connect so switching $20k -> $10.5k never false-trips
+    assert state._risk_guard.status().tripped is False
+    snap = state.get_snapshot()
+    assert snap.pnl.total_equity == 10576.02
+    assert state._risk_guard.status().tripped is False

@@ -604,8 +604,10 @@ class DashboardState:
                             "请确认账户非双向持仓或先平仓"
                         )
 
-            # Cleanly reset live account history & strategy PnL upon fresh connection
+            # Cleanly reset live account history, risk baseline & strategy PnL upon fresh connection
             self._live_equity_history.clear()
+            self._risk_guard.reset_breaker(0.0)
+            self._engine.risk_halted = False
             self._live_account_fees = 0.0
             self._live_account_logs.clear()
             self._live_open_orders = []
@@ -1785,15 +1787,34 @@ class DashboardState:
         if self._market_type == "future":
             bal_info = bal_raw.get("info") if isinstance(bal_raw, dict) else None
             margin_bal = 0.0
-            if isinstance(bal_info, dict) and bal_info.get("totalMarginBalance"):
-                try:
-                    margin_bal = float(bal_info["totalMarginBalance"])
-                except (TypeError, ValueError):
-                    margin_bal = 0.0
-            if margin_bal > 0.0:
-                total_usd = margin_bal
-            elif positions:
-                total_usd = max(0.0, total_usd + sum(float(p.unrealized_pnl) for p in positions))
+            wallet_bal = 0.0
+            has_binance_assets = isinstance(bal_info, dict) and isinstance(
+                bal_info.get("assets"), list
+            )
+            if isinstance(bal_info, dict):
+                if bal_info.get("totalMarginBalance"):
+                    try:
+                        margin_bal = float(bal_info["totalMarginBalance"])
+                    except (TypeError, ValueError):
+                        margin_bal = 0.0
+                if bal_info.get("totalWalletBalance"):
+                    try:
+                        wallet_bal = float(bal_info["totalWalletBalance"])
+                    except (TypeError, ValueError):
+                        wallet_bal = 0.0
+
+            usdt_tot = float(totals.get("USDT", 0.0) or 0.0)
+            if margin_bal > 0.0 and wallet_bal > 0.0:
+                if abs(usdt_tot - margin_bal) <= 1e-2:
+                    pass  # CCXT Binance totals["USDT"] already uses marginBalance
+                elif abs(usdt_tot - wallet_bal) <= 1e-2:
+                    total_usd = max(0.0, total_usd + (margin_bal - wallet_bal))
+            elif margin_bal > 0.0 and not has_binance_assets:
+                total_usd = max(0.0, (total_usd - usdt_tot) + margin_bal)
+            elif positions and not has_binance_assets:
+                total_usd = max(
+                    0.0, total_usd + sum(float(p.unrealized_pnl) for p in positions)
+                )
 
         balances.sort(key=lambda b: b.usd_value, reverse=True)
         trimmed = balances[:24]
