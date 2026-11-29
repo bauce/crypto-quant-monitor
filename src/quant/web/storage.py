@@ -5,11 +5,13 @@ from __future__ import annotations
 import sqlite3
 import threading
 import time
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel
+
+from quant.web.timeutil import display_tz
 
 HistoryRange = Literal["1h", "24h", "7d", "30d"]
 
@@ -184,9 +186,14 @@ class HistoryStore:
                 sampled.append(rows[-1])
             rows = sampled
 
+        tz = display_tz()
         out: list[HistoryEquityPoint] = []
         for ts_val, eq_val in rows:
-            ts_str = datetime.fromtimestamp(int(ts_val)).astimezone().strftime(fmt)
+            ts_str = (
+                datetime.fromtimestamp(int(ts_val), tz=UTC)
+                .astimezone(tz)
+                .strftime(fmt)
+            )
             out.append(HistoryEquityPoint(timestamp=ts_str, equity=round(float(eq_val), 2)))
         return out
 

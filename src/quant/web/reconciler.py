@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import datetime
 from typing import Protocol
 
 from pydantic import BaseModel
+
+from quant.web.timeutil import format_hms
 
 
 class _StrategyLike(Protocol):
@@ -24,7 +25,7 @@ class _PositionLike(Protocol):
 
 
 def _now_hms() -> str:
-    return datetime.now().astimezone().strftime("%H:%M:%S")
+    return format_hms()
 
 
 class PositionDrift(BaseModel):

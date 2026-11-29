@@ -29,6 +29,7 @@ from quant.web.live_engine import (
 from quant.web.reconciler import PositionReconciler, ReconcileReport
 from quant.web.risk_notify import AccountRiskGuard, RiskConfig, RiskStatus, WebhookNotifier
 from quant.web.storage import HistoryRange, HistoryStore, StrategyAttribution
+from quant.web.timeutil import display_tz, format_hms, format_md_hms, now_epoch_ms
 from quant.web.ws_feed import BinanceUserDataStream, BinanceWebSocketFeed
 
 DEFAULT_SYMBOLS = [
@@ -103,6 +104,7 @@ class ConnectionStatus(BaseModel):
     market_source: str = "离线模拟数据"
     last_error: str | None = None
     updated_at: str
+    updated_at_ms: int = 0
     worker_running: bool = False
     worker_ticks: int = 0
     worker_last_tick_at: str = ""
@@ -188,6 +190,7 @@ class AllocationRequest(BaseModel):
 
 class ExecutionLog(BaseModel):
     timestamp: str
+    timestamp_ms: int = 0
     strategy_id: str
     strategy_name: str
     symbol: str
@@ -228,6 +231,7 @@ class OpenOrderItem(BaseModel):
     remaining: float
     status: str
     timestamp: str
+    timestamp_ms: int = 0
 
 
 class DashboardSnapshot(BaseModel):
@@ -250,7 +254,7 @@ def _mask_key(key: str) -> str:
 
 
 def _now_iso() -> str:
-    return datetime.now().astimezone().strftime("%H:%M:%S")
+    return format_hms()
 
 
 def _to_strategy_item(s: RuntimeStrategy) -> StrategyItem:
@@ -399,7 +403,7 @@ class DashboardState:
                 self._engine.seed_history(sym, pts)
 
         # Demo base equity curve (40 points)
-        now = datetime.now().astimezone()
+        now = datetime.now(display_tz())
         self._initial_equity = 20_000.0
         self._equity_history: deque[EquityPoint] = deque(maxlen=90)
         eq = self._initial_equity
@@ -1004,7 +1008,8 @@ class DashboardState:
             proxy=self._proxy,
             market_source=self._market_source,
             last_error=self._last_error,
-            updated_at=_now_iso(),
+            updated_at=format_hms(),
+            updated_at_ms=now_epoch_ms(),
             worker_running=self.is_background_worker_running(),
             worker_ticks=self._worker_ticks,
             worker_last_tick_at=self._worker_last_tick_at,
@@ -1544,6 +1549,7 @@ class DashboardState:
         engine_logs = [
             ExecutionLog(
                 timestamp=r.timestamp,
+                timestamp_ms=r.timestamp_ms,
                 strategy_id=r.strategy_id,
                 strategy_name=r.strategy_name,
                 symbol=r.symbol,
@@ -1564,7 +1570,7 @@ class DashboardState:
         ]
         if self._mode == "live" and self._live_account_logs:
             combined = engine_logs + list(self._live_account_logs)
-            combined.sort(key=lambda x: x.timestamp, reverse=True)
+            combined.sort(key=lambda x: (x.timestamp_ms, x.timestamp), reverse=True)
             return combined[:50]
         return engine_logs[:50]
 
@@ -1703,11 +1709,8 @@ class DashboardState:
                 ts_ms = tr.get("timestamp")
                 if ts_ms is not None and int(ts_ms) < self._live_reset_epoch_ms:
                     continue
-                ts_str = (
-                    datetime.fromtimestamp(ts_ms / 1000.0).astimezone().strftime("%H:%M:%S")
-                    if ts_ms
-                    else _now_iso()
-                )
+                ts_int = int(ts_ms) if ts_ms else now_epoch_ms()
+                ts_str = format_md_hms(ts_int)
                 fee_obj = tr.get("fee") or {}
                 fee_cost = float(fee_obj.get("cost") or 0.0)
                 total_fee += fee_cost
@@ -1720,6 +1723,7 @@ class DashboardState:
                 logs.append(
                     ExecutionLog(
                         timestamp=ts_str,
+                        timestamp_ms=ts_int,
                         strategy_id="exchange-account",
                         strategy_name=f"{self._exchange_id.upper()} 账户成交",
                         symbol=sym,
@@ -1737,7 +1741,7 @@ class DashboardState:
                         status="FILLED",
                     )
                 )
-        logs.sort(key=lambda item: item.timestamp, reverse=True)
+        logs.sort(key=lambda item: (item.timestamp_ms, item.timestamp), reverse=True)
         self._live_account_logs = deque(logs[:50], maxlen=50)
         self._live_account_fees = round(total_fee, 4)
 
@@ -1835,11 +1839,8 @@ class DashboardState:
 
         for o in raw_orders or []:
             ts_ms = o.get("timestamp")
-            ts_str = (
-                datetime.fromtimestamp(float(ts_ms) / 1000.0).astimezone().strftime("%H:%M:%S")
-                if ts_ms
-                else _now_iso()
-            )
+            ts_int = int(float(ts_ms)) if ts_ms else now_epoch_ms()
+            ts_str = format_md_hms(ts_int)
             side_raw = str(o.get("side") or "buy").upper()
             side: Literal["BUY", "SELL"] = "SELL" if side_raw == "SELL" else "BUY"
             items.append(
@@ -1854,9 +1855,10 @@ class DashboardState:
                     remaining=round(float(o.get("remaining") or o.get("amount") or 0.0), 6),
                     status=str(o.get("status") or "open").upper(),
                     timestamp=ts_str,
+                    timestamp_ms=ts_int,
                 )
             )
-        items.sort(key=lambda x: x.timestamp, reverse=True)
+        items.sort(key=lambda x: (x.timestamp_ms, x.timestamp), reverse=True)
         self._live_open_orders = items[:30]
         self._last_open_orders_ts = time.monotonic()
 

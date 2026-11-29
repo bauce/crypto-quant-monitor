@@ -23,6 +23,23 @@ function escHtml(val) {
     .replaceAll('"', "&quot;");
 }
 
+function fmtLocalTime(tsMs, fallback, mode = "md") {
+  const num = Number(tsMs || 0);
+  if (!Number.isFinite(num) || num <= 0) {
+    return escHtml(fallback || "--");
+  }
+  const d = new Date(num);
+  if (Number.isNaN(d.getTime())) {
+    return escHtml(fallback || "--");
+  }
+  const p2 = (v) => String(v).padStart(2, "0");
+  const hms = `${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}`;
+  if (mode === "hms") return hms;
+  const md = `${p2(d.getMonth() + 1)}-${p2(d.getDate())}`;
+  if (mode === "full") return `${d.getFullYear()}-${md} ${hms}`;
+  return `${md} ${hms}`;
+}
+
 function fmtUsd(val) {
   return Number(val).toLocaleString("en-US", {
     minimumFractionDigits: 2,
@@ -138,7 +155,7 @@ function renderSnapshot(data) {
   } else if (conn.ws_connected) {
     statusPrefix = "WS 实时流 · 更新于";
   }
-  document.getElementById("updated-at").textContent = `${statusPrefix} ${conn.updated_at}`;
+  document.getElementById("updated-at").textContent = `${statusPrefix} ${fmtLocalTime(conn.updated_at_ms, conn.updated_at, "hms")}`;
   document.getElementById("masked-key-display").textContent = conn.masked_api_key
     ? `当前 Key: ${conn.masked_api_key}${conn.saved_locally ? "（已本地保存）" : ""}`
     : "";
@@ -308,7 +325,7 @@ function renderSnapshot(data) {
         const isBuy = o.side === "BUY";
         return `
         <tr>
-          <td class="mono card-accent" data-label="时间">${o.timestamp}</td>
+          <td class="mono card-accent" data-label="时间">${fmtLocalTime(o.timestamp_ms, o.timestamp)}</td>
           <td class="card-primary" data-label="标的"><strong>${o.symbol}</strong></td>
           <td data-label="方向 / 类型"><span class="${isBuy ? "side-buy" : "side-sell"}">${o.side}</span> <span class="tag">${o.order_type}</span></td>
           <td class="num" data-label="委托价">${fmtUsd(o.price)} <span class="unit">USDT</span></td>
@@ -395,7 +412,7 @@ function renderSnapshot(data) {
           : `<span class="muted-zero">开仓</span>`;
         return `
       <tr class="log-row" onmouseenter="showLogTooltip(event, ${idx})" onmousemove="moveLogTooltip(event)" onmouseleave="hideLogTooltip()" onclick="toggleLogTooltip(event, ${idx})">
-        <td class="mono" data-label="成交时间">${l.timestamp}</td>
+        <td class="mono" data-label="成交时间">${fmtLocalTime(l.timestamp_ms, l.timestamp)}</td>
         <td class="card-span2" data-label="所属策略">${escHtml(l.strategy_name)}</td>
         <td class="card-primary" data-label="标的 / 方向"><strong>${l.symbol}</strong> <span class="${l.side === "BUY" ? "side-buy" : "side-sell"}">${l.side}</span></td>
         <td class="num" data-label="成交价">${Number(l.price).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 4 })} <span class="unit">USDT</span></td>
@@ -669,6 +686,10 @@ function showLogTooltip(event, idx, pin = false) {
         <span class="${l.side === "BUY" ? "side-buy" : "side-sell"}">${escHtml(l.symbol)} ${escHtml(l.side)}</span>
         <button type="button" class="tooltip-close" onclick="closeTooltip()" aria-label="关闭详情">✕</button>
       </span>
+    </div>
+    <div class="log-tooltip-row">
+      <span class="log-tooltip-key">成交时间</span>
+      <span class="mono">${fmtLocalTime(l.timestamp_ms, l.timestamp, "full")}</span>
     </div>
     <div class="log-tooltip-row">
       <span class="log-tooltip-key">订单类型</span>

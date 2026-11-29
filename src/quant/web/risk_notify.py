@@ -10,18 +10,19 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from quant.web.timeutil import format_hms, today_ymd
+
 
 def _now_hms() -> str:
-    return datetime.now().astimezone().strftime("%H:%M:%S")
+    return format_hms()
 
 
 def _today_ymd() -> str:
-    return datetime.now().astimezone().strftime("%Y-%m-%d")
+    return today_ymd()
 
 
 WebhookType = Literal["auto", "feishu", "dingtalk", "wecom", "telegram", "generic"]

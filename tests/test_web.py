@@ -1498,3 +1498,72 @@ def test_telegram_webhook_normalization_and_body_validation(
     ok_real, msg_real = notifier.send_sync(u1, {"text": "hi", "chat_id": "1"}, kind="telegram")
     assert ok_real is True
     assert "message_id=42" in msg_real
+
+
+def test_execution_logs_sort_by_epoch_ms_and_format_in_beijing_tz(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import UTC, datetime
+
+    from quant.web.live_engine import LiveLogRecord
+    from quant.web.state import ExecutionLog
+    from quant.web.timeutil import format_md_hms
+
+    monkeypatch.setenv("QUANT_TIMEZONE", "Asia/Shanghai")
+    utc_10am_ms = int(datetime(2026, 11, 29, 10, 0, 0, tzinfo=UTC).timestamp() * 1000)
+    assert format_md_hms(utc_10am_ms) == "11-29 18:00:00"
+
+    # Simulate cross-midnight logs where older trade has "23:55:00" and newer has "08:15:00"
+    state = _demo_state()
+    state._mode = "live"
+    old_ms = int(datetime(2026, 11, 28, 15, 55, 0, tzinfo=UTC).timestamp() * 1000)
+    new_ms = int(datetime(2026, 11, 29, 0, 15, 0, tzinfo=UTC).timestamp() * 1000)
+
+    state._live_account_logs.append(
+        ExecutionLog(
+            timestamp="23:55:00",
+            timestamp_ms=old_ms,
+            strategy_id="exchange-account",
+            strategy_name="BINANCE 账户成交",
+            symbol="BTC/USDT",
+            side="BUY",
+            price=60000.0,
+            qty=0.1,
+            fee=1.0,
+            status="FILLED",
+        )
+    )
+    state._engine._logs.appendleft(
+        LiveLogRecord(
+            timestamp="08:15:00",
+            timestamp_ms=new_ms,
+            strategy_id="futures-pro-v4",
+            strategy_name="FuturesPro V5",
+            symbol="ETH/USDT",
+            side="SELL",
+            price=2000.0,
+            signal_price=2000.0,
+            qty=1.0,
+            notional_usdt=2000.0,
+            fee=0.4,
+            fee_rate_pct=0.02,
+            slippage_usdt=0.1,
+            slippage_bps=0.5,
+            realized_pnl=10.0,
+            order_type="LIMIT (Maker-Fill)",
+            status="FILLED",
+        )
+    )
+
+    merged = state._merged_logs()
+    assert len(merged) == 2
+    assert merged[0].symbol == "ETH/USDT"
+    assert merged[0].timestamp_ms == new_ms
+    assert merged[1].symbol == "BTC/USDT"
+    assert merged[1].timestamp_ms == old_ms
+
+    # Verify timestamp_ms persists through export/import
+    exported = state._engine.export_state()
+    restored = LiveStrategyEngine(DEFAULT_SYMBOLS)
+    restored.import_state(exported)
+    assert restored.logs[0].timestamp_ms == new_ms

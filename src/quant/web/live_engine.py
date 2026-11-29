@@ -8,14 +8,15 @@ import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime
 from typing import Literal
 
 import ccxt
 
+from quant.web.timeutil import format_hms, format_md_hms, now_epoch_ms
+
 
 def _now_hms() -> str:
-    return datetime.now().astimezone().strftime("%H:%M:%S")
+    return format_hms()
 
 
 def _ema_series(values: list[float], span: int) -> list[float]:
@@ -148,6 +149,7 @@ class LiveLogRecord:
     realized_pnl: float | None
     order_type: str
     status: Literal["FILLED", "SIMULATED"]
+    timestamp_ms: int = field(default_factory=now_epoch_ms)
     fill_confirmed: bool = False
 
 
@@ -873,7 +875,7 @@ class LiveStrategyEngine:
             )
             self._record_log_locked(
                 LiveLogRecord(
-                    timestamp=_now_hms(),
+                    timestamp=format_md_hms(),
                     strategy_id=s.id,
                     strategy_name=s.name,
                     symbol=sym,
@@ -933,7 +935,7 @@ class LiveStrategyEngine:
             )
             self._record_log_locked(
                 LiveLogRecord(
-                    timestamp=_now_hms(),
+                    timestamp=format_md_hms(),
                     strategy_id=s.id,
                     strategy_name=s.name,
                     symbol=sym,
@@ -986,6 +988,7 @@ class LiveStrategyEngine:
             logs_data = [
                 {
                     "timestamp": r.timestamp,
+                    "timestamp_ms": r.timestamp_ms,
                     "strategy_id": r.strategy_id,
                     "strategy_name": r.strategy_name,
                     "symbol": r.symbol,
@@ -1078,7 +1081,8 @@ class LiveStrategyEngine:
                     rpnl = r.get("realized_pnl")
                     restored_logs.append(
                         LiveLogRecord(
-                            timestamp=str(r.get("timestamp") or _now_hms()),
+                            timestamp=str(r.get("timestamp") or format_md_hms()),
+                            timestamp_ms=int(r.get("timestamp_ms") or 0),
                             strategy_id=str(r.get("strategy_id") or ""),
                             strategy_name=str(r.get("strategy_name") or ""),
                             symbol=str(r.get("symbol") or ""),
@@ -1677,7 +1681,7 @@ class LiveStrategyEngine:
         )
         self._record_log_locked(
             LiveLogRecord(
-                timestamp=_now_hms(),
+                timestamp=format_md_hms(),
                 strategy_id=s.id,
                 strategy_name=s.name,
                 symbol=symbol,
@@ -1745,7 +1749,7 @@ class LiveStrategyEngine:
         )
         self._record_log_locked(
             LiveLogRecord(
-                timestamp=_now_hms(),
+                timestamp=format_md_hms(),
                 strategy_id=s.id,
                 strategy_name=s.name,
                 symbol=symbol,
@@ -1787,7 +1791,7 @@ class LiveStrategyEngine:
                     side_lbl: Literal["BUY", "SELL"] = "SELL" if signed_qty > 0 else "BUY"
                     self._logs.appendleft(
                         LiveLogRecord(
-                            timestamp=_now_hms(),
+                            timestamp=format_md_hms(),
                             strategy_id=s.id,
                             strategy_name=s.name,
                             symbol=sym,
@@ -1825,7 +1829,7 @@ class LiveStrategyEngine:
                     s.peak_price = 0.0
                     self._logs.appendleft(
                         LiveLogRecord(
-                            timestamp=_now_hms(),
+                            timestamp=format_md_hms(),
                             strategy_id=s.id,
                             strategy_name=s.name,
                             symbol=sym,
@@ -1900,7 +1904,7 @@ class LiveStrategyEngine:
         )
         self._record_log_locked(
             LiveLogRecord(
-                timestamp=_now_hms(),
+                timestamp=format_md_hms(),
                 strategy_id=s.id,
                 strategy_name=s.name,
                 symbol=symbol,
@@ -1966,7 +1970,7 @@ class LiveStrategyEngine:
         )
         self._record_log_locked(
             LiveLogRecord(
-                timestamp=_now_hms(),
+                timestamp=format_md_hms(),
                 strategy_id=s.id,
                 strategy_name=s.name,
                 symbol=symbol,
@@ -2040,7 +2044,7 @@ class LiveStrategyEngine:
         )
         self._record_log_locked(
             LiveLogRecord(
-                timestamp=_now_hms(),
+                timestamp=format_md_hms(),
                 strategy_id=s.id,
                 strategy_name=s.name,
                 symbol=symbol,

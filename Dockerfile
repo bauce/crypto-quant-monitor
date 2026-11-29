@@ -3,7 +3,8 @@ FROM python:3.12-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
-    QUANT_STATE_DIR=/data
+    QUANT_STATE_DIR=/data \
+    TZ=Asia/Shanghai
 
 WORKDIR /app
 
