@@ -126,7 +126,9 @@ function renderSnapshot(data) {
     badge.textContent = "演示模式 (实时大盘影子跟单)";
     badge.className = "badge badge-demo";
   }
-  document.getElementById("updated-at").textContent = `更新于 ${conn.updated_at}`;
+  document.getElementById("updated-at").textContent = conn.worker_running
+    ? `7×24 引擎运行中 · 更新于 ${conn.updated_at}`
+    : `更新于 ${conn.updated_at}`;
   document.getElementById("masked-key-display").textContent = conn.masked_api_key
     ? `当前 Key: ${conn.masked_api_key}${conn.saved_locally ? "（已本地保存）" : ""}`
     : "";

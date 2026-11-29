@@ -9,6 +9,7 @@ import random
 import threading
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Literal
@@ -29,6 +30,16 @@ DEFAULT_SYMBOLS = [
     "XRP/USDT",
     "AVAX/USDT",
     "ARB/USDT",
+    "LINK/USDT",
+    "SUI/USDT",
+    "AAVE/USDT",
+    "NEAR/USDT",
+    "UNI/USDT",
+    "LTC/USDT",
+    "ADA/USDT",
+    "APT/USDT",
+    "OP/USDT",
+    "DOT/USDT",
 ]
 
 _BASE_PRICES: dict[str, float] = {
@@ -40,6 +51,16 @@ _BASE_PRICES: dict[str, float] = {
     "XRP/USDT": 1.40,
     "AVAX/USDT": 18.0,
     "ARB/USDT": 0.12,
+    "LINK/USDT": 14.0,
+    "SUI/USDT": 2.20,
+    "AAVE/USDT": 180.0,
+    "NEAR/USDT": 3.50,
+    "UNI/USDT": 7.50,
+    "LTC/USDT": 85.0,
+    "ADA/USDT": 0.65,
+    "APT/USDT": 6.00,
+    "OP/USDT": 1.10,
+    "DOT/USDT": 4.80,
 }
 
 
@@ -72,6 +93,9 @@ class ConnectionStatus(BaseModel):
     market_source: str = "离线模拟数据"
     last_error: str | None = None
     updated_at: str
+    worker_running: bool = False
+    worker_ticks: int = 0
+    worker_last_tick_at: str = ""
 
 
 class PnLSummary(BaseModel):
@@ -244,9 +268,13 @@ class DashboardState:
         credentials_path: Path | None = DEFAULT_CREDENTIALS_PATH,
         runtime_state_path: Path | None = DEFAULT_RUNTIME_STATE_PATH,
         auto_load_saved: bool = True,
+        enable_background_worker: bool = True,
+        worker_interval_sec: float = 1.5,
     ) -> None:
         self._rng = random.Random(seed)
         self._enable_public_market_fetch = enable_public_market_fetch
+        self._enable_background_worker = enable_background_worker
+        self._worker_interval_sec = max(0.05, float(worker_interval_sec))
         self._credentials_path = credentials_path
         self._runtime_state_path = runtime_state_path
         self._saved_locally = False
@@ -301,6 +329,14 @@ class DashboardState:
         self._resetting: bool = False
         self._last_saved_trade_count: int = 0
         self._last_runtime_save_ts: float = 0.0
+        self._worker_stop_event = threading.Event()
+        self._worker_thread: threading.Thread | None = None
+        self._worker_ticks: int = 0
+        self._worker_last_tick_at: str = ""
+        self._latest_snapshot: DashboardSnapshot | None = None
+        self._snapshot_lock = threading.Lock()
+        self._step_lock = threading.Lock()
+        self._ohlcv_1h_cache: dict[str, pd.DataFrame] = {}
 
         # Real-time tick-by-tick strategy engine
         self._engine = LiveStrategyEngine(DEFAULT_SYMBOLS)
@@ -496,6 +532,7 @@ class DashboardState:
             self._mode = "demo"
             self._last_error = f"连接 {self._exchange_id} 失败（已回退演示模式）: {exc}"
 
+        self._invalidate_snapshot_cache()
         return self._connection_status()
 
     def disconnect(self) -> ConnectionStatus:
@@ -514,22 +551,26 @@ class DashboardState:
         self._engine.reset(clear_ticks=False)
         self._delete_saved_credentials()
         self._save_runtime_state()
+        self._invalidate_snapshot_cache()
         return self._connection_status()
 
     def toggle_strategy(self, strategy_id: str) -> StrategyItem | None:
         updated = self._engine.toggle_strategy(strategy_id, self._prices)
         if updated:
             self._save_runtime_state()
+            self._invalidate_snapshot_cache()
         return _to_strategy_item(updated) if updated else None
 
     def set_all_aggressive(self, running: bool) -> list[StrategyItem]:
         self._engine.set_all_aggressive(running, self._prices)
         self._save_runtime_state()
+        self._invalidate_snapshot_cache()
         return [_to_strategy_item(s) for s in self._engine.strategies]
 
     def set_all_strategies(self, running: bool) -> list[StrategyItem]:
         self._engine.set_all_strategies(running, self._prices)
         self._save_runtime_state()
+        self._invalidate_snapshot_cache()
         return [_to_strategy_item(s) for s in self._engine.strategies]
 
     def close_all_and_reset(self) -> dict[str, object]:
@@ -613,6 +654,7 @@ class DashboardState:
             [EquityPoint(timestamp=_now_iso(), equity=self._initial_equity)], maxlen=90
         )
         self._save_runtime_state()
+        self._invalidate_snapshot_cache()
         return {
             "ok": len(close_errors) == 0,
             "closed_positions": closed_positions,
@@ -641,12 +683,49 @@ class DashboardState:
         )
         if updated:
             self._save_runtime_state()
+            self._invalidate_snapshot_cache()
         return _to_strategy_item(updated) if updated else None
 
     def toggle_testnet_auto_order(self) -> ConnectionStatus:
         self._engine.testnet_order_enabled = not self._engine.testnet_order_enabled
         self._save_runtime_state()
+        self._invalidate_snapshot_cache()
         return self._connection_status()
+
+    def _invalidate_snapshot_cache(self) -> None:
+        with self._snapshot_lock:
+            self._latest_snapshot = None
+
+    def is_background_worker_running(self) -> bool:
+        t = self._worker_thread
+        return t is not None and t.is_alive() and not self._worker_stop_event.is_set()
+
+    def start_background_loop(self) -> None:
+        """Start independent 7x24 daemon worker so strategies run without open browsers."""
+        if not self._enable_background_worker or self.is_background_worker_running():
+            return
+        self._worker_stop_event.clear()
+
+        def _loop() -> None:
+            while not self._worker_stop_event.is_set():
+                try:
+                    self.step_once(from_worker=True)
+                except Exception as exc:  # noqa: BLE001
+                    self._last_error = f"7x24 后台引擎单步异常（已自动恢复）: {exc}"
+                self._worker_stop_event.wait(self._worker_interval_sec)
+
+        t = threading.Thread(target=_loop, name="quant-7x24-engine", daemon=True)
+        self._worker_thread = t
+        t.start()
+
+    def stop_background_loop(self) -> None:
+        """Gracefully stop the 7x24 background worker and flush state to disk."""
+        self._worker_stop_event.set()
+        t = self._worker_thread
+        if t is not None and t.is_alive():
+            t.join(timeout=3.0)
+        self._worker_thread = None
+        self._save_runtime_state()
 
     def _connection_status(self) -> ConnectionStatus:
         return ConnectionStatus(
@@ -664,6 +743,9 @@ class DashboardState:
             market_source=self._market_source,
             last_error=self._last_error,
             updated_at=_now_iso(),
+            worker_running=self.is_background_worker_running(),
+            worker_ticks=self._worker_ticks,
+            worker_last_tick_at=self._worker_last_tick_at,
         )
 
     def _build_public_exchange(self, exchange_id: str) -> ccxt.Exchange:
@@ -779,14 +861,14 @@ class DashboardState:
                 for sym in DEFAULT_SYMBOLS:
                     coin = sym.split("/")[0]
                     cache = data_dir / f"binance_{coin}_USDT_USDT_1h.parquet"
-                    df: pd.DataFrame | None = None
-                    if cache.exists():
+                    df: pd.DataFrame | None = self._ohlcv_1h_cache.get(coin)
+                    if df is None and cache.exists():
                         df = pd.read_parquet(cache).sort_index().tail(1500)
                         df.index = pd.to_datetime(df.index, utc=True)
 
                     if ex is not None:
                         try:
-                            fetch_limit = 120 if df is not None else 1500
+                            fetch_limit = 24 if df is not None else 1500
                             bars = ex.fetch_ohlcv(f"{sym}:USDT", timeframe="1h", limit=fetch_limit)
                             if bars:
                                 fresh = pd.DataFrame(
@@ -807,10 +889,14 @@ class DashboardState:
                             pass
 
                     if df is not None and not df.empty:
+                        self._ohlcv_1h_cache[coin] = df
                         # Drop the trailing incomplete 1h candle so intra-hour ticks never whip
-                        if len(df) > 1 and (now_utc - df.index[-1]) < pd.Timedelta(hours=1):
-                            df = df.iloc[:-1]
-                        ohlcv_1h[coin] = df
+                        closed_df = (
+                            df.iloc[:-1]
+                            if len(df) > 1 and (now_utc - df.index[-1]) < pd.Timedelta(hours=1)
+                            else df
+                        )
+                        ohlcv_1h[coin] = closed_df
 
                 if len(ohlcv_1h) >= 4 and min(len(v) for v in ohlcv_1h.values()) >= 520:
                     weights_df = generate_futures_pro_weights(ohlcv_1h, self._futures_pro_cfg)
@@ -832,11 +918,11 @@ class DashboardState:
         threading.Thread(target=_worker, daemon=True).start()
 
     def _refresh_whale_flow_async(self) -> None:
-        """Scan 5m closed CVD, volume surge, OI expansion, and whale L/S ratio every 30s."""
+        """Scan 5m closed CVD, volume surge, OI expansion, and whale L/S ratio every 30-45s."""
         if not self._enable_public_market_fetch:
             return
         now = time.monotonic()
-        interval = 30.0 if self._whale_signals else 3.0
+        interval = (45.0 if len(DEFAULT_SYMBOLS) > 10 else 30.0) if self._whale_signals else 3.0
         if self._whale_fetching or (
             self._last_whale_ts > 0 and (now - self._last_whale_ts) < interval
         ):
@@ -846,12 +932,11 @@ class DashboardState:
         def _worker() -> None:
             try:
                 ex = self._get_futures_public_exchange()
-                updated: dict[str, WhaleSignal] = {}
                 with self._lock:
                     prev_signals = dict(self._whale_signals)
-
                 now_ms = int(time.time() * 1000)
-                for sym in DEFAULT_SYMBOLS:
+
+                def _scan_one(sym: str) -> tuple[str, WhaleSignal | None, bool]:
                     perp_sym = f"{sym}:USDT"
                     market_sym = sym.replace("/", "")
                     t0 = time.monotonic()
@@ -861,9 +946,7 @@ class DashboardState:
                         )
                         ob = ex.fetch_order_book(perp_sym, limit=20)
                     except Exception:  # noqa: BLE001
-                        with self._futures_exchange_lock:
-                            self._futures_public_exchange = None
-                        continue
+                        return sym, None, True
 
                     oi_chg_pct = 0.0
                     try:
@@ -892,11 +975,11 @@ class DashboardState:
 
                     latency_ms = (time.monotonic() - t0) * 1000.0
                     if not klines:
-                        continue
+                        return sym, None, False
                     bars = list(klines[:-1]) if now_ms < int(klines[-1][6]) else list(klines)
                     bars = bars[-36:]
                     if len(bars) < 6:
-                        continue
+                        return sym, None, False
 
                     win15 = bars[-3:]
                     tot_usd = sum(float(b[7]) for b in win15)
@@ -1004,7 +1087,7 @@ class DashboardState:
                         f"15m涨跌={ret_15m_pct:+.2f}% | 大户多空变动={top_ls_delta:+.3f} | "
                         f"持续={streak}/2 | 延时={latency_ms:.0f}ms"
                     )
-                    updated[sym] = WhaleSignal(
+                    sig = WhaleSignal(
                         symbol=sym,
                         obi=obi,
                         taker_buy_ratio=tbr,
@@ -1021,7 +1104,20 @@ class DashboardState:
                         ret_15m_pct=round(ret_15m_pct, 2),
                         top_ls_delta=round(top_ls_delta, 4),
                     )
+                    return sym, sig, False
 
+                updated: dict[str, WhaleSignal] = {}
+                had_conn_err = False
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    for sym, sig, err in pool.map(_scan_one, DEFAULT_SYMBOLS):
+                        if err:
+                            had_conn_err = True
+                        elif sig is not None:
+                            updated[sym] = sig
+
+                if had_conn_err and not updated:
+                    with self._futures_exchange_lock:
+                        self._futures_public_exchange = None
                 if updated:
                     with self._lock:
                         self._whale_signals.update(updated)
@@ -1253,7 +1349,7 @@ class DashboardState:
             self._live_available_capital = round(free_stables, 2)
 
         balances.sort(key=lambda b: b.usd_value, reverse=True)
-        return markets, balances[:12], round(total_usd, 2)
+        return markets, balances[:24], round(total_usd, 2)
 
     def _refresh_live_trades(self, exchange: ccxt.Exchange) -> None:
         logs: list[ExecutionLog] = []
@@ -1344,7 +1440,7 @@ class DashboardState:
                     )
                 )
         balances.sort(key=lambda b: (abs(b.strategy_pos) > 0, b.usd_value), reverse=True)
-        return balances[:12]
+        return balances[:24]
 
     def _fetch_live_positions(self, exchange: ccxt.Exchange) -> list[PositionItem]:
         """Fetch real open perpetual futures positions when connected in futures mode."""
@@ -1437,6 +1533,7 @@ class DashboardState:
         try:
             exchange.cancel_order(order_id, target_sym)
             self._refresh_open_orders(exchange)
+            self._invalidate_snapshot_cache()
             return True
         except Exception as exc:  # noqa: BLE001
             self._last_error = f"撤单失败 ({symbol} #{order_id}): {exc}"
@@ -1456,7 +1553,26 @@ class DashboardState:
         return markets
 
     def get_snapshot(self) -> DashboardSnapshot:
-        """Return full real-time dashboard snapshot with live market-tracking strategy updates."""
+        """Return latest snapshot; 7x24 background worker drives ticks autonomously when active."""
+        if self.is_background_worker_running():
+            with self._snapshot_lock:
+                cached = self._latest_snapshot
+            if cached is not None:
+                return cached
+        return self.step_once(from_worker=False)
+
+    def step_once(self, from_worker: bool = False) -> DashboardSnapshot:
+        """Advance market data & strategies by one tick and cache the resulting snapshot."""
+        with self._step_lock:
+            if from_worker:
+                self._worker_ticks += 1
+                self._worker_last_tick_at = _now_iso()
+            snap = self._step_once_locked()
+            with self._snapshot_lock:
+                self._latest_snapshot = snap
+            return snap
+
+    def _step_once_locked(self) -> DashboardSnapshot:
         exchange = self._exchange
         if self._resetting:
             return self._build_demo_snapshot(advance=False)

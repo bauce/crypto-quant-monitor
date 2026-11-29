@@ -112,3 +112,46 @@ def test_futures_pro_v5_default_has_strictly_zero_lookahead_bias() -> None:
     assert res.metrics.liquidated is False
     assert res.metrics.avg_gross_leverage > 0.1
     assert res.metrics.avg_gross_leverage <= cfg.max_gross_leverage + 1e-6
+
+
+def test_futures_pro_zero_lookahead_and_leverage_on_16_coin_universe() -> None:
+    rng = np.random.default_rng(77)
+    n_bars = 720
+    idx = pd.date_range("2026-01-01", periods=n_bars, freq="1h", tz="UTC")
+    symbols = [f"COIN{i}" for i in range(15)]
+    symbols.insert(0, "BTC")
+    universe: dict[str, pd.DataFrame] = {}
+    for i, sym in enumerate(symbols):
+        drift = 0.0004 if i % 2 == 0 else -0.0003
+        rets = rng.normal(drift, 0.009, size=n_bars)
+        close = 100.0 * np.exp(np.cumsum(rets))
+        open_p = np.concatenate([[close[0]], close[:-1]])
+        universe[sym] = pd.DataFrame(
+            {
+                "open": open_p,
+                "high": np.maximum(open_p, close) * 1.004,
+                "low": np.minimum(open_p, close) * 0.996,
+                "close": close,
+                "volume": 1000.0,
+            },
+            index=idx,
+        )
+
+    cfg = FuturesProConfig(
+        slow_horizons=(72, 144),
+        fast_confirm_span=12,
+        mid_confirm_span=48,
+        donchian_window=96,
+        atr_window=24,
+        vol_span=48,
+        btc_fast_span=24,
+        btc_slow_span=96,
+    )
+    assert verify_zero_lookahead(lambda d: generate_futures_pro_weights(d, cfg), universe) is True
+    res = run_futures_pro_backtest(
+        universe,
+        cfg,
+        FuturesBacktestConfig(taker_fee=0.0002, slippage=0.00005),
+    )
+    assert res.metrics.liquidated is False
+    assert res.metrics.avg_gross_leverage <= cfg.max_gross_leverage + 1e-6

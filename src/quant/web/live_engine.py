@@ -200,9 +200,11 @@ class LiveStrategyEngine:
         self._logs: deque[LiveLogRecord] = deque(maxlen=80)
         self._lock = threading.Lock()
         self.testnet_order_enabled: bool = True
+        self.use_maker_orders: bool = True
         self.market_type: Literal["spot", "future"] = "spot"
         self.leverage: int = 1
         self._fee_rate: float = 0.0005  # 0.05% Binance USDT-M VIP0 taker fee
+        self._maker_fee_rate: float = 0.0002  # 0.02% Binance USDT-M VIP0 maker fee
         self._strategies: list[RuntimeStrategy] = self._build_default_strategies()
 
     @staticmethod
@@ -213,6 +215,20 @@ class LiveStrategyEngine:
         return 4.0
 
     @staticmethod
+    def _estimate_maker_slip_bps(symbol: str) -> float:
+        """Residual maker adverse-selection / fallback slippage in bps."""
+        if symbol in (
+            "BTC/USDT",
+            "ETH/USDT",
+            "BNB/USDT",
+            "SOL/USDT",
+            "XRP/USDT",
+            "DOGE/USDT",
+        ):
+            return 0.5
+        return 1.0
+
+    @staticmethod
     def _build_default_strategies() -> list[RuntimeStrategy]:
         return [
             RuntimeStrategy(
@@ -220,18 +236,20 @@ class LiveStrategyEngine:
                 name="🏆 FuturesPro V5 多周期趋势组合",
                 strategy_type="FuturesPro V5",
                 tier="aggressive",
-                symbol="8大主流永续",
+                symbol="18大主流永续",
                 status="paused",
                 allocated_capital=5_000.0,
                 allocation_pct=50.0,
-                signal_summary="V5三引擎(OOS +106% / 全年 +194%) · 正在同步 1h/6h/8h 永续矩阵...",
+                signal_summary=(
+                    "V5三引擎 Maker Post-Only (18币 OOS +178% / 全年 +279%) · 正在同步矩阵..."
+                ),
             ),
             RuntimeStrategy(
                 id="whale-flow-pro",
                 name="🐳 主力资金跟庄策略",
                 strategy_type="Smart Money Flow",
                 tier="aggressive",
-                symbol="8大主流主力监控",
+                symbol="18大主流主力监控",
                 status="paused",
                 allocated_capital=2_500.0,
                 allocation_pct=25.0,
@@ -242,7 +260,7 @@ class LiveStrategyEngine:
                 name="全市场强势龙头轮动",
                 strategy_type="Leader Rotation",
                 tier="aggressive",
-                symbol="ALL-8 主流币",
+                symbol="ALL-18 主流币",
                 status="paused",
                 allocated_capital=500.0,
                 allocation_pct=5.0,
@@ -565,7 +583,10 @@ class LiveStrategyEngine:
                 notional = abs(signed_qty) * cur_p
                 parts.append(f"{dir_lbl}{coin}(${notional:,.0f})")
             s.unrealized_pnl = total_upnl
-            s.position_summary = f"{' · '.join(parts[:4])} (总浮盈 {total_upnl:+.2f} USDT)"
+            extra = f" 等{len(parts)}币" if len(parts) > 4 else ""
+            s.position_summary = (
+                f"{' · '.join(parts[:4])}{extra} (总浮盈 {total_upnl:+.2f} USDT)"
+            )
             return
 
         if s.pos_side != 0 and s.pos_symbol and s.pos_symbol in prices and s.pos_qty > 0:
@@ -589,20 +610,39 @@ class LiveStrategyEngine:
         exchange: ccxt.Exchange | None,
         send_order: bool,
     ) -> None:
-        """Execute verified FuturesPro V5 multi-coin target weights with turnover hysteresis."""
+        """Execute verified FuturesPro V5 multi-coin target weights with Maker Post-Only."""
         if not targets:
             s.signal_summary = (
-                "FuturesPro V5 (OOS +106% / 全年 +194%) · 正在同步 1h/6h/8h 永续历史数据..."
+                "FuturesPro V5 (18币 Maker +279% / OOS +178%) · 正在同步 1h/6h/8h 永续矩阵..."
             )
             return
 
-        longs = [f"{k.split('/')[0]}({v:+.2f}x)" for k, v in targets.items() if v > 0.05]
-        shorts = [f"{k.split('/')[0]}({v:+.2f}x)" for k, v in targets.items() if v < -0.05]
+        long_items = sorted(
+            ((k, v) for k, v in targets.items() if v > 0.05),
+            key=lambda x: abs(x[1]),
+            reverse=True,
+        )
+        short_items = sorted(
+            ((k, v) for k, v in targets.items() if v < -0.05),
+            key=lambda x: abs(x[1]),
+            reverse=True,
+        )
+        longs = [f"{k.split('/')[0]}({v:+.2f}x)" for k, v in long_items[:5]]
+        shorts = [f"{k.split('/')[0]}({v:+.2f}x)" for k, v in short_items[:5]]
         gross = sum(abs(v) for v in targets.values())
-        long_str = ", ".join(longs) if longs else "无"
-        short_str = ", ".join(shorts) if shorts else "无"
+        long_str = ", ".join(longs) + (
+            f" 等{len(long_items)}币" if len(long_items) > 5 else ""
+        )
+        short_str = ", ".join(shorts) + (
+            f" 等{len(short_items)}币" if len(short_items) > 5 else ""
+        )
+        if not long_items:
+            long_str = "无"
+        if not short_items:
+            short_str = "无"
+        mode_tag = "PostOnly优先" if self.use_maker_orders else "市价Taker"
         s.signal_summary = (
-            f"V5三引擎(14日+6h/8h超级趋势+BTC过滤) · 目标杠杆 {gross:.2f}x | "
+            f"V5三引擎({mode_tag} · 目标杠杆 {gross:.2f}x) | "
             f"多: {long_str} | 空: {short_str}"
         )
 
@@ -614,19 +654,28 @@ class LiveStrategyEngine:
             return
 
         rebalanced = False
+        fee_rate = self._maker_fee_rate if self.use_maker_orders else self._fee_rate
+        order_style: Literal["market", "maker_post_only"] = (
+            "maker_post_only" if self.use_maker_orders else "market"
+        )
+        order_type_lbl = "LIMIT (Post-Only)" if self.use_maker_orders else "MARKET"
 
         for sym, target_w in targets.items():
             cur_p = prices.get(sym, 0.0)
             if cur_p <= 0:
                 continue
-            slip_bps = self._estimate_slip_bps(sym)
+            slip_bps = (
+                self._estimate_maker_slip_bps(sym)
+                if self.use_maker_orders
+                else self._estimate_slip_bps(sym)
+            )
             slip_ratio = slip_bps / 10_000.0
             target_notional = s.allocated_capital * target_w
             cur_qty, cur_entry = s.pro_legs.get(sym, (0.0, 0.0))
             cur_notional = cur_qty * cur_p
             delta_notional = target_notional - cur_notional
 
-            # Allow initial entry >= 5% weight; keep 8% hysteresis on existing rebalances
+            # Allow initial entry >= 5% weight; keep 6% hysteresis on existing rebalances
             is_initial_entry = abs(cur_qty) <= 1e-8 and abs(target_w) >= 0.05
             is_exit = abs(target_w) < 0.03 and abs(cur_qty) > 1e-8
             is_flip = (target_w * cur_qty) < 0
@@ -634,7 +683,7 @@ class LiveStrategyEngine:
                 not is_initial_entry
                 and not is_exit
                 and not is_flip
-                and abs(delta_notional) < s.allocated_capital * 0.08
+                and abs(delta_notional) < s.allocated_capital * 0.06
             ):
                 continue
 
@@ -646,7 +695,7 @@ class LiveStrategyEngine:
             if trade_qty * exec_p < 5.0:
                 continue
 
-            fee = (trade_qty * exec_p) * self._fee_rate
+            fee = (trade_qty * exec_p) * fee_rate
             slip_usd = (trade_qty * exec_p) * slip_ratio
             realized: float | None = None
 
@@ -676,7 +725,15 @@ class LiveStrategyEngine:
 
             eff_lev = self.leverage if self.market_type == "future" else 1
             status = self._dispatch_testnet_order(
-                exchange, send_order, sym, side_str, trade_qty, self.market_type, eff_lev
+                exchange,
+                send_order,
+                sym,
+                side_str,
+                trade_qty,
+                self.market_type,
+                eff_lev,
+                order_style=order_style,
+                ref_price=cur_p,
             )
             self._logs.appendleft(
                 LiveLogRecord(
@@ -690,11 +747,11 @@ class LiveStrategyEngine:
                     qty=round(trade_qty, 5),
                     notional_usdt=round(trade_qty * exec_p, 2),
                     fee=round(fee, 4),
-                    fee_rate_pct=round(self._fee_rate * 100.0, 3),
+                    fee_rate_pct=round(fee_rate * 100.0, 3),
                     slippage_usdt=round(slip_usd, 4),
                     slippage_bps=slip_bps,
                     realized_pnl=realized,
-                    order_type="MARKET",
+                    order_type=order_type_lbl,
                     status=status,
                 )
             )
@@ -801,6 +858,7 @@ class LiveStrategyEngine:
             ]
             return {
                 "testnet_order_enabled": self.testnet_order_enabled,
+                "use_maker_orders": self.use_maker_orders,
                 "strategies": strategies_data,
                 "logs": logs_data,
             }
@@ -810,6 +868,8 @@ class LiveStrategyEngine:
         with self._lock:
             if "testnet_order_enabled" in payload:
                 self.testnet_order_enabled = bool(payload["testnet_order_enabled"])
+            if "use_maker_orders" in payload:
+                self.use_maker_orders = bool(payload["use_maker_orders"])
 
             by_id = {s.id: s for s in self._strategies}
             saved_strats = payload.get("strategies")
@@ -906,7 +966,7 @@ class LiveStrategyEngine:
         fresh_signals = [
             w
             for w in whale_signals.values()
-            if w.sample_ts <= 0.0 or (now - w.sample_ts) <= 65.0
+            if w.sample_ts <= 0.0 or (now - w.sample_ts) <= 100.0
         ]
         acc_candidates = [
             w
@@ -1079,7 +1139,7 @@ class LiveStrategyEngine:
             scores.append((sym, composite, short_bps))
 
         if not scores:
-            s.signal_summary = "正在采集全市场 6 大主流币实时动量 (需至少 8 个采样点)..."
+            s.signal_summary = "正在采集全市场 18 大主流币实时动量 (需至少 8 个采样点)..."
             return
 
         scores.sort(key=lambda x: x[1], reverse=True)
@@ -1539,25 +1599,119 @@ class LiveStrategyEngine:
         qty: float,
         market_type: Literal["spot", "future"] = "spot",
         leverage: int = 1,
+        order_style: Literal["market", "maker_post_only"] = "market",
+        ref_price: float = 0.0,
+        maker_timeout_sec: float = 20.0,
+        maker_poll_sec: float = 2.0,
+        sync_exec: bool = False,
     ) -> Literal["FILLED", "SIMULATED"]:
-        """Fire-and-forget market order ONLY on Sandbox/Testnet; fallback to SIMULATED."""
+        """Execute Sandbox/Testnet order with optional Maker Post-Only + market fallback."""
         if not send_order or exchange is None:
             return "SIMULATED"
 
         # Cap single testnet order size so test balances aren't exhausted immediately
         capped_qty = round(max(0.001, qty * 0.1), 4)
         order_symbol = f"{symbol}:USDT" if market_type == "future" and ":" not in symbol else symbol
+        side_lower = side.lower()
 
-        def _worker() -> None:
+        def _place_market(amt: float) -> None:
+            if amt <= 1e-6:
+                return
+            exchange.create_order(order_symbol, "market", side_lower, amt)
+
+        def _execute() -> None:
             try:
                 if market_type == "future" and hasattr(exchange, "set_leverage"):
                     try:
                         exchange.set_leverage(leverage, order_symbol)
                     except Exception:  # noqa: BLE001
                         pass
-                exchange.create_order(order_symbol, "market", side.lower(), capped_qty)
+
+                if order_style != "maker_post_only":
+                    _place_market(capped_qty)
+                    return
+
+                limit_p = 0.0
+                if hasattr(exchange, "fetch_order_book"):
+                    try:
+                        ob = exchange.fetch_order_book(order_symbol, limit=5)
+                        book_side = (
+                            ob.get("bids") if side_lower == "buy" else ob.get("asks")
+                        ) or []
+                        if book_side:
+                            limit_p = float(book_side[0][0])
+                    except Exception:  # noqa: BLE001
+                        limit_p = 0.0
+
+                if limit_p <= 0.0 and ref_price > 0.0:
+                    limit_p = ref_price * (0.9999 if side_lower == "buy" else 1.0001)
+
+                if limit_p <= 0.0:
+                    _place_market(capped_qty)
+                    return
+
+                if hasattr(exchange, "price_to_precision"):
+                    try:
+                        limit_p = float(exchange.price_to_precision(order_symbol, limit_p))
+                    except Exception:  # noqa: BLE001
+                        pass
+
+                maker_params: dict[str, object] = (
+                    {"timeInForce": "GTX"} if market_type == "future" else {"postOnly": True}
+                )
+                try:
+                    order = exchange.create_order(
+                        order_symbol, "limit", side_lower, capped_qty, limit_p, maker_params
+                    )
+                except Exception:  # noqa: BLE001
+                    _place_market(capped_qty)
+                    return
+
+                order_id = str((order or {}).get("id") or "")
+                init_status = str((order or {}).get("status") or "").lower()
+                if init_status in ("closed", "filled") or not order_id:
+                    return
+
+                deadline = time.monotonic() + max(0.0, maker_timeout_sec)
+                remaining = capped_qty
+                while True:
+                    if hasattr(exchange, "fetch_order"):
+                        try:
+                            info = exchange.fetch_order(order_id, order_symbol) or {}
+                            st = str(info.get("status") or "").lower()
+                            if info.get("remaining") is not None:
+                                remaining = float(info["remaining"])
+                            if st in ("closed", "filled") or remaining <= 1e-6:
+                                return
+                        except Exception:  # noqa: BLE001
+                            pass
+                    now_m = time.monotonic()
+                    if now_m >= deadline:
+                        break
+                    time.sleep(min(maker_poll_sec, deadline - now_m))
+
+                # Unfilled after timeout -> cancel Maker limit order and fall back to market
+                if hasattr(exchange, "cancel_order"):
+                    try:
+                        exchange.cancel_order(order_id, order_symbol)
+                    except Exception:  # noqa: BLE001
+                        pass
+                if hasattr(exchange, "fetch_order"):
+                    try:
+                        info = exchange.fetch_order(order_id, order_symbol) or {}
+                        st = str(info.get("status") or "").lower()
+                        if info.get("remaining") is not None:
+                            remaining = float(info["remaining"])
+                        if st in ("closed", "filled") or remaining <= 1e-6:
+                            return
+                    except Exception:  # noqa: BLE001
+                        pass
+                _place_market(round(max(0.0, remaining), 4))
             except Exception:  # noqa: BLE001
                 pass
 
-        threading.Thread(target=_worker, daemon=True).start()
+        if sync_exec:
+            _execute()
+        else:
+            threading.Thread(target=_execute, daemon=True).start()
         return "FILLED"

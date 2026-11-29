@@ -5,7 +5,8 @@ from __future__ import annotations
 import base64
 import os
 import secrets
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request, Response
@@ -25,8 +26,17 @@ STATIC_DIR = Path(__file__).parent / "static"
 
 
 def create_app(state: DashboardState | None = None) -> FastAPI:
-    app = FastAPI(title="Quant Local Monitor", version="0.2.0")
     dashboard_state = state or DashboardState()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        dashboard_state.start_background_loop()
+        try:
+            yield
+        finally:
+            dashboard_state.stop_background_loop()
+
+    app = FastAPI(title="Quant Local Monitor", version="0.3.0", lifespan=lifespan)
 
     @app.middleware("http")
     async def optional_basic_auth(

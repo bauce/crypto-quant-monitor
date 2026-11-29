@@ -17,6 +17,16 @@ SYMBOLS = [
     "XRP/USDT:USDT",
     "AVAX/USDT:USDT",
     "ARB/USDT:USDT",
+    "LINK/USDT:USDT",
+    "SUI/USDT:USDT",
+    "AAVE/USDT:USDT",
+    "NEAR/USDT:USDT",
+    "UNI/USDT:USDT",
+    "LTC/USDT:USDT",
+    "ADA/USDT:USDT",
+    "APT/USDT:USDT",
+    "OP/USDT:USDT",
+    "DOT/USDT:USDT",
 ]
 
 DATA_DIR = Path("data/raw/futures")

@@ -31,7 +31,7 @@ class FuturesProConfig(BaseModel):
     atr_mult: float = Field(default=5.5, gt=1.0)
     vol_span: int = Field(default=96, ge=12)
     target_daily_vol: float = Field(default=0.045, gt=0.005, le=0.15)
-    max_gross_leverage: float = Field(default=4.5, gt=0.5, le=12.0)
+    max_gross_leverage: float = Field(default=3.5, gt=0.5, le=12.0)
     max_single_weight: float = Field(default=1.25, gt=0.1, le=3.0)
     rebalance_every: int = Field(default=24, ge=1)
     turnover_buffer: float = Field(default=0.06, ge=0.0)
@@ -48,6 +48,12 @@ class FuturesProConfig(BaseModel):
     btc_slow_span: int = Field(default=288, ge=24)
     use_dd_throttle: bool = Field(default=False)
     bars_per_day: int = Field(default=24, gt=0)
+
+
+def _portfolio_corr_factor(n_coins: int) -> float:
+    """Portfolio variance normalizer anchored at 8 coins."""
+    n = max(1, n_coins)
+    return float(np.sqrt(max(1.0, n / 8.0) * (1.0 + 0.65 * (n - 1))))
 
 
 def _btc_regime_direction(closes: pd.DataFrame, cfg: FuturesProConfig) -> pd.Series:
@@ -94,7 +100,7 @@ def _aligned_tsmom_weights(
     sig = slow_score.where(~disagree, 0.0)
 
     n_coins = max(1, closes.shape[1])
-    corr_factor = np.sqrt(1.0 + 0.65 * (n_coins - 1))
+    corr_factor = _portfolio_corr_factor(n_coins)
     per_coin_tvol = cfg.target_daily_vol / max(1.0, corr_factor)
     raw_w = (sig * (per_coin_tvol / daily_vol)).fillna(0.0)
 
@@ -170,7 +176,7 @@ def _chandelier_donchian_weights(
     ext = np.zeros(n_cols, dtype=float)
     held_w = np.zeros(n_cols, dtype=float)
 
-    corr_factor = np.sqrt(1.0 + 0.65 * (n_cols - 1))
+    corr_factor = _portfolio_corr_factor(n_cols)
     per_coin_tvol = cfg.target_daily_vol / max(1.0, corr_factor)
     warmup = max(cfg.donchian_window, cfg.atr_window, cfg.vol_span) + 1
 
@@ -235,7 +241,7 @@ def _supertrend_tf_weights(
     brake = np.where(vr > 1.4, 1.4 / vr, 1.0)
 
     w_1h = pd.DataFrame(0.0, index=cl_df.index, columns=cl_df.columns)
-    corr_f = np.sqrt(1.0 + 0.65 * (cl_df.shape[1] - 1))
+    corr_f = _portfolio_corr_factor(cl_df.shape[1])
     per_tvol = cfg.st_target_daily_vol / max(1.0, corr_f)
     epoch = pd.Timestamp("1970-01-01", tz=cl_df.index.tz)
 

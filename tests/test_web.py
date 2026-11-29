@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import base64
+import time
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
-from quant.web.live_engine import WhaleSignal, compute_tech_indicators
+from quant.web.live_engine import LiveStrategyEngine, WhaleSignal, compute_tech_indicators
 from quant.web.server import create_app
 from quant.web.state import DEFAULT_SYMBOLS, ConnectRequest, DashboardState
 
@@ -20,6 +21,7 @@ def _demo_state() -> DashboardState:
         credentials_path=None,
         runtime_state_path=None,
         auto_load_saved=False,
+        enable_background_worker=False,
     )
 
 
@@ -42,7 +44,7 @@ def test_snapshot_returns_demo_pnl_markets_and_strategies() -> None:
     assert data["pnl"]["total_equity"] > 0
     assert "strategy_pnl" in data["pnl"]
     assert len(data["equity_curve"]) >= 40
-    assert len(data["markets"]) == 8
+    assert len(data["markets"]) == len(DEFAULT_SYMBOLS)
     assert len(data["strategies"]) == 10
     assert isinstance(data["logs"], list)
 
@@ -173,6 +175,7 @@ def test_save_and_delete_credentials_file(tmp_path: Path) -> None:
         credentials_path=cred_file,
         runtime_state_path=None,
         auto_load_saved=False,
+        enable_background_worker=False,
     )
     req = ConnectRequest(
         exchange_id="binance",
@@ -365,6 +368,7 @@ def test_runtime_state_persists_and_recovers_across_restart(tmp_path: Path) -> N
         credentials_path=None,
         runtime_state_path=runtime_file,
         auto_load_saved=False,
+        enable_background_worker=False,
     )
     client1 = TestClient(create_app(s1))
     # Enable grid-eth & futures-pro-v4, and update leader-rotation allocation
@@ -387,6 +391,7 @@ def test_runtime_state_persists_and_recovers_across_restart(tmp_path: Path) -> N
         credentials_path=None,
         runtime_state_path=runtime_file,
         auto_load_saved=True,
+        enable_background_worker=False,
     )
     assert s2._runtime_restored is True
     by_id = {st.id: st for st in s2._engine.strategies}
@@ -571,14 +576,17 @@ def test_futures_pro_allows_small_initial_entry_weights_with_rebalance_hysteresi
     for s in state._engine.strategies:
         s.status = "running" if s.id == "futures-pro-v4" else "paused"
 
-    # Initial -0.07x weight (>= 0.05 threshold, < 0.08 hysteresis) must still enter
+    # Initial -0.07x weight (>= 0.05 threshold, < 0.06 hysteresis) must still enter with Maker log
     state._engine.on_market_tick(prices, chgs, futures_pro_targets={"BTC/USDT": -0.07})
     pro = next(s for s in state._engine.strategies if s.id == "futures-pro-v4")
     assert "BTC/USDT" in pro.pro_legs
     assert pro.trades_count == 1
-    assert state._engine.logs[0].slippage_bps == 2.5
+    first_log = state._engine.logs[0]
+    assert first_log.order_type == "LIMIT (Post-Only)"
+    assert first_log.fee_rate_pct == 0.02
+    assert first_log.slippage_bps == 0.5
 
-    # Minor delta (-0.07x -> -0.10x = 3% < 8% hysteresis) stays suppressed
+    # Minor delta (-0.07x -> -0.10x = 3% < 6% hysteresis) stays suppressed
     pro.last_trade_mono = 0.0
     state._engine.on_market_tick(prices, chgs, futures_pro_targets={"BTC/USDT": -0.10})
     assert pro.trades_count == 1
@@ -722,3 +730,139 @@ def test_health_and_optional_dashboard_basic_auth(monkeypatch: pytest.MonkeyPatc
         client.get("/api/snapshot", headers={"Authorization": f"Basic {good_tok}"}).status_code
         == 200
     )
+
+
+def test_background_worker_runs_7x24_via_lifespan_without_snapshot_polls() -> None:
+    state = DashboardState(
+        seed=1,
+        enable_public_market_fetch=False,
+        credentials_path=None,
+        runtime_state_path=None,
+        auto_load_saved=False,
+        enable_background_worker=True,
+        worker_interval_sec=0.05,
+    )
+    with TestClient(create_app(state)) as client:
+        time.sleep(0.25)
+        assert state.is_background_worker_running() is True
+        assert state._worker_ticks >= 2
+        assert len(state._engine._ticks["BTC/USDT"]) >= 2
+
+        snap = client.get("/api/snapshot").json()
+        assert snap["connection"]["worker_running"] is True
+        assert snap["connection"]["worker_ticks"] >= 2
+
+    assert state.is_background_worker_running() is False
+
+
+def test_maker_post_only_order_fills_and_falls_back_to_market_on_timeout() -> None:
+    class _MakerExchange:
+        def __init__(self, *, reject_gtx: bool = False, keep_open: bool = False) -> None:
+            self.reject_gtx = reject_gtx
+            self.keep_open = keep_open
+            self.calls: list[tuple[str, str, str, float, float | None, object]] = []
+            self.canceled: list[tuple[str, str]] = []
+            self.leverage_calls: list[tuple[int, str]] = []
+
+        def set_leverage(self, lev: int, sym: str) -> None:
+            self.leverage_calls.append((lev, sym))
+
+        def fetch_order_book(self, sym: str, limit: int = 5) -> dict[str, list[list[float]]]:
+            return {"bids": [[59995.0, 2.0]], "asks": [[60005.0, 2.0]]}
+
+        def price_to_precision(self, sym: str, price: float) -> str:
+            return f"{price:.2f}"
+
+        def create_order(
+            self,
+            sym: str,
+            order_type: str,
+            side: str,
+            amount: float,
+            price: float | None = None,
+            params: dict[str, object] | None = None,
+        ) -> dict[str, object]:
+            self.calls.append((sym, order_type, side, amount, price, params))
+            if order_type == "limit" and self.reject_gtx:
+                raise RuntimeError("Post Only order rejected")
+            if order_type == "limit":
+                return {
+                    "id": "lim-1",
+                    "status": "open" if self.keep_open else "closed",
+                    "remaining": amount if self.keep_open else 0.0,
+                }
+            return {"id": "mkt-1", "status": "closed", "remaining": 0.0}
+
+        def fetch_order(self, order_id: str, sym: str) -> dict[str, object]:
+            if self.keep_open:
+                return {"id": order_id, "status": "open", "remaining": 0.1}
+            return {"id": order_id, "status": "closed", "remaining": 0.0}
+
+        def cancel_order(self, order_id: str, sym: str) -> dict[str, object]:
+            self.canceled.append((order_id, sym))
+            return {"id": order_id, "status": "canceled"}
+
+    # 1. Maker Post-Only fills cleanly at best bid without fallback
+    ex_fill = _MakerExchange(reject_gtx=False, keep_open=False)
+    st1 = LiveStrategyEngine._dispatch_testnet_order(
+        ex_fill,  # type: ignore[arg-type]
+        True,
+        "BTC/USDT",
+        "BUY",
+        1.0,
+        market_type="future",
+        leverage=3,
+        order_style="maker_post_only",
+        ref_price=60000.0,
+        maker_timeout_sec=0.01,
+        maker_poll_sec=0.005,
+        sync_exec=True,
+    )
+    assert st1 == "FILLED"
+    assert len(ex_fill.calls) == 1
+    assert ex_fill.calls[0][1] == "limit"
+    assert ex_fill.calls[0][4] == 59995.0
+    assert ex_fill.calls[0][5] == {"timeInForce": "GTX"}
+    assert ex_fill.canceled == []
+
+    # 2. Maker Post-Only times out -> cancels limit order and falls back to market
+    ex_timeout = _MakerExchange(reject_gtx=False, keep_open=True)
+    LiveStrategyEngine._dispatch_testnet_order(
+        ex_timeout,  # type: ignore[arg-type]
+        True,
+        "BTC/USDT",
+        "SELL",
+        1.0,
+        market_type="future",
+        leverage=3,
+        order_style="maker_post_only",
+        ref_price=60000.0,
+        maker_timeout_sec=0.015,
+        maker_poll_sec=0.005,
+        sync_exec=True,
+    )
+    assert len(ex_timeout.calls) == 2
+    assert ex_timeout.calls[0][1] == "limit"
+    assert ex_timeout.calls[0][4] == 60005.0
+    assert ex_timeout.canceled == [("lim-1", "BTC/USDT:USDT")]
+    assert ex_timeout.calls[1][1] == "market"
+
+    # 3. Post-Only immediately rejected -> falls back straight to market order
+    ex_rej = _MakerExchange(reject_gtx=True)
+    LiveStrategyEngine._dispatch_testnet_order(
+        ex_rej,  # type: ignore[arg-type]
+        True,
+        "BTC/USDT",
+        "BUY",
+        1.0,
+        market_type="future",
+        leverage=3,
+        order_style="maker_post_only",
+        ref_price=60000.0,
+        maker_timeout_sec=0.01,
+        maker_poll_sec=0.005,
+        sync_exec=True,
+    )
+    assert len(ex_rej.calls) == 2
+    assert ex_rej.calls[0][1] == "limit"
+    assert ex_rej.calls[1][1] == "market"
