@@ -2,9 +2,10 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b0f17" />
   <title>Quant Monitor · 本地量化交易监控台</title>
-  <link rel="stylesheet" href="/static/styles.css?v=7" />
+  <link rel="stylesheet" href="/static/styles.css?v=8" />
 </head>
 <body>
   <div class="app-shell">
@@ -142,8 +143,8 @@
           <h2>账户资产与持仓</h2>
           <span class="meta-text">估值按最新主网价折算 · 单位已标注</span>
         </div>
-        <div class="table-wrap balances-wrap">
-          <table class="sticky-table">
+        <div tabindex="0" role="region" aria-label="账户资产与持仓" class="table-wrap balances-wrap">
+          <table class="sticky-table sticky-first-col">
             <thead>
               <tr>
                 <th>币种</th>
@@ -165,8 +166,8 @@
         <h2>永续合约实时持仓 (USDT-M Futures)</h2>
         <span id="positions-meta" class="meta-text">多空双向 · 实时强平价与浮盈监控</span>
       </div>
-      <div class="table-wrap">
-        <table class="sticky-table">
+      <div tabindex="0" role="region" aria-label="永续合约实时持仓" class="table-wrap">
+        <table class="sticky-table sticky-first-col">
           <thead>
             <tr>
               <th>合约标的</th>
@@ -190,8 +191,8 @@
         <h2>交易所当前挂单 (Open Orders)</h2>
         <span id="open-orders-meta" class="meta-text">重启后自动从交易所找回未成交挂单</span>
       </div>
-      <div class="table-wrap">
-        <table class="sticky-table">
+      <div tabindex="0" role="region" aria-label="交易所当前挂单" class="table-wrap">
+        <table class="sticky-table sticky-first-col">
           <thead>
             <tr>
               <th>时间</th>
@@ -212,10 +213,10 @@
     <section class="card">
       <div class="card-header">
         <h2>大盘实时行情（秒级跟踪）</h2>
-        <span id="market-breadth" class="meta-text">主流币种监控</span>
+        <span id="market-breadth" class="meta-text">主流币种监控 · 点击信号标签可看详情</span>
       </div>
-      <div class="table-wrap">
-        <table>
+      <div tabindex="0" role="region" aria-label="大盘实时行情" class="table-wrap">
+        <table class="sticky-table sticky-first-col">
           <thead>
             <tr>
               <th>交易对</th>
@@ -256,11 +257,11 @@
       <div class="card logs-card">
         <div class="card-header">
           <h2>实时成交与执行日志</h2>
-          <span class="meta-text">表头已冻结 · 鼠标悬停任意行查看手续费与滑点明细</span>
+          <span class="meta-text">表头已冻结 · 悬停或点击任意行查看手续费与滑点明细</span>
         </div>
         <div class="logs-body-shell">
-          <div class="table-wrap logs-wrap">
-            <table class="sticky-table">
+          <div tabindex="0" role="region" aria-label="实时成交与执行日志" class="table-wrap logs-wrap">
+            <table class="sticky-table sticky-first-col">
               <thead>
                 <tr>
                   <th>时间</th>
@@ -281,6 +282,6 @@
   </div>
 
   <div id="log-tooltip" class="log-tooltip hidden"></div>
-  <script src="/static/app.js?v=9"></script>
+  <script src="/static/app.js?v=10"></script>
 </body>
 </html>

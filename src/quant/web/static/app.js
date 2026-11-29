@@ -5,7 +5,17 @@ let isEditingAlloc = false;
 let latestAvailableCapital = 10000;
 let latestStrategyMaxPct = {};
 let latestStrategies = [];
+let latestMarkets = [];
 let latestLogs = [];
+let tooltipPinned = false;
+
+function escHtml(val) {
+  return String(val ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
 
 function fmtUsd(val) {
   return Number(val).toLocaleString("en-US", {
@@ -259,13 +269,14 @@ function renderSnapshot(data) {
   }
 
   // Markets
-  const upCount = data.markets.filter((m) => m.change_24h_pct >= 0).length;
+  latestMarkets = data.markets || [];
+  const upCount = latestMarkets.filter((m) => m.change_24h_pct >= 0).length;
   document.getElementById("market-breadth").textContent =
-    `${conn.market_source} · 上涨 ${upCount} / 下跌 ${data.markets.length - upCount}`;
+    `${conn.market_source} · 上涨 ${upCount} / 下跌 ${latestMarkets.length - upCount} · 点击信号可看详情`;
 
   const mktBody = document.getElementById("markets-body");
-  mktBody.innerHTML = data.markets
-    .map((m) => {
+  mktBody.innerHTML = latestMarkets
+    .map((m, idx) => {
       const cls = m.change_24h_pct >= 0 ? "up" : "down";
       const sigToneCls =
         m.tech_tone === "bull" ? "sig-bull" : m.tech_tone === "bear" ? "sig-bear" : "sig-neutral";
@@ -279,8 +290,8 @@ function renderSnapshot(data) {
         <td class="num">${m.high_24h} / ${m.low_24h}</td>
         <td class="num">${fmtVolume(m.quote_volume_24h)}</td>
         <td class="num ${m.funding_rate_pct >= 0 ? "up" : "down"}">${fmtSigned(m.funding_rate_pct, "%")}</td>
-        <td class="num"><span class="sig-pill ${sigToneCls}" title="${m.tech_detail || ""}">${m.tech_signal || "预热中"}</span></td>
-        <td class="num"><span class="sig-pill ${whaleToneCls}" title="${m.whale_detail || ""}">${m.whale_signal || "分析中"}</span></td>
+        <td class="num"><span class="sig-pill ${sigToneCls}" title="${escHtml(m.tech_detail)}" onclick="showSignalTooltip(event, ${idx}, 'tech')">${escHtml(m.tech_signal || "预热中")}</span></td>
+        <td class="num"><span class="sig-pill ${whaleToneCls}" title="${escHtml(m.whale_detail)}" onclick="showSignalTooltip(event, ${idx}, 'whale')">${escHtml(m.whale_signal || "分析中")}</span></td>
         <td class="num">${renderSparkline(m.sparkline, m.change_24h_pct >= 0)}</td>
       </tr>`;
     })
@@ -401,7 +412,7 @@ function renderSnapshot(data) {
           ? `<span class="${l.realized_pnl >= 0 ? "up" : "down"}">${fmtSigned(l.realized_pnl)} <span class="unit">USDT</span></span>`
           : `<span class="muted-zero">开仓</span>`;
         return `
-      <tr class="log-row" onmouseenter="showLogTooltip(event, ${idx})" onmousemove="moveLogTooltip(event)" onmouseleave="hideLogTooltip()">
+      <tr class="log-row" onmouseenter="showLogTooltip(event, ${idx})" onmousemove="moveLogTooltip(event)" onmouseleave="hideLogTooltip()" onclick="toggleLogTooltip(event, ${idx})">
         <td class="mono">${l.timestamp}</td>
         <td>${l.strategy_name}</td>
         <td><strong>${l.symbol}</strong> <span class="${l.side === "BUY" ? "side-buy" : "side-sell"}">${l.side}</span></td>
@@ -518,7 +529,8 @@ async function commitAllocAmt(strategyId, amtVal) {
   }
 }
 
-function showLogTooltip(event, idx) {
+function showLogTooltip(event, idx, pin = false) {
+  if (tooltipPinned && !pin) return;
   const l = latestLogs[idx];
   const tip = document.getElementById("log-tooltip");
   if (!l || !tip) return;
@@ -538,12 +550,15 @@ function showLogTooltip(event, idx) {
 
   tip.innerHTML = `
     <div class="log-tooltip-title">
-      <span>${l.strategy_name}</span>
-      <span class="${l.side === "BUY" ? "side-buy" : "side-sell"}">${l.symbol} ${l.side}</span>
+      <span>${escHtml(l.strategy_name)}</span>
+      <span style="display:inline-flex;align-items:center;gap:8px;">
+        <span class="${l.side === "BUY" ? "side-buy" : "side-sell"}">${escHtml(l.symbol)} ${escHtml(l.side)}</span>
+        <button type="button" class="tooltip-close" onclick="closeTooltip()" aria-label="关闭详情">✕</button>
+      </span>
     </div>
     <div class="log-tooltip-row">
       <span class="log-tooltip-key">订单类型</span>
-      <span class="mono">${l.order_type || "MARKET"}</span>
+      <span class="mono">${escHtml(l.order_type || "MARKET")}</span>
     </div>
     <div class="log-tooltip-row">
       <span class="log-tooltip-key">成交名义金额</span>
@@ -567,6 +582,41 @@ function showLogTooltip(event, idx) {
     </div>
     ${pnlRow}
   `;
+  tooltipPinned = pin;
+  tip.classList.toggle("tooltip-pinned", pin);
+  tip.classList.remove("hidden");
+  moveLogTooltip(event);
+}
+
+function toggleLogTooltip(event, idx) {
+  event.stopPropagation();
+  showLogTooltip(event, idx, true);
+}
+
+function showSignalTooltip(event, idx, kind) {
+  event.stopPropagation();
+  const m = latestMarkets[idx];
+  const tip = document.getElementById("log-tooltip");
+  if (!m || !tip) return;
+  const isWhale = kind === "whale";
+  const title = isWhale ? `${m.symbol} 主力资金雷达` : `${m.symbol} 技术指标追踪`;
+  const badge = isWhale ? m.whale_signal || "分析中" : m.tech_signal || "预热中";
+  const detail = isWhale
+    ? m.whale_detail || "正在采集 5m CVD / OI / 大户多空数据..."
+    : m.tech_detail || "正在采集实时价格序列...";
+
+  tip.innerHTML = `
+    <div class="log-tooltip-title">
+      <span>${escHtml(title)}</span>
+      <span style="display:inline-flex;align-items:center;gap:8px;">
+        <span class="tag">${escHtml(badge)}</span>
+        <button type="button" class="tooltip-close" onclick="closeTooltip()" aria-label="关闭详情">✕</button>
+      </span>
+    </div>
+    <div style="color:#cbd5e1;line-height:1.55;white-space:normal;overflow-wrap:break-word;">${escHtml(detail)}</div>
+  `;
+  tooltipPinned = true;
+  tip.classList.add("tooltip-pinned");
   tip.classList.remove("hidden");
   moveLogTooltip(event);
 }
@@ -574,19 +624,44 @@ function showLogTooltip(event, idx) {
 function moveLogTooltip(event) {
   const tip = document.getElementById("log-tooltip");
   if (!tip || tip.classList.contains("hidden")) return;
+  if (window.innerWidth <= 640) return;
   const pad = 14;
-  let left = event.clientX + pad;
-  let top = event.clientY + pad;
-  if (left + 310 > window.innerWidth) left = Math.max(8, event.clientX - 305);
-  if (top + 220 > window.innerHeight) top = Math.max(8, event.clientY - 210);
+  let left = (event?.clientX ?? 24) + pad;
+  let top = (event?.clientY ?? 24) + pad;
+  if (left + 310 > window.innerWidth) left = Math.max(8, (event?.clientX ?? 310) - 305);
+  if (top + 220 > window.innerHeight) top = Math.max(8, (event?.clientY ?? 220) - 210);
   tip.style.left = `${left}px`;
   tip.style.top = `${top}px`;
 }
 
 function hideLogTooltip() {
+  if (tooltipPinned) return;
   const tip = document.getElementById("log-tooltip");
   if (tip) tip.classList.add("hidden");
 }
+
+function closeTooltip() {
+  tooltipPinned = false;
+  const tip = document.getElementById("log-tooltip");
+  if (tip) {
+    tip.classList.remove("tooltip-pinned");
+    tip.classList.add("hidden");
+  }
+}
+
+document.addEventListener("click", (e) => {
+  if (!tooltipPinned) return;
+  const tip = document.getElementById("log-tooltip");
+  if (tip && !tip.contains(e.target)) {
+    closeTooltip();
+  }
+});
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && tooltipPinned) {
+    closeTooltip();
+  }
+});
 
 window.toggleStrategy = toggleStrategy;
 window.startAllocEdit = startAllocEdit;
@@ -594,8 +669,11 @@ window.onAllocSliderInput = onAllocSliderInput;
 window.commitAllocPct = commitAllocPct;
 window.commitAllocAmt = commitAllocAmt;
 window.showLogTooltip = showLogTooltip;
+window.toggleLogTooltip = toggleLogTooltip;
+window.showSignalTooltip = showSignalTooltip;
 window.moveLogTooltip = moveLogTooltip;
 window.hideLogTooltip = hideLogTooltip;
+window.closeTooltip = closeTooltip;
 
 document.getElementById("btn-toggle-api").addEventListener("click", () => {
   const panel = document.getElementById("api-panel");
