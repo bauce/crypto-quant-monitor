@@ -54,13 +54,12 @@
         <label class="field">
           <span>账户类型</span>
           <select id="market-type">
-            <option value="spot">现货 (Spot)</option>
-            <option value="future">U本位永续合约 (Futures)</option>
+            <option value="future" selected>U本位永续合约 (Futures)</option>
           </select>
         </label>
 
         <label class="field">
-          <span>合约杠杆（仅合约生效）</span>
+          <span>合约杠杆 (1x-20x)</span>
           <input id="leverage" type="number" min="1" max="20" value="3" />
         </label>
 
@@ -416,6 +415,6 @@
   </nav>
 
   <div id="log-tooltip" class="log-tooltip hidden"></div>
-  <script src="/static/app.js?v=16"></script>
+  <script src="/static/app.js?v=17"></script>
 </body>
 </html>

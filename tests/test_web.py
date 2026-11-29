@@ -12,6 +12,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from quant.web.live_engine import (
     ExchangeFill,
+    LiveLogRecord,
     LiveStrategyEngine,
     WhaleSignal,
     compute_tech_indicators,
@@ -1747,3 +1748,405 @@ def test_volatility_scaled_slippage_increases_on_altcoins_and_spikes() -> None:
         engine._ticks["BTC/USDT"].append(p)
     spiky_btc = engine._estimate_slip_bps("BTC/USDT")
     assert spiky_btc > calm_btc
+
+
+def test_default_market_type_is_futures_only() -> None:
+    req = ConnectRequest()
+    assert req.market_type == "future"
+    state = _demo_state()
+    assert state._market_type == "future"
+    assert state._engine.market_type == "future"
+    client = TestClient(create_app(state))
+    snap = client.get("/api/snapshot").json()
+    assert snap["connection"]["market_type"] == "future"
+    html = client.get("/").text
+    assert '<option value="spot">' not in html
+    assert '<option value="future" selected>' in html
+
+
+def test_pause_stop_all_and_circuit_breaker_send_real_close_orders_on_sandbox() -> None:
+    class _CloseExchange:
+        def __init__(self) -> None:
+            self.orders: list[tuple[str, str, str, float, object]] = []
+            self.canceled: list[tuple[str, str]] = []
+
+        def set_leverage(self, lev: int, sym: str) -> None:
+            pass
+
+        def fetch_open_orders(self, sym: str | None = None) -> list[dict[str, object]]:
+            return [{"id": "sl-1", "type": "STOP_MARKET", "symbol": sym or "BTC/USDT:USDT"}]
+
+        def cancel_order(self, order_id: str, sym: str) -> dict[str, object]:
+            self.canceled.append((order_id, sym))
+            return {"id": order_id, "status": "canceled"}
+
+        def create_order(
+            self,
+            sym: str,
+            order_type: str,
+            side: str,
+            amount: float,
+            price: float | None = None,
+            params: dict[str, object] | None = None,
+        ) -> dict[str, object]:
+            self.orders.append((sym, order_type, side, amount, params))
+            return {"id": "cls-1", "status": "closed", "average": 100.0, "filled": amount}
+
+    # Mainnet (sandbox=False) must stay strictly read-only even on pause/stop/circuit breaker
+    ex_main = _CloseExchange()
+    st_main = _demo_state()
+    st_main._mode = "live"
+    st_main._sandbox = False
+    st_main._exchange = ex_main  # type: ignore[assignment]
+    pro_m = next(s for s in st_main._engine.strategies if s.id == "futures-pro-v4")
+    pro_m.status = "running"
+    pro_m.pro_legs["BTC/USDT"] = (5.0, 100.0)
+    st_main.toggle_strategy("futures-pro-v4")
+    assert ex_main.orders == []
+
+    # Sandbox must dispatch reduceOnly market close & cancel stop orders
+    ex_sb = _CloseExchange()
+    st_sb = _demo_state()
+    st_sb._mode = "live"
+    st_sb._sandbox = True
+    st_sb._exchange = ex_sb  # type: ignore[assignment]
+    pro_sb = next(s for s in st_sb._engine.strategies if s.id == "futures-pro-v4")
+    pro_sb.status = "running"
+    pro_sb.pro_legs["BTC/USDT"] = (5.0, 100.0)
+    st_sb._engine._exchange_io_lock = None
+    st_sb.toggle_strategy("futures-pro-v4")
+    time.sleep(0.08)
+    assert any(o[2] == "sell" and o[4] == {"reduceOnly": True} for o in ex_sb.orders)
+    assert ("sl-1", "BTC/USDT:USDT") in ex_sb.canceled
+
+    # Risk circuit breaker trip also sends close order on sandbox
+    ex_cb = _CloseExchange()
+    st_cb = _demo_state()
+    st_cb._mode = "live"
+    st_cb._sandbox = True
+    st_cb._exchange = ex_cb  # type: ignore[assignment]
+    st_cb._risk_guard.evaluate(10_000.0)
+    btc_st = next(s for s in st_cb._engine.strategies if s.id == "breakout-btc")
+    btc_st.status = "running"
+    btc_st.pos_symbol = "BTC/USDT"
+    btc_st.pos_side = 1
+    btc_st.pos_qty = 2.0
+    btc_st.entry_price = 100.0
+    st_cb._evaluate_risk_and_record(8_500.0, 0.0)
+    time.sleep(0.08)
+    assert btc_st.status == "paused"
+    assert any(o[2] == "sell" and o[4] == {"reduceOnly": True} for o in ex_cb.orders)
+
+
+def test_partial_reduction_keeps_hard_stop_for_remaining_net_position() -> None:
+    ex_calls: list[tuple[str, str, str, float, object]] = []
+
+    class _PartialStopExchange:
+        def set_leverage(self, lev: int, sym: str) -> None:
+            pass
+
+        def amount_to_precision(self, sym: str, amt: float) -> str:
+            return f"{amt:.2f}"
+
+        def price_to_precision(self, sym: str, price: float) -> str:
+            return f"{price:.2f}"
+
+        def fetch_order_book(self, sym: str, limit: int = 5) -> dict[str, list[list[float]]]:
+            return {"bids": [[100.0, 10.0]], "asks": [[100.0, 10.0]]}
+
+        def fetch_open_orders(self, sym: str | None = None) -> list[dict[str, object]]:
+            return []
+
+        def create_order(
+            self,
+            sym: str,
+            order_type: str,
+            side: str,
+            amount: float,
+            price: float | None = None,
+            params: dict[str, object] | None = None,
+        ) -> dict[str, object]:
+            ex_calls.append((sym, order_type, side, amount, params))
+            return {"id": "ord-1", "status": "closed", "average": 100.0, "filled": amount}
+
+    prices = {sym: 100.0 for sym in DEFAULT_SYMBOLS}
+    chgs = {sym: 0.0 for sym in DEFAULT_SYMBOLS}
+    engine = LiveStrategyEngine(DEFAULT_SYMBOLS)
+    engine.use_maker_orders = False
+    pro = next(s for s in engine.strategies if s.id == "futures-pro-v4")
+    pro.status = "running"
+    pro.allocated_capital = 5000.0
+    # Existing LONG 20 BTC @ $100 ($2000 notional -> weight 0.40x)
+    pro.pro_legs["BTC/USDT"] = (20.0, 100.0)
+
+    # Target drops to 0.20x ($1000 -> 10 BTC) => sell 10 BTC, remaining +10 BTC LONG
+    engine.on_market_tick(
+        prices,
+        chgs,
+        futures_pro_targets={"BTC/USDT": 0.20},
+        exchange=_PartialStopExchange(),  # type: ignore[arg-type]
+        is_sandbox=True,
+    )
+    time.sleep(0.08)
+    mkt = next(c for c in ex_calls if c[1] == "market")
+    sl = next(c for c in ex_calls if c[1] == "STOP_MARKET")
+    assert mkt[2] == "sell"
+    assert mkt[4] == {"reduceOnly": True}
+    # Remaining position is LONG +10 * 0.1 = 1.0 BTC -> protective stop must still be SELL!
+    assert sl[2] == "sell"
+    assert sl[3] == 1.0
+
+
+def test_min_notional_dust_skipped_precision_applied_and_errors_surfaced() -> None:
+    prices = {sym: 100.0 for sym in DEFAULT_SYMBOLS}
+    prices["APT/USDT"] = 0.5
+    chgs = {sym: 0.0 for sym in DEFAULT_SYMBOLS}
+    engine = LiveStrategyEngine(DEFAULT_SYMBOLS)
+    engine.order_qty_scale = 0.1
+
+    class _ErrorExchange:
+        def __init__(self) -> None:
+            self.called = False
+
+        def amount_to_precision(self, sym: str, amt: float) -> str:
+            return f"{int(amt)}" if amt >= 1 else "0"
+
+        def create_order(self, *args: object, **kwargs: object) -> dict[str, object]:
+            self.called = True
+            raise RuntimeError("MIN_NOTIONAL rejected")
+
+    ex = _ErrorExchange()
+    pro = next(s for s in engine.strategies if s.id == "futures-pro-v4")
+    pro.status = "running"
+    pro.allocated_capital = 500.0  # 0.08 * 500 = $40 -> scaled $4.0 < $5.5 -> must skip!
+    engine.on_market_tick(
+        prices,
+        chgs,
+        futures_pro_targets={"APT/USDT": -0.08},
+        exchange=ex,  # type: ignore[arg-type]
+        is_sandbox=True,
+    )
+    assert ex.called is False
+    assert engine.logs == []
+
+    # Now test order error propagation & FAILED status via sync dispatch + _handle_order_error
+    captured_err: list[str] = []
+    engine.set_order_error_callback(captured_err.append)
+    engine._logs.appendleft(
+        LiveLogRecord(
+            timestamp="22:00:00",
+            strategy_id="futures-pro-v4",
+            strategy_name="FuturesPro V5",
+            symbol="BTC/USDT",
+            side="BUY",
+            price=100.0,
+            signal_price=100.0,
+            qty=1.0,
+            notional_usdt=100.0,
+            fee=0.05,
+            fee_rate_pct=0.05,
+            slippage_usdt=0.0,
+            slippage_bps=0.0,
+            realized_pnl=None,
+            order_type="MARKET",
+            status="FILLED",
+        )
+    )
+    st = LiveStrategyEngine._dispatch_testnet_order(
+        ex,  # type: ignore[arg-type]
+        True,
+        "BTC/USDT",
+        "BUY",
+        20.0,
+        market_type="future",
+        order_style="market",
+        ref_price=100.0,
+        sync_exec=True,
+        on_order_error=engine._handle_order_error,
+    )
+    assert st == "FAILED"
+    assert engine._logs[0].status == "FAILED"
+    assert captured_err and "MIN_NOTIONAL" in captured_err[0]
+
+
+def test_maker_timeout_aborts_fallback_when_cancel_fails_and_order_still_open() -> None:
+    class _BrokenCancelExchange:
+        def __init__(self) -> None:
+            self.market_calls = 0
+
+        def fetch_order_book(self, sym: str, limit: int = 5) -> dict[str, list[list[float]]]:
+            return {"bids": [[100.0, 2.0]], "asks": [[101.0, 2.0]]}
+
+        def create_order(
+            self,
+            sym: str,
+            order_type: str,
+            side: str,
+            amount: float,
+            price: float | None = None,
+            params: dict[str, object] | None = None,
+        ) -> dict[str, object]:
+            if order_type == "market":
+                self.market_calls += 1
+            return {"id": "lim-stuck", "status": "open", "remaining": amount}
+
+        def fetch_order(self, order_id: str, sym: str) -> dict[str, object]:
+            return {"id": order_id, "status": "open", "remaining": 0.5}
+
+        def cancel_order(self, order_id: str, sym: str) -> dict[str, object]:
+            raise RuntimeError("502 Bad Gateway during cancel")
+
+    ex = _BrokenCancelExchange()
+    errors: list[str] = []
+    st = LiveStrategyEngine._dispatch_testnet_order(
+        ex,  # type: ignore[arg-type]
+        True,
+        "BTC/USDT",
+        "BUY",
+        5.0,
+        market_type="future",
+        order_style="maker_post_only",
+        ref_price=100.0,
+        maker_timeout_sec=0.01,
+        maker_poll_sec=0.005,
+        sync_exec=True,
+        on_order_error=lambda _sym, _side, msg: errors.append(msg),
+    )
+    assert st == "FAILED"
+    assert ex.market_calls == 0
+    assert errors and "双倍开仓" in errors[0]
+
+
+def test_apply_exchange_fill_weighted_avg_and_no_double_count() -> None:
+    engine = LiveStrategyEngine(DEFAULT_SYMBOLS)
+    pro = next(s for s in engine.strategies if s.id == "futures-pro-v4")
+    # Existing leg 10 @ 100.0, then we add 10 @ 120.0 -> total 20, est avg = 110.0
+    pro.pro_legs["BTC/USDT"] = (20.0, 110.0)
+    engine._logs.appendleft(
+        LiveLogRecord(
+            timestamp="22:00:00",
+            strategy_id="futures-pro-v4",
+            strategy_name="FuturesPro V5",
+            symbol="BTC/USDT",
+            side="BUY",
+            price=120.0,
+            signal_price=120.0,
+            qty=10.0,
+            notional_usdt=1200.0,
+            fee=0.3,
+            fee_rate_pct=0.025,
+            slippage_usdt=0.0,
+            slippage_bps=0.0,
+            realized_pnl=None,
+            order_type="LIMIT (Post-Only)",
+            status="FILLED",
+        )
+    )
+    # Real fill on the 10-unit add-on was 118.0 -> avg should be 109.0 (not overwritten to 118.0!)
+    ok1 = engine.apply_exchange_fill(
+        ExchangeFill(
+            symbol="BTC/USDT",
+            side="BUY",
+            avg_price=118.0,
+            filled_qty=1.0,
+            fee_usdt=0.02,
+            is_maker=True,
+        )
+    )
+    ok2 = engine.apply_exchange_fill(
+        ExchangeFill(
+            symbol="BTC/USDT",
+            side="BUY",
+            avg_price=118.0,
+            filled_qty=1.0,
+            fee_usdt=0.02,
+            is_maker=True,
+        )
+    )
+    assert ok1 is True
+    assert ok2 is False
+    assert engine.maker_fills_count == 1
+    assert abs(pro.pro_legs["BTC/USDT"][1] - 109.0) < 1e-6
+
+
+def test_futures_equity_includes_unrealized_pnl_and_trips_circuit_breaker() -> None:
+    class _UnrealizedLossExchange:
+        def fetch_tickers(self, symbols: list[str]) -> dict[str, dict[str, float]]:
+            return {sym: {"last": 100.0, "percentage": 0.0} for sym in symbols}
+
+        def fetch_balance(self) -> dict[str, object]:
+            return {
+                "total": {"USDT": 10000.0},
+                "free": {"USDT": 7000.0},
+                "used": {"USDT": 3000.0},
+                "info": {"totalMarginBalance": "8500.0"},
+            }
+
+        def fetch_positions(self) -> list[dict[str, object]]:
+            return [
+                {
+                    "symbol": "BTC/USDT:USDT",
+                    "side": "long",
+                    "contracts": 1.0,
+                    "entryPrice": 100.0,
+                    "markPrice": 85.0,
+                    "liquidationPrice": 50.0,
+                    "leverage": 3,
+                    "unrealizedPnl": -1500.0,
+                    "initialMargin": 3000.0,
+                }
+            ]
+
+        def fetch_my_trades(self, symbol: str, limit: int = 8) -> list[dict[str, object]]:
+            return []
+
+    state = _demo_state()
+    state._mode = "live"
+    state._market_type = "future"
+    state._exchange = _UnrealizedLossExchange()  # type: ignore[assignment]
+    state._risk_guard.evaluate(10_000.0)
+    snap = state.get_snapshot()
+    assert snap.pnl.total_equity == 8500.0
+    assert state._risk_guard.status().tripped is True
+
+
+def test_kline_gap_splicing_limit_and_trades_fetch_all_18_coins() -> None:
+    import pandas as pd
+
+    from quant.web.state import DashboardState
+
+    fetched_limits: list[int] = []
+    traded_symbols: list[str] = []
+
+    class _HistAndTradeExchange:
+        def fetch_ohlcv(self, sym: str, timeframe: str = "1h", limit: int = 24) -> list[object]:
+            fetched_limits.append(limit)
+            return []
+
+        def fetch_my_trades(self, symbol: str, limit: int = 25) -> list[dict[str, object]]:
+            traded_symbols.append(symbol)
+            return []
+
+    state = _demo_state()
+    state._enable_public_market_fetch = True
+    state._market_type = "future"
+    ex = _HistAndTradeExchange()
+    state._futures_public_exchange = ex  # type: ignore[assignment]
+    # Simulate a 72-hour old cached df for BTC -> must request > 24 bars (never 24!)
+    old_idx = pd.date_range(
+        end=pd.Timestamp.now(tz="UTC") - pd.Timedelta(hours=72), periods=10, freq="1h"
+    )
+    state._ohlcv_1h_cache["BTC"] = pd.DataFrame(
+        {"open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0, "volume": 1.0}, index=old_idx
+    )
+    state._refresh_futures_pro_targets_async()
+    deadline = time.monotonic() + 2.0
+    while state._futures_pro_fetching and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert fetched_limits
+    assert fetched_limits[0] >= 72
+    assert all(lim <= 1500 for lim in fetched_limits)
+
+    DashboardState._refresh_live_trades(state, ex)  # type: ignore[arg-type]
+    assert "APT/USDT:USDT" in traded_symbols
+    assert len(traded_symbols) == len(DEFAULT_SYMBOLS)

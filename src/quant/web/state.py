@@ -96,7 +96,7 @@ _BASE_PRICES: dict[str, float] = {
 class ConnectRequest(BaseModel):
     exchange_id: Literal["binance", "okx", "bybit"] = "binance"
     market_type: Literal["spot", "future"] = Field(
-        default="spot", description="spot or USDT-M perpetual futures"
+        default="future", description="USDT-M perpetual futures (default) or spot"
     )
     leverage: int = Field(default=3, ge=1, le=20, description="Futures leverage (1x-20x)")
     api_key: str = Field(default="", description="Exchange API key")
@@ -110,7 +110,7 @@ class ConnectRequest(BaseModel):
 class ConnectionStatus(BaseModel):
     mode: Literal["demo", "live"] = "demo"
     exchange_id: str = "binance"
-    market_type: Literal["spot", "future"] = "spot"
+    market_type: Literal["spot", "future"] = "future"
     leverage: int = 3
     sandbox: bool = True
     connected: bool = False
@@ -223,7 +223,7 @@ class ExecutionLog(BaseModel):
     slippage_bps: float = 0.0
     realized_pnl: float | None = None
     order_type: str = "MARKET"
-    status: Literal["FILLED", "SIMULATED"]
+    status: Literal["FILLED", "SIMULATED", "FAILED"]
 
 
 class PositionItem(BaseModel):
@@ -327,7 +327,7 @@ class DashboardState:
         self._lock = threading.Lock()
         self._mode: Literal["demo", "live"] = "demo"
         self._exchange_id: str = "binance"
-        self._market_type: Literal["spot", "future"] = "spot"
+        self._market_type: Literal["spot", "future"] = "future"
         self._leverage: int = 3
         self._sandbox: bool = True
         self._proxy: str | None = None
@@ -404,6 +404,10 @@ class DashboardState:
 
         # Real-time tick-by-tick strategy engine
         self._engine = LiveStrategyEngine(DEFAULT_SYMBOLS)
+        self._engine.market_type = self._market_type
+        self._engine.leverage = self._leverage
+        self._engine.set_exchange_io_lock(self._exchange_io_lock)
+        self._engine.set_order_error_callback(self._on_order_error)
         self._engine._on_trade_callback = self._on_engine_trade
 
         # Fallback prices & sparklines (used before first live fetch or in offline tests)
@@ -581,6 +585,20 @@ class DashboardState:
             self._mode = "live"
             self._last_error = None
 
+            if self._market_type == "future" and hasattr(ex, "set_position_mode"):
+                try:
+                    ex.set_position_mode(False)
+                except Exception as exc:  # noqa: BLE001
+                    err_txt = str(exc)
+                    if (
+                        "no need to change" not in err_txt.lower()
+                        and "-4059" not in err_txt
+                    ):
+                        self._last_error = (
+                            f"提示: 自动切换单向持仓模式未完成 ({err_txt})，"
+                            "请确认账户非双向持仓或先平仓"
+                        )
+
             # Cleanly reset live account history & strategy PnL upon fresh connection
             self._live_equity_history.clear()
             self._live_account_fees = 0.0
@@ -651,20 +669,26 @@ class DashboardState:
         return self._connection_status()
 
     def toggle_strategy(self, strategy_id: str) -> StrategyItem | None:
-        updated = self._engine.toggle_strategy(strategy_id, self._prices)
+        updated = self._engine.toggle_strategy(
+            strategy_id, self._prices, exchange=self._exchange, is_sandbox=self._sandbox
+        )
         if updated:
             self._save_runtime_state()
             self._invalidate_snapshot_cache()
         return _to_strategy_item(updated) if updated else None
 
     def set_all_aggressive(self, running: bool) -> list[StrategyItem]:
-        self._engine.set_all_aggressive(running, self._prices)
+        self._engine.set_all_aggressive(
+            running, self._prices, exchange=self._exchange, is_sandbox=self._sandbox
+        )
         self._save_runtime_state()
         self._invalidate_snapshot_cache()
         return [_to_strategy_item(s) for s in self._engine.strategies]
 
     def set_all_strategies(self, running: bool) -> list[StrategyItem]:
-        self._engine.set_all_strategies(running, self._prices)
+        self._engine.set_all_strategies(
+            running, self._prices, exchange=self._exchange, is_sandbox=self._sandbox
+        )
         self._save_runtime_state()
         self._invalidate_snapshot_cache()
         return [_to_strategy_item(s) for s in self._engine.strategies]
@@ -865,6 +889,20 @@ class DashboardState:
             self._user_ws.stop()
             self._user_ws = None
 
+    def _on_order_error(self, message: str) -> None:
+        self._last_error = message
+        self._invalidate_snapshot_cache()
+        cfg = self._risk_guard.config
+        if cfg.notify_alerts and cfg.webhook_url.strip():
+            self._notifier.notify_async(
+                cfg,
+                event_key=f"order_error:{message[:40]}",
+                title="交易下单失败告警",
+                message=message,
+                level="ALERT",
+                min_interval_sec=5.0,
+            )
+
     def _on_engine_trade(self, rec: LiveLogRecord) -> None:
         """Persist executed trades to SQLite and emit optional Webhook notification."""
         if rec.status == "FILLED":
@@ -912,7 +950,9 @@ class DashboardState:
         self._engine.risk_halted = risk_st.tripped
         if newly_tripped:
             if risk_st.config.auto_pause_on_trip:
-                self._engine.set_all_strategies(False, self._prices)
+                self._engine.set_all_strategies(
+                    False, self._prices, exchange=self._exchange, is_sandbox=self._sandbox
+                )
                 self._save_runtime_state()
             if risk_st.config.notify_alerts:
                 self._notifier.notify_async(
@@ -1160,9 +1200,25 @@ class DashboardState:
                         df = pd.read_parquet(cache).sort_index().tail(2000)
                         df.index = pd.to_datetime(df.index, utc=True)
 
+                    if df is not None and not df.empty:
+                        gap_hours = (
+                            int(
+                                math.ceil(
+                                    max(0.0, (now_utc - df.index[-1]).total_seconds()) / 3600.0
+                                )
+                            )
+                            + 4
+                        )
+                        if gap_hours > 1500:
+                            df = None
+                            fetch_limit = 1500
+                        else:
+                            fetch_limit = min(1500, max(24, gap_hours))
+                    else:
+                        fetch_limit = 1500
+
                     if ex is not None:
                         try:
-                            fetch_limit = 24 if df is not None else 2000
                             bars = ex.fetch_ohlcv(f"{sym}:USDT", timeframe="1h", limit=fetch_limit)
                             if bars:
                                 fresh = pd.DataFrame(
@@ -1708,7 +1764,7 @@ class DashboardState:
                 )
             )
 
-        if (now - self._last_trades_fetch_ts) > 12.0:
+        if (now - self._last_trades_fetch_ts) > 30.0:
             self._refresh_live_trades(exchange)
             self._last_trades_fetch_ts = now
 
@@ -1719,12 +1775,26 @@ class DashboardState:
             free_stables = sum(float(frees.get(s, 0.0) or 0.0) for s in stablecoins)
             self._live_available_capital = round(free_stables, 2)
 
+        positions = self._fetch_live_positions(exchange)
+        self._cached_live_positions = positions
+        if self._market_type == "future":
+            bal_info = bal_raw.get("info") if isinstance(bal_raw, dict) else None
+            margin_bal = 0.0
+            if isinstance(bal_info, dict) and bal_info.get("totalMarginBalance"):
+                try:
+                    margin_bal = float(bal_info["totalMarginBalance"])
+                except (TypeError, ValueError):
+                    margin_bal = 0.0
+            if margin_bal > 0.0:
+                total_usd = margin_bal
+            elif positions:
+                total_usd = max(0.0, total_usd + sum(float(p.unrealized_pnl) for p in positions))
+
         balances.sort(key=lambda b: b.usd_value, reverse=True)
         trimmed = balances[:24]
         rounded_eq = round(total_usd, 2)
         self._cached_live_balances = [b.model_copy() for b in trimmed]
         self._cached_live_total_eq = rounded_eq
-        self._cached_live_positions = self._fetch_live_positions(exchange)
         self._last_account_rest_ts = now
         self._account_dirty = False
         return markets, trimmed, rounded_eq
@@ -1732,11 +1802,18 @@ class DashboardState:
     def _refresh_live_trades(self, exchange: ccxt.Exchange) -> None:
         logs: list[ExecutionLog] = []
         total_fee = 0.0
-        for sym in DEFAULT_SYMBOLS[:6]:
+        for sym in DEFAULT_SYMBOLS:
+            query_sym = f"{sym}:USDT" if self._market_type == "future" else sym
             try:
-                trades = exchange.fetch_my_trades(sym, limit=25)
+                trades = exchange.fetch_my_trades(query_sym, limit=25)
             except Exception:  # noqa: BLE001
-                continue
+                if query_sym != sym:
+                    try:
+                        trades = exchange.fetch_my_trades(sym, limit=25)
+                    except Exception:  # noqa: BLE001
+                        continue
+                else:
+                    continue
             for tr in trades:
                 ts_ms = tr.get("timestamp")
                 if ts_ms is not None and int(ts_ms) < self._live_reset_epoch_ms:

@@ -254,10 +254,10 @@ function renderSnapshot(data) {
     })
     .join("");
 
-  // Futures Positions panel (visible in Futures mode)
+  // Futures Positions panel (visible in live Futures mode)
   const posPanel = document.getElementById("positions-panel");
   const posBody = document.getElementById("positions-body");
-  if (conn.market_type === "future") {
+  if (conn.mode === "live" && conn.market_type === "future") {
     posPanel.classList.remove("hidden");
     document.getElementById("positions-meta").textContent =
       `${conn.exchange_id.toUpperCase()} U本位永续 · 默认 ${conn.leverage}x 杠杆 · 持仓 ${(data.positions || []).length} 个`;
@@ -418,7 +418,11 @@ function renderSnapshot(data) {
         <td class="num" data-label="成交价">${Number(l.price).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 4 })} <span class="unit">USDT</span></td>
         <td class="num" data-label="成交数量">${fmtCoinQty(l.qty, baseCoin)}</td>
         <td class="num card-accent" data-label="本笔盈亏">${pnlHtml}</td>
-        <td class="num" data-label="执行状态"><span class="tag">${l.status === "FILLED" ? "TESTNET成交" : "实时跟单"}</span></td>
+        <td class="num" data-label="执行状态">${
+          l.status === "FAILED"
+            ? `<span class="tag down">下单失败</span>`
+            : `<span class="tag">${l.status === "FILLED" ? "TESTNET成交" : "实时跟单"}</span>`
+        }</td>
       </tr>`;
       })
       .join("");
@@ -881,7 +885,7 @@ document.getElementById("api-form").addEventListener("submit", async (e) => {
   try {
     const payload = {
       exchange_id: document.getElementById("exchange-id").value,
-      market_type: document.getElementById("market-type").value,
+      market_type: document.getElementById("market-type").value || "future",
       leverage: Number(document.getElementById("leverage").value) || 3,
       api_key: document.getElementById("api-key").value,
       api_secret: document.getElementById("api-secret").value,
