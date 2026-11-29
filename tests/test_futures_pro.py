@@ -155,3 +155,24 @@ def test_futures_pro_zero_lookahead_and_leverage_on_16_coin_universe() -> None:
     )
     assert res.metrics.liquidated is False
     assert res.metrics.avg_gross_leverage <= cfg.max_gross_leverage + 1e-6
+
+
+def test_futures_pro_sliding_window_aligns_with_full_history() -> None:
+    universe = _synthetic_futures_universe(n_bars=1400, seed=55)
+    cfg = FuturesProConfig(
+        slow_horizons=(72, 144),
+        fast_confirm_span=12,
+        mid_confirm_span=48,
+        donchian_window=96,
+        atr_window=24,
+        vol_span=48,
+        btc_fast_span=24,
+        btc_slow_span=96,
+    )
+    for offset in range(1, 6):
+        sub_full = {k: v.iloc[:-offset] for k, v in universe.items()}
+        sub_tail = {k: v.iloc[:-offset].tail(1000) for k, v in universe.items()}
+        w_full = generate_futures_pro_weights(sub_full, cfg).iloc[-1]
+        w_tail = generate_futures_pro_weights(sub_tail, cfg).iloc[-1]
+        drift = float((w_full - w_tail).abs().sum())
+        assert drift < 1e-4, f"Expected zero sliding-window rebalance drift, got {drift}"

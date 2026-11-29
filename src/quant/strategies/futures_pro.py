@@ -30,9 +30,9 @@ class FuturesProConfig(BaseModel):
     atr_window: int = Field(default=48, ge=10)
     atr_mult: float = Field(default=5.5, gt=1.0)
     vol_span: int = Field(default=96, ge=12)
-    target_daily_vol: float = Field(default=0.045, gt=0.005, le=0.15)
-    max_gross_leverage: float = Field(default=3.5, gt=0.5, le=12.0)
-    max_single_weight: float = Field(default=1.25, gt=0.1, le=3.0)
+    target_daily_vol: float = Field(default=0.022, gt=0.005, le=0.15)
+    max_gross_leverage: float = Field(default=1.75, gt=0.5, le=12.0)
+    max_single_weight: float = Field(default=0.60, gt=0.1, le=3.0)
     rebalance_every: int = Field(default=24, ge=1)
     turnover_buffer: float = Field(default=0.06, ge=0.0)
     w_tsmom: float = Field(default=0.15, ge=0.0, le=1.0)
@@ -42,7 +42,7 @@ class FuturesProConfig(BaseModel):
     st_atr_window: int = Field(default=14, ge=4)
     st_6h_mult: float = Field(default=5.0, gt=1.0)
     st_8h_mult: float = Field(default=4.5, gt=1.0)
-    st_target_daily_vol: float = Field(default=0.032, gt=0.005, le=0.15)
+    st_target_daily_vol: float = Field(default=0.016, gt=0.005, le=0.15)
     use_btc_regime_filter: bool = Field(default=True)
     btc_fast_span: int = Field(default=72, ge=6)
     btc_slow_span: int = Field(default=288, ge=24)
@@ -108,7 +108,7 @@ def _aligned_tsmom_weights(
     med_vol = (
         mkt_vol.rolling(cfg.bars_per_day * 30, min_periods=cfg.bars_per_day * 4)
         .median()
-        .bfill()
+        .fillna(0.03)
         .clip(lower=0.01)
     )
     vol_ratio = (mkt_vol / med_vol).clip(lower=1.0)
@@ -125,6 +125,9 @@ def _aligned_tsmom_weights(
     warmup = max(max(cfg.slow_horizons), cfg.mid_confirm_span, cfg.vol_span)
     raw_w.iloc[:warmup] = 0.0
 
+    epoch = pd.Timestamp("1970-01-01", tz=closes.index.tz)
+    epoch_hours = ((closes.index - epoch) // pd.Timedelta(hours=1)).to_numpy(dtype=np.int64)
+
     w_arr = raw_w.to_numpy(dtype=float)
     out = np.zeros_like(w_arr)
     cur = np.zeros(w_arr.shape[1], dtype=float)
@@ -133,7 +136,7 @@ def _aligned_tsmom_weights(
         exit_mask = (tgt == 0.0) & (cur != 0.0)
         if np.any(exit_mask):
             cur = np.where(exit_mask, 0.0, cur)
-        if (t - warmup) % cfg.rebalance_every == 0:
+        if int(epoch_hours[t]) % cfg.rebalance_every == 0:
             diff = np.abs(tgt - cur)
             flip = np.sign(tgt) != np.sign(cur)
             cur = np.where((diff >= cfg.turnover_buffer) | flip, tgt, cur)
@@ -297,6 +300,7 @@ def _supertrend_tf_weights(
     if cfg.use_btc_regime_filter:
         w_1h = _apply_btc_regime_filter(w_1h, cl_df, cfg)
 
+    epoch_hours = ((cl_df.index - epoch) // pd.Timedelta(hours=1)).to_numpy(dtype=np.int64)
     arr = w_1h.to_numpy(dtype=float)
     out = np.zeros_like(arr)
     cur = np.zeros(arr.shape[1], dtype=float)
@@ -305,7 +309,7 @@ def _supertrend_tf_weights(
         flip = np.sign(tgt) != np.sign(cur)
         if np.any(flip):
             cur = np.where(flip, tgt, cur)
-        if t % cfg.rebalance_every == 0:
+        if int(epoch_hours[t]) % cfg.rebalance_every == 0:
             cur = np.where(np.abs(tgt - cur) >= 0.08, tgt, cur)
         out[t] = cur
 

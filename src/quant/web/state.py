@@ -25,12 +25,30 @@ from quant.web.live_engine import (
     LiveStrategyEngine,
     RuntimeStrategy,
     WhaleSignal,
+    _ema_series,
 )
 from quant.web.reconciler import PositionReconciler, ReconcileReport
 from quant.web.risk_notify import AccountRiskGuard, RiskConfig, RiskStatus, WebhookNotifier
 from quant.web.storage import HistoryRange, HistoryStore, StrategyAttribution
 from quant.web.timeutil import display_tz, format_hms, format_md_hms, now_epoch_ms
 from quant.web.ws_feed import BinanceUserDataStream, BinanceWebSocketFeed
+
+
+def compute_whale_streak(
+    prev: WhaleSignal | None,
+    tone: str,
+    confidence: int,
+    bar_close_ts: int,
+) -> int:
+    """Count consecutive *new closed 5m bars* confirming the same high-confidence whale signal."""
+    if confidence < 85 or tone not in ("bull", "bear"):
+        return 0
+    if prev is not None and prev.tone == tone:
+        if bar_close_ts > 0 and prev.bar_close_ts == bar_close_ts:
+            return max(1, prev.streak)
+        return prev.streak + 1
+    return 1
+
 
 DEFAULT_SYMBOLS = [
     "BTC/USDT",
@@ -1139,12 +1157,12 @@ class DashboardState:
                     cache = data_dir / f"binance_{coin}_USDT_USDT_1h.parquet"
                     df: pd.DataFrame | None = self._ohlcv_1h_cache.get(coin)
                     if df is None and cache.exists():
-                        df = pd.read_parquet(cache).sort_index().tail(1500)
+                        df = pd.read_parquet(cache).sort_index().tail(2000)
                         df.index = pd.to_datetime(df.index, utc=True)
 
                     if ex is not None:
                         try:
-                            fetch_limit = 24 if df is not None else 1500
+                            fetch_limit = 24 if df is not None else 2000
                             bars = ex.fetch_ohlcv(f"{sym}:USDT", timeframe="1h", limit=fetch_limit)
                             if bars:
                                 fresh = pd.DataFrame(
@@ -1158,7 +1176,7 @@ class DashboardState:
                                 if df is not None:
                                     df = pd.concat([df, fresh])
                                     df = df[~df.index.duplicated(keep="last")].sort_index()
-                                    df = df.tail(1500)
+                                    df = df.tail(2000)
                                 else:
                                     df = fresh
                         except Exception:  # noqa: BLE001
@@ -1172,7 +1190,20 @@ class DashboardState:
                             if len(df) > 1 and (now_utc - df.index[-1]) < pd.Timedelta(hours=1)
                             else df
                         )
-                        ohlcv_1h[coin] = closed_df
+                        if not closed_df.empty:
+                            ohlcv_1h[coin] = closed_df
+
+                if len(ohlcv_1h) >= 4:
+                    max_end = max(v.index[-1] for v in ohlcv_1h.values())
+                    fresh_map = {
+                        c: v
+                        for c, v in ohlcv_1h.items()
+                        if (max_end - v.index[-1]) <= pd.Timedelta(hours=2)
+                    }
+                    if len(fresh_map) >= 4:
+                        ohlcv_1h = fresh_map
+                    common_end = min(v.index[-1] for v in ohlcv_1h.values())
+                    ohlcv_1h = {c: v[v.index <= common_end] for c, v in ohlcv_1h.items()}
 
                 if len(ohlcv_1h) >= 4 and min(len(v) for v in ohlcv_1h.values()) >= 520:
                     weights_df = generate_futures_pro_weights(ohlcv_1h, self._futures_pro_cfg)
@@ -1265,6 +1296,13 @@ class DashboardState:
                     c_now = float(bars[-1][4])
                     c_prev = float(bars[max(0, len(bars) - 4)][4])
                     ret_15m_pct = ((c_now / c_prev) - 1.0) * 100.0 if c_prev > 0 else 0.0
+                    bar_close_ts = int(bars[-1][6])
+                    closes_5m = [float(b[4]) for b in bars if float(b[4]) > 0]
+                    trend_dir = 0
+                    if len(closes_5m) >= 12:
+                        ema7_5m = _ema_series(closes_5m, 7)
+                        ema25_5m = _ema_series(closes_5m, 25)
+                        trend_dir = 1 if ema7_5m[-1] >= ema25_5m[-1] else -1
 
                     vwap_q = sum(float(b[7]) for b in bars)
                     vwap_b = sum(float(b[5]) for b in bars)
@@ -1328,11 +1366,7 @@ class DashboardState:
                     if bull_score >= bear_score and bull_score >= 60:
                         tone: Literal["bull", "bear", "neutral"] = "bull"
                         confidence = int(bull_score)
-                        streak = (
-                            (prev.streak + 1)
-                            if (prev and prev.tone == "bull" and confidence >= 85)
-                            else (1 if confidence >= 85 else 0)
-                        )
+                        streak = compute_whale_streak(prev, tone, confidence, bar_close_ts)
                         label = (
                             f"🐳 主力确认吸筹({confidence}分)"
                             if (confidence >= 85 and streak >= 2)
@@ -1341,11 +1375,7 @@ class DashboardState:
                     elif bear_score > bull_score and bear_score >= 60:
                         tone = "bear"
                         confidence = int(bear_score)
-                        streak = (
-                            (prev.streak + 1)
-                            if (prev and prev.tone == "bear" and confidence >= 85)
-                            else (1 if confidence >= 85 else 0)
-                        )
+                        streak = compute_whale_streak(prev, tone, confidence, bar_close_ts)
                         label = (
                             f"🩸 主力确认砸盘({confidence}分)"
                             if (confidence >= 85 and streak >= 2)
@@ -1379,6 +1409,8 @@ class DashboardState:
                         vol_ratio=round(vol_ratio, 2),
                         ret_15m_pct=round(ret_15m_pct, 2),
                         top_ls_delta=round(top_ls_delta, 4),
+                        bar_close_ts=bar_close_ts,
+                        trend_dir=trend_dir,
                     )
                     return sym, sig, False
 

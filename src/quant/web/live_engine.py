@@ -55,6 +55,8 @@ class WhaleSignal:
     vol_ratio: float = 1.0
     ret_15m_pct: float = 0.0
     top_ls_delta: float = 0.0
+    bar_close_ts: int = 0
+    trend_dir: int = 0  # +1 bull, -1 bear, 0 unknown (computed from 5m klines)
 
 
 def compute_tech_indicators(prices: list[float]) -> TechIndicators:
@@ -195,6 +197,8 @@ class RuntimeStrategy:
     grid_last_slot: int = -1
     # Multi-asset portfolio legs for FuturesPro: symbol -> (signed_qty, entry_price)
     pro_legs: dict[str, tuple[float, float]] = field(default_factory=dict)
+    # Cooldown after exchange hard-stop/reconcile removal: symbol -> (stopped_dir, expiry_mono)
+    pro_stop_cooldowns: dict[str, tuple[int, float]] = field(default_factory=dict)
     # Cross-asset funding carry tracking
     last_funding_bucket: int = 0
     entry_funding_bucket: int = 0
@@ -267,7 +271,8 @@ class LiveStrategyEngine:
                 allocated_capital=5_000.0,
                 allocation_pct=50.0,
                 signal_summary=(
-                    "V5三引擎 Maker Post-Only (18币 OOS +178% / 全年 +279%) · 正在同步矩阵..."
+                    "V5稳健档(上限1.75x · 18币回测 +155%~+167% / MaxDD 35.6% / 日胜率~49%) · "
+                    "正在同步矩阵..."
                 ),
             ),
             RuntimeStrategy(
@@ -277,9 +282,12 @@ class LiveStrategyEngine:
                 tier="aggressive",
                 symbol="18大主流主力监控",
                 status="paused",
-                allocated_capital=2_500.0,
-                allocation_pct=25.0,
-                signal_summary="正在采集盘口深度失衡(OBI)与大单净流向，过滤散户噪音...",
+                allocated_capital=0.0,
+                allocation_pct=0.0,
+                signal_summary=(
+                    "仅监控信号雷达(默认0%资金 · 待历史OI+CVD回测验证) · "
+                    "正在扫描5m闭盘CVD/OI/量能..."
+                ),
             ),
             RuntimeStrategy(
                 id="leader-rotation",
@@ -288,8 +296,12 @@ class LiveStrategyEngine:
                 tier="aggressive",
                 symbol="ALL-18 主流币",
                 status="paused",
-                allocated_capital=500.0,
-                allocation_pct=5.0,
+                allocated_capital=0.0,
+                allocation_pct=0.0,
+                signal_summary=(
+                    "⛔ 已停用：真实18币回测验证短周期轮动为负期望(1h -90% / 15m -50%)，"
+                    "默认0%资金防误开"
+                ),
             ),
             RuntimeStrategy(
                 id="ema-cross-btc",
@@ -742,7 +754,8 @@ class LiveStrategyEngine:
         """Execute verified FuturesPro V5 multi-coin target weights with Maker Post-Only."""
         if not targets:
             s.signal_summary = (
-                "FuturesPro V5 (18币 Maker +279% / OOS +178%) · 正在同步 1h/6h/8h 永续矩阵..."
+                "FuturesPro V5 稳健档(上限1.75x · 18币回测 +155%~+167% / MaxDD 35.6%) · "
+                "正在同步 1h/6h/8h 永续矩阵..."
             )
             return
 
@@ -772,7 +785,7 @@ class LiveStrategyEngine:
         mode_tag = "PostOnly优先" if self.use_maker_orders else "市价Taker"
         halt_prefix = "[⛔风控熔断停开新仓] " if self.risk_halted else ""
         s.signal_summary = (
-            f"{halt_prefix}V5三引擎({mode_tag} · 目标杠杆 {gross:.2f}x) | "
+            f"{halt_prefix}V5稳健档({mode_tag} · 目标杠杆 {gross:.2f}x/1.75x) | "
             f"多: {long_str} | 空: {short_str}"
         )
 
@@ -819,6 +832,21 @@ class LiveStrategyEngine:
             if self.risk_halted and not is_exit:
                 continue
 
+            # Prevent instant re-entry right after exchange hard-stop / reconcile wipeout
+            cd = s.pro_stop_cooldowns.get(sym)
+            if cd is not None:
+                stopped_dir, expiry_ts = cd
+                want_dir = 1 if target_w > 0 else (-1 if target_w < 0 else 0)
+                if (
+                    now >= expiry_ts
+                    or want_dir == 0
+                    or want_dir != stopped_dir
+                    or abs(target_w) < 0.03
+                ):
+                    s.pro_stop_cooldowns.pop(sym, None)
+                elif is_initial_entry:
+                    continue
+
             side_str: Literal["BUY", "SELL"] = "BUY" if delta_notional > 0 else "SELL"
             exec_p = (
                 cur_p * (1.0 + slip_ratio) if side_str == "BUY" else cur_p * (1.0 - slip_ratio)
@@ -857,7 +885,7 @@ class LiveStrategyEngine:
 
             eff_lev = self.leverage if self.market_type == "future" else 1
             is_flat_after = abs(new_qty) * exec_p < 5.0
-            hard_sl = 0.08 if (self.hard_stop_enabled and not is_flat_after) else 0.0
+            hard_sl = 0.18 if (self.hard_stop_enabled and not is_flat_after) else 0.0
             status = self._dispatch_testnet_order(
                 exchange,
                 send_order,
@@ -1142,7 +1170,7 @@ class LiveStrategyEngine:
                 and w.oi_chg_pct >= 0.10
                 and w.vol_ratio >= 1.5
                 and w.ret_15m_pct >= 0.20
-                and self._trend_aligned(w.symbol, +1)
+                and (w.trend_dir > 0 if w.trend_dir != 0 else self._trend_aligned(w.symbol, +1))
             )
         ]
         dist_candidates = [
@@ -1155,7 +1183,7 @@ class LiveStrategyEngine:
                 and w.oi_chg_pct >= 0.10
                 and w.vol_ratio >= 1.5
                 and w.ret_15m_pct <= -0.20
-                and self._trend_aligned(w.symbol, -1)
+                and (w.trend_dir < 0 if w.trend_dir != 0 else self._trend_aligned(w.symbol, -1))
             )
         ]
         acc_candidates.sort(key=lambda w: (w.confidence, abs(w.whale_net_usd)), reverse=True)
@@ -1163,12 +1191,14 @@ class LiveStrategyEngine:
 
         btc_chg = changes_24h.get("BTC/USDT", 0.0)
         max_lat = max((w.latency_ms for w in fresh_signals), default=0.0)
+        radar_prefix = "[仅监控雷达·0%资金] " if s.allocated_capital <= 0 else ""
 
         if acc_candidates:
             top = acc_candidates[0]
             coin = top.symbol.split("/")[0]
             s.signal_summary = (
-                f"确认主力吸筹 {coin} [{top.confidence}/100分 · 连续{top.streak}轮]: "
+                f"{radar_prefix}确认主力吸筹 {coin} "
+                f"[{top.confidence}/100分 · 连续{top.streak}根5m]: "
                 f"15m CVD +${top.whale_net_usd / 1000:.0f}K | 量能 {top.vol_ratio:.1f}x | "
                 f"OI {top.oi_chg_pct:+.2f}%"
             )
@@ -1176,7 +1206,8 @@ class LiveStrategyEngine:
             bot = dist_candidates[0]
             coin = bot.symbol.split("/")[0]
             s.signal_summary = (
-                f"确认主力派发 {coin} [{bot.confidence}/100分 · 连续{bot.streak}轮]: "
+                f"{radar_prefix}确认主力派发 {coin} "
+                f"[{bot.confidence}/100分 · 连续{bot.streak}根5m]: "
                 f"15m CVD -${abs(bot.whale_net_usd) / 1000:.0f}K | 量能 {bot.vol_ratio:.1f}x | "
                 f"OI {bot.oi_chg_pct:+.2f}%"
             )
@@ -1185,8 +1216,8 @@ class LiveStrategyEngine:
             best_coin = best_watch.symbol.split("/")[0] if best_watch else "--"
             best_conf = best_watch.confidence if best_watch else 0
             s.signal_summary = (
-                f"观望中(不准不动) · 最高置信度 {best_coin} {best_conf}/100分 "
-                f"(需≥85分+OI增仓+放量+大户同向 · 延时 {max_lat:.0f}ms)"
+                f"{radar_prefix}观望中(不准不动) · 最高置信度 {best_coin} {best_conf}/100分 "
+                f"(需≥85分+连续2根5m+OI增仓+放量 · 延时 {max_lat:.0f}ms)"
             )
 
         if s.status != "running" or s.allocated_capital <= 0:
@@ -1213,9 +1244,9 @@ class LiveStrategyEngine:
                 s.peak_price = max(s.peak_price, cur_p)
                 hold_sec = (now - s.entry_mono) if s.entry_mono > 0 else 9999.0
                 w = whale_signals.get(s.pos_symbol)
-                hard_stop = s.entry_price > 0 and cur_p <= s.entry_price * 0.990
-                trail_armed = s.entry_price > 0 and s.peak_price >= s.entry_price * 1.008
-                hit_trail = trail_armed and cur_p <= s.peak_price * 0.9965
+                hard_stop = s.entry_price > 0 and cur_p <= s.entry_price * 0.988
+                trail_armed = s.entry_price > 0 and s.peak_price >= s.entry_price * 1.018
+                hit_trail = trail_armed and cur_p <= s.peak_price * 0.994
                 sig_or_oi_exit = hold_sec >= 900.0 and w is not None and (
                     (w.tone == "bear" and w.confidence >= 75)
                     or (w.oi_chg_pct <= -0.25 and w.ret_15m_pct <= -0.20)
@@ -1228,13 +1259,13 @@ class LiveStrategyEngine:
                 s.peak_price = min(s.peak_price, cur_p) if s.peak_price > 0 else cur_p
                 hold_sec = (now - s.entry_mono) if s.entry_mono > 0 else 9999.0
                 w = whale_signals.get(s.pos_symbol)
-                hard_stop = s.entry_price > 0 and cur_p >= s.entry_price * 1.010
+                hard_stop = s.entry_price > 0 and cur_p >= s.entry_price * 1.012
                 trail_armed = (
                     s.entry_price > 0
                     and s.peak_price > 0
-                    and s.peak_price <= s.entry_price * 0.992
+                    and s.peak_price <= s.entry_price * 0.982
                 )
-                hit_trail = trail_armed and cur_p >= s.peak_price * 1.0035
+                hit_trail = trail_armed and cur_p >= s.peak_price * 1.006
                 sig_or_oi_exit = hold_sec >= 900.0 and w is not None and (
                     (w.tone == "bull" and w.confidence >= 75)
                     or (w.oi_chg_pct <= -0.25 and w.ret_15m_pct >= 0.20)
@@ -1288,7 +1319,8 @@ class LiveStrategyEngine:
         exchange: ccxt.Exchange | None,
         send_order: bool,
     ) -> None:
-        scores: list[tuple[str, float, float]] = []
+        """Deprecated negative-expectancy short-horizon rotation: monitor-only, never opens."""
+        scores: list[tuple[str, float]] = []
         for sym in self._symbols:
             dq = self._ticks[sym]
             if len(dq) < 8:
@@ -1298,60 +1330,25 @@ class LiveStrategyEngine:
             prev_med = dq[-min(len(dq), 35)]
             short_bps = ((cur / prev_short) - 1.0) * 10_000.0
             med_bps = ((cur / prev_med) - 1.0) * 10_000.0
-            # Pure intraday momentum in bps (100 bps = 1.00%, round-trip fee = 8 bps)
-            composite = 0.65 * short_bps + 0.35 * med_bps
-            scores.append((sym, composite, short_bps))
+            scores.append((sym, 0.65 * short_bps + 0.35 * med_bps))
 
-        if not scores:
-            s.signal_summary = "正在采集全市场 18 大主流币实时动量 (需至少 8 个采样点)..."
-            return
+        if scores:
+            scores.sort(key=lambda x: x[1], reverse=True)
+            top_sym, top_score = scores[0]
+            bot_sym, bot_score = scores[-1]
+            s.signal_summary = (
+                f"⛔ 已停用(短周期负期望 · 1h回测-90%) | "
+                f"实时最强 {top_sym.split('/')[0]} ({top_score:+.1f}bp) / "
+                f"最弱 {bot_sym.split('/')[0]} ({bot_score:+.1f}bp)"
+            )
+        else:
+            s.signal_summary = (
+                "⛔ 已停用：真实18币回测验证短周期轮动为负期望(1h -90% / 15m -50%)，已禁止开仓"
+            )
 
-        scores.sort(key=lambda x: x[1], reverse=True)
-        top_sym, top_score, top_bps = scores[0]
-        bot_sym, bot_score, bot_bps = scores[-1]
-        avg_chg = sum(changes_24h.get(sym, 0.0) for sym in self._symbols) / max(
-            1, len(self._symbols)
-        )
-
-        s.signal_summary = (
-            f"最强 {top_sym.split('/')[0]} ({top_score:+.1f}bp) | "
-            f"最弱 {bot_sym.split('/')[0]} ({bot_score:+.1f}bp) | "
-            f"大盘均值 {avg_chg:+.2f}% (门槛 ±35bp 过滤噪音)"
-        )
-
-        if s.status != "running":
-            return
-
-        now = time.monotonic()
-        cooldown_ok = (now - s.last_trade_mono) >= 60.0
-
-        # Fee-aware bi-directional rotation: only enter when move >= 35 bps (> 4x round-trip fee!)
-        if s.pos_side == 0 and cooldown_ok:
-            if top_score >= 35.0 and avg_chg > -3.0:
-                self._open_position_locked(s, top_sym, +1, prices[top_sym], exchange, send_order)
-            elif bot_score <= -35.0 and avg_chg < 1.0:
-                # Bear market leader short! Follow the weakest breakdown coin
-                self._open_position_locked(s, bot_sym, -1, prices[bot_sym], exchange, send_order)
-        elif s.pos_side > 0:
-            held_sym = s.pos_symbol or top_sym
-            held_score = next((x[1] for x in scores if x[0] == held_sym), 0.0)
-            hit_stop = prices[held_sym] <= s.entry_price * 0.994
-            if hit_stop or (held_score <= -15.0 and cooldown_ok):
-                self._close_position_locked(s, prices[held_sym], exchange, send_order)
-            elif (
-                held_sym != top_sym
-                and (top_score - held_score) >= 35.0
-                and top_score >= 30.0
-                and cooldown_ok
-            ):
-                self._close_position_locked(s, prices[held_sym], exchange, send_order)
-                self._open_position_locked(s, top_sym, +1, prices[top_sym], exchange, send_order)
-        elif s.pos_side < 0:
-            held_sym = s.pos_symbol or bot_sym
-            held_score = next((x[1] for x in scores if x[0] == held_sym), 0.0)
-            hit_stop = prices[held_sym] >= s.entry_price * 1.006
-            if hit_stop or (held_score >= 15.0 and cooldown_ok):
-                self._close_position_locked(s, prices[held_sym], exchange, send_order)
+        # Cleanly close any legacy open leg if still held; never open new positions
+        if s.pos_side != 0 and s.pos_symbol and s.pos_symbol in prices:
+            self._close_position_locked(s, prices[s.pos_symbol], exchange, send_order)
 
     def _eval_breakout(
         self,
@@ -1785,6 +1782,10 @@ class LiveStrategyEngine:
                     if sym not in missing_set:
                         continue
                     signed_qty, entry_p = s.pro_legs.pop(sym)
+                    s.pro_stop_cooldowns[sym] = (
+                        1 if signed_qty > 0 else -1,
+                        now + 12.0 * 3600.0,
+                    )
                     cur_p = prices.get(sym, entry_p)
                     pnl = signed_qty * (cur_p - entry_p)
                     s.realized_pnl += pnl

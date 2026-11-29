@@ -480,7 +480,10 @@ def test_whale_flow_strategy_follows_smart_money_and_filters_noise() -> None:
     state._engine.leverage = 3
     prices = {sym: 100.0 for sym in DEFAULT_SYMBOLS}
     chgs = {sym: 1.0 for sym in DEFAULT_SYMBOLS}
-    # Enable only whale-flow-pro for this smart-money test
+    # Enable only whale-flow-pro with explicit allocation (defaults to 0% monitor-only)
+    state._engine.set_allocation(
+        "whale-flow-pro", state.current_available_capital(), allocation_pct=25.0
+    )
     state._engine.toggle_strategy("whale-flow-pro", prices)
 
     # Seed an uptrend on SOL/USDT so EMA7 > EMA25 trend filter is aligned bullishly
@@ -578,7 +581,7 @@ def test_whale_flow_strategy_follows_smart_money_and_filters_noise() -> None:
 
     # 5. Hard stop-loss (-1.2%) still exits immediately to protect capital
     stop_prices = dict(prices)
-    stop_prices["SOL/USDT"] = whale_strat.entry_price * 0.988
+    stop_prices["SOL/USDT"] = whale_strat.entry_price * 0.987
     state._engine.on_market_tick(stop_prices, chgs, whale_signals=flip)
     assert whale_strat.pos_side == 0
 
@@ -1567,3 +1570,85 @@ def test_execution_logs_sort_by_epoch_ms_and_format_in_beijing_tz(
     restored = LiveStrategyEngine(DEFAULT_SYMBOLS)
     restored.import_state(exported)
     assert restored.logs[0].timestamp_ms == new_ms
+
+
+def test_leader_rotation_disabled_and_zero_default_allocation() -> None:
+    state = _demo_state()
+    by_id = {s.id: s for s in state._engine.strategies}
+    assert by_id["leader-rotation"].allocation_pct == 0.0
+    assert by_id["leader-rotation"].allocated_capital == 0.0
+    assert by_id["whale-flow-pro"].allocation_pct == 0.0
+    assert by_id["whale-flow-pro"].allocated_capital == 0.0
+
+    # Even if allocated capital and toggled running, leader-rotation must never open new trades
+    prices = {sym: 100.0 for sym in DEFAULT_SYMBOLS}
+    chgs = {sym: 0.5 for sym in DEFAULT_SYMBOLS}
+    state._engine.set_allocation(
+        "leader-rotation", state.current_available_capital(), allocation_pct=10.0
+    )
+    state._engine.toggle_strategy("leader-rotation", prices)
+    for i in range(15):
+        p = dict(prices)
+        p["SOL/USDT"] = 100.0 * (1.01**i)
+        state._engine.on_market_tick(p, chgs)
+
+    rot = next(s for s in state._engine.strategies if s.id == "leader-rotation")
+    assert rot.pos_side == 0
+    assert rot.trades_count == 0
+    assert "已停用" in rot.signal_summary
+
+
+def test_whale_streak_requires_new_closed_bar() -> None:
+    from quant.web.state import compute_whale_streak
+
+    bar1 = 1_700_000_300_000
+    bar2 = 1_700_000_600_000
+    assert compute_whale_streak(None, "bull", 90, bar1) == 1
+
+    prev = WhaleSignal(
+        symbol="BTC/USDT",
+        obi=0.2,
+        taker_buy_ratio=0.6,
+        whale_net_usd=2_500_000.0,
+        label="👀 疑似主力(90分·观望)",
+        tone="bull",
+        detail="bar1",
+        streak=1,
+        confidence=90,
+        bar_close_ts=bar1,
+    )
+    # Same 5m bar polled again within 45s -> MUST NOT increment streak
+    assert compute_whale_streak(prev, "bull", 90, bar1) == 1
+    # Next closed 5m bar -> increments streak to 2
+    assert compute_whale_streak(prev, "bull", 90, bar2) == 2
+    # Confidence drop resets streak
+    assert compute_whale_streak(prev, "bull", 75, bar2) == 0
+
+
+def test_futures_pro_stop_cooldown_blocks_instant_reentry() -> None:
+    prices = {sym: 100.0 for sym in DEFAULT_SYMBOLS}
+    chgs = {sym: 0.0 for sym in DEFAULT_SYMBOLS}
+    engine = LiveStrategyEngine(DEFAULT_SYMBOLS)
+    pro = next(s for s in engine.strategies if s.id == "futures-pro-v4")
+    pro.status = "running"
+
+    targets = {"BTC/USDT": 0.40}
+    engine.on_market_tick(prices, chgs, futures_pro_targets=targets)
+    assert "BTC/USDT" in pro.pro_legs
+    assert pro.trades_count == 1
+
+    # Simulate reconciler clearing stopped-out BTC leg on exchange
+    pro.last_trade_mono = 0.0
+    actions = engine.sync_missing_exchange_positions(["BTC/USDT"], prices)
+    assert len(actions) == 1
+    assert "BTC/USDT" not in pro.pro_legs
+    assert "BTC/USDT" in pro.pro_stop_cooldowns
+
+    # Same-direction re-entry is blocked during cooldown
+    engine.on_market_tick(prices, chgs, futures_pro_targets={"BTC/USDT": 0.40})
+    assert "BTC/USDT" not in pro.pro_legs
+
+    # Opposite direction clears cooldown and is allowed
+    engine.on_market_tick(prices, chgs, futures_pro_targets={"BTC/USDT": -0.40})
+    assert "BTC/USDT" in pro.pro_legs
+    assert pro.pro_legs["BTC/USDT"][0] < 0.0
