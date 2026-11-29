@@ -1,5 +1,7 @@
 const POLL_INTERVAL_MS = 1000;
 let pollTimer = null;
+let snapshotWs = null;
+let wsReconnectTimer = null;
 let isFetching = false;
 let isEditingAlloc = false;
 let latestAvailableCapital = 10000;
@@ -10,6 +12,8 @@ let latestLogs = [];
 let tooltipPinned = false;
 let activeMobileView = "overview";
 let strategyFilter = "all";
+let equityRange = "live";
+let lastAnalyticsTs = 0;
 
 function escHtml(val) {
   return String(val ?? "")
@@ -149,11 +153,20 @@ function renderSnapshot(data) {
   }
 
   const errBanner = document.getElementById("error-banner");
-  if (conn.last_error) {
+  if (conn.risk_tripped) {
+    errBanner.textContent = `⛔ 账户风控熔断已触发: ${conn.risk_reason}（已阻止所有新开仓，请检查仓位或在「风控/通知」中手动解除）`;
+    errBanner.classList.remove("hidden");
+  } else if (conn.last_error) {
     errBanner.textContent = conn.last_error;
     errBanner.classList.remove("hidden");
   } else {
     errBanner.classList.add("hidden");
+  }
+
+  const makerBadge = document.getElementById("maker-rate-badge");
+  if (makerBadge) {
+    const rate = Number(conn.maker_fill_rate_pct || 0);
+    makerBadge.textContent = `Maker 实盘成率 ${rate.toFixed(1)}%`;
   }
 
   // KPIs
@@ -182,7 +195,14 @@ function renderSnapshot(data) {
   document.getElementById("kpi-fees").textContent = `累计手续费 $${fmtUsd(pnl.total_fees)}`;
 
   // Equity chart
-  renderEquityChart(data.equity_curve);
+  if (equityRange === "live") {
+    renderEquityChart(data.equity_curve);
+  }
+  const nowMs = Date.now();
+  if (nowMs - lastAnalyticsTs > 8000) {
+    lastAnalyticsTs = nowMs;
+    fetchStrategyAttribution();
+  }
 
   // Balances
   const balBody = document.getElementById("balances-body");
@@ -869,6 +889,220 @@ document.getElementById("btn-disconnect").addEventListener("click", async () => 
   await fetchSnapshot();
 });
 
+async function setEquityRange(rangeKey) {
+  equityRange = rangeKey || "live";
+  document.querySelectorAll(".range-pills .filter-pill").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.range === equityRange);
+  });
+  const metaEl = document.getElementById("equity-meta");
+  if (equityRange === "live") {
+    if (metaEl) metaEl.textContent = "WebSocket 实时推送";
+    await fetchSnapshot();
+    return;
+  }
+  if (metaEl) metaEl.textContent = `SQLite 持久化曲线 (${equityRange.toUpperCase()})`;
+  try {
+    const resp = await fetch(`/api/history/equity?range=${encodeURIComponent(equityRange)}`);
+    if (!resp.ok) return;
+    const pts = await resp.json();
+    renderEquityChart(pts);
+  } catch (err) {
+    console.warn("equity history fetch failed", err);
+  }
+}
+
+async function fetchStrategyAttribution() {
+  try {
+    const resp = await fetch("/api/analytics/strategies?days=30");
+    if (!resp.ok) return;
+    const rows = await resp.json();
+    const tbody = document.getElementById("attribution-body");
+    if (!tbody) return;
+    if (!rows || rows.length === 0) {
+      tbody.innerHTML =
+        '<tr><td colspan="7" style="text-align:center;color:#94a3b8;padding:14px 0;">暂无已落盘成交记录（开启策略产生交易后自动归因）</td></tr>';
+      return;
+    }
+    tbody.innerHTML = rows
+      .map((r) => {
+        const pnlCls = r.total_realized_pnl >= 0 ? "up" : "down";
+        return `
+        <tr>
+          <td class="card-primary" data-label="策略"><strong>${escHtml(r.strategy_name)}</strong></td>
+          <td class="num" data-label="成交 / 平仓">${r.trades_count} / ${r.closed_trades}</td>
+          <td class="num" data-label="胜率">${r.win_rate_pct.toFixed(1)}%</td>
+          <td class="num" data-label="盈亏比">${r.profit_factor.toFixed(2)}</td>
+          <td class="num" data-label="Maker 占比">${r.maker_ratio_pct.toFixed(1)}%</td>
+          <td class="num card-accent ${pnlCls}" data-label="净盈亏">${fmtSigned(r.total_realized_pnl)} <span class="unit">USDT</span></td>
+          <td class="num" data-label="手续费">${r.total_fees.toFixed(3)} <span class="unit">USDT</span></td>
+        </tr>`;
+      })
+      .join("");
+  } catch (err) {
+    console.warn("attribution fetch failed", err);
+  }
+}
+
+async function loadRiskStatus() {
+  try {
+    const resp = await fetch("/api/risk");
+    if (!resp.ok) return;
+    const st = await resp.json();
+    const badge = document.getElementById("risk-status-badge");
+    const meta = document.getElementById("risk-metrics-meta");
+    if (badge) {
+      badge.textContent = st.tripped ? "⛔ 已触发熔断" : "风控正常";
+      badge.className = st.tripped ? "tag down" : "tag up";
+    }
+    if (meta) {
+      meta.textContent = `今日亏损 -${Number(st.daily_loss_pct || 0).toFixed(2)}% · 总回撤 -${Number(st.total_dd_pct || 0).toFixed(2)}%`;
+    }
+    const cfg = st.config || {};
+    document.getElementById("risk-max-daily").value = cfg.max_daily_loss_pct ?? 3.0;
+    document.getElementById("risk-max-dd").value = cfg.max_total_dd_pct ?? 10.0;
+    document.getElementById("risk-webhook-url").value = cfg.webhook_url || "";
+    document.getElementById("risk-webhook-type").value = cfg.webhook_type || "auto";
+    document.getElementById("risk-tg-chat-id").value = cfg.telegram_chat_id || "";
+    document.getElementById("risk-enabled").checked = cfg.enabled !== false;
+    document.getElementById("risk-auto-pause").checked = cfg.auto_pause_on_trip !== false;
+    document.getElementById("risk-notify-trades").checked = cfg.notify_trades !== false;
+  } catch (err) {
+    console.warn("load risk failed", err);
+  }
+}
+
+window.setEquityRange = setEquityRange;
+
+function startFallbackPoll() {
+  if (!pollTimer) {
+    pollTimer = setInterval(() => {
+      if (!document.hidden) fetchSnapshot();
+    }, POLL_INTERVAL_MS);
+  }
+}
+
+function stopFallbackPoll() {
+  if (pollTimer) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+}
+
+function connectSnapshotWs() {
+  if (snapshotWs && (snapshotWs.readyState === WebSocket.OPEN || snapshotWs.readyState === WebSocket.CONNECTING)) {
+    return;
+  }
+  if (document.hidden) return;
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  try {
+    const ws = new WebSocket(`${proto}//${location.host}/ws/snapshot`);
+    snapshotWs = ws;
+    ws.onopen = () => {
+      stopFallbackPoll();
+    };
+    ws.onmessage = (ev) => {
+      if (isEditingAlloc || document.hidden) return;
+      try {
+        renderSnapshot(JSON.parse(ev.data));
+      } catch (err) {
+        console.warn("ws snapshot parse failed", err);
+      }
+    };
+    ws.onerror = () => {
+      try {
+        ws.close();
+      } catch (_e) {}
+    };
+    ws.onclose = () => {
+      snapshotWs = null;
+      startFallbackPoll();
+      clearTimeout(wsReconnectTimer);
+      if (!document.hidden) {
+        wsReconnectTimer = setTimeout(connectSnapshotWs, 4000);
+      }
+    };
+  } catch (_err) {
+    startFallbackPoll();
+  }
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    if (snapshotWs) {
+      try {
+        snapshotWs.close();
+      } catch (_e) {}
+      snapshotWs = null;
+    }
+    stopFallbackPoll();
+  } else {
+    fetchSnapshot();
+    connectSnapshotWs();
+  }
+});
+
+const riskToggleBtn = document.getElementById("btn-toggle-risk");
+if (riskToggleBtn) {
+  riskToggleBtn.addEventListener("click", async () => {
+    const panel = document.getElementById("risk-panel");
+    const hidden = panel.classList.toggle("hidden");
+    riskToggleBtn.textContent = hidden ? "风控/通知" : "收起风控";
+    if (!hidden) {
+      await loadRiskStatus();
+      panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  });
+}
+
+const riskForm = document.getElementById("risk-form");
+if (riskForm) {
+  riskForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fb = document.getElementById("risk-feedback");
+    const payload = {
+      enabled: document.getElementById("risk-enabled").checked,
+      max_daily_loss_pct: Number(document.getElementById("risk-max-daily").value) || 3.0,
+      max_total_dd_pct: Number(document.getElementById("risk-max-dd").value) || 10.0,
+      auto_pause_on_trip: document.getElementById("risk-auto-pause").checked,
+      webhook_url: document.getElementById("risk-webhook-url").value.trim(),
+      webhook_type: document.getElementById("risk-webhook-type").value || "auto",
+      telegram_chat_id: document.getElementById("risk-tg-chat-id").value.trim(),
+      notify_trades: document.getElementById("risk-notify-trades").checked,
+      notify_alerts: true,
+    };
+    const resp = await fetch("/api/risk", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (fb) fb.textContent = resp.ok ? "✅ 风控参数与 Webhook 已保存并持久化" : "❌ 保存失败";
+    await loadRiskStatus();
+    await fetchSnapshot();
+  });
+}
+
+const testWebhookBtn = document.getElementById("btn-test-webhook");
+if (testWebhookBtn) {
+  testWebhookBtn.addEventListener("click", async () => {
+    const fb = document.getElementById("risk-feedback");
+    if (fb) fb.textContent = "正在发送测试通知...";
+    const resp = await fetch("/api/notifications/test", { method: "POST" });
+    const data = await resp.json();
+    if (fb) fb.textContent = data.ok ? `✅ 推送成功 (${data.detail})` : `❌ 推送失败: ${data.detail}`;
+  });
+}
+
+const resetRiskBtn = document.getElementById("btn-reset-risk");
+if (resetRiskBtn) {
+  resetRiskBtn.addEventListener("click", async () => {
+    const fb = document.getElementById("risk-feedback");
+    await fetch("/api/risk/reset", { method: "POST" });
+    if (fb) fb.textContent = "✅ 已解除熔断并重置净值基线";
+    await loadRiskStatus();
+    await fetchSnapshot();
+  });
+}
+
 document.body.dataset.activeView = activeMobileView;
 fetchSnapshot();
-pollTimer = setInterval(fetchSnapshot, POLL_INTERVAL_MS);
+connectSnapshotWs();

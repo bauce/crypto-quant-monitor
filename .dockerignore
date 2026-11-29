@@ -13,3 +13,7 @@ data/raw/
 outputs/
 *.parquet
 *.png
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*

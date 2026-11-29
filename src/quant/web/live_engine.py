@@ -6,6 +6,7 @@ import math
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Literal
@@ -147,6 +148,19 @@ class LiveLogRecord:
     realized_pnl: float | None
     order_type: str
     status: Literal["FILLED", "SIMULATED"]
+    fill_confirmed: bool = False
+
+
+@dataclass(frozen=True)
+class ExchangeFill:
+    symbol: str
+    side: Literal["BUY", "SELL"]
+    avg_price: float
+    filled_qty: float
+    fee_usdt: float
+    is_maker: bool
+    order_id: str = ""
+    realized_pnl: float | None = None
 
 
 @dataclass
@@ -207,6 +221,10 @@ class LiveStrategyEngine:
         self.use_maker_orders: bool = True
         self.hard_stop_enabled: bool = True
         self.order_qty_scale: float = 0.1
+        self.risk_halted: bool = False
+        self.maker_fills_count: int = 0
+        self.taker_fills_count: int = 0
+        self._on_trade_callback: Callable[[LiveLogRecord], None] | None = None
         self.market_type: Literal["spot", "future"] = "spot"
         self.leverage: int = 1
         self._fee_rate: float = 0.0005  # 0.05% Binance USDT-M VIP0 taker fee
@@ -497,6 +515,90 @@ class LiveStrategyEngine:
     def total_strategy_fees(self) -> float:
         return round(sum(s.fees_paid for s in self._strategies), 2)
 
+    @property
+    def maker_fill_rate_pct(self) -> float:
+        total = self.maker_fills_count + self.taker_fills_count
+        return round((self.maker_fills_count / total) * 100.0, 1) if total > 0 else 0.0
+
+    def _record_log_locked(self, rec: LiveLogRecord) -> None:
+        self._logs.appendleft(rec)
+        cb = self._on_trade_callback
+        if cb is not None:
+            try:
+                cb(rec)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def apply_exchange_fill(self, fill: ExchangeFill) -> bool:
+        """Backfill real exchange avg fill price, fee, and slippage onto strategy ledger."""
+        with self._lock:
+            if fill.is_maker:
+                self.maker_fills_count += 1
+            else:
+                self.taker_fills_count += 1
+
+            target_rec: LiveLogRecord | None = None
+            for rec in self._logs:
+                if (
+                    rec.symbol == fill.symbol
+                    and rec.side == fill.side
+                    and rec.status == "FILLED"
+                    and not rec.fill_confirmed
+                ):
+                    target_rec = rec
+                    break
+
+            if target_rec is None:
+                return False
+
+            old_fee = float(target_rec.fee)
+            fill_notional = max(0.0, float(fill.filled_qty) * float(fill.avg_price))
+            if fill.fee_usdt > 0.0 and fill_notional > 0.0 and target_rec.notional_usdt > 0.0:
+                scale = target_rec.notional_usdt / fill_notional
+                new_fee = float(fill.fee_usdt) * scale
+            elif fill.fee_usdt > 0.0:
+                new_fee = float(fill.fee_usdt)
+            else:
+                rate = self._maker_fee_rate if fill.is_maker else self._fee_rate
+                new_fee = target_rec.notional_usdt * rate
+
+            strat = next(
+                (st for st in self._strategies if st.id == target_rec.strategy_id), None
+            )
+            if strat is not None:
+                strat.fees_paid = max(0.0, strat.fees_paid - old_fee + new_fee)
+                if fill.avg_price > 0.0:
+                    if fill.symbol in strat.pro_legs:
+                        sq, _ = strat.pro_legs[fill.symbol]
+                        if (sq > 0 and fill.side == "BUY") or (sq < 0 and fill.side == "SELL"):
+                            strat.pro_legs[fill.symbol] = (sq, float(fill.avg_price))
+                    elif strat.pos_symbol == fill.symbol and strat.pos_side != 0:
+                        if (strat.pos_side > 0 and fill.side == "BUY") or (
+                            strat.pos_side < 0 and fill.side == "SELL"
+                        ):
+                            strat.entry_price = float(fill.avg_price)
+
+            if fill.avg_price > 0.0:
+                target_rec.price = round(float(fill.avg_price), 4)
+                if target_rec.signal_price > 0.0:
+                    dir_s = 1.0 if target_rec.side == "BUY" else -1.0
+                    slip_bps = (
+                        dir_s * ((float(fill.avg_price) / target_rec.signal_price) - 1.0) * 10_000.0
+                    )
+                    target_rec.slippage_bps = round(slip_bps, 2)
+                    target_rec.slippage_usdt = round(
+                        abs(float(fill.avg_price) - target_rec.signal_price) * target_rec.qty, 4
+                    )
+
+            target_rec.fee = round(new_fee, 4)
+            if target_rec.notional_usdt > 0.0:
+                target_rec.fee_rate_pct = round(
+                    (new_fee / target_rec.notional_usdt) * 100.0, 4
+                )
+            target_rec.order_type = "LIMIT (Maker-Fill)" if fill.is_maker else "MARKET (Taker-Fill)"
+            target_rec.fill_confirmed = True
+            return True
+
     def get_market_indicators(self, symbol: str) -> TechIndicators:
         with self._lock:
             pts = list(self._ticks.get(symbol, ()))
@@ -666,8 +768,9 @@ class LiveStrategyEngine:
         if not short_items:
             short_str = "无"
         mode_tag = "PostOnly优先" if self.use_maker_orders else "市价Taker"
+        halt_prefix = "[⛔风控熔断停开新仓] " if self.risk_halted else ""
         s.signal_summary = (
-            f"V5三引擎({mode_tag} · 目标杠杆 {gross:.2f}x) | "
+            f"{halt_prefix}V5三引擎({mode_tag} · 目标杠杆 {gross:.2f}x) | "
             f"多: {long_str} | 空: {short_str}"
         )
 
@@ -710,6 +813,8 @@ class LiveStrategyEngine:
                 and not is_flip
                 and abs(delta_notional) < s.allocated_capital * 0.06
             ):
+                continue
+            if self.risk_halted and not is_exit:
                 continue
 
             side_str: Literal["BUY", "SELL"] = "BUY" if delta_notional > 0 else "SELL"
@@ -764,8 +869,9 @@ class LiveStrategyEngine:
                 stop_loss_pct=hard_sl,
                 cancel_stop_orders=is_flat_after,
                 order_qty_scale=self.order_qty_scale,
+                on_fill=self.apply_exchange_fill,
             )
-            self._logs.appendleft(
+            self._record_log_locked(
                 LiveLogRecord(
                     timestamp=_now_hms(),
                     strategy_id=s.id,
@@ -823,8 +929,9 @@ class LiveStrategyEngine:
                 eff_lev,
                 cancel_stop_orders=True,
                 order_qty_scale=self.order_qty_scale,
+                on_fill=self.apply_exchange_fill,
             )
-            self._logs.appendleft(
+            self._record_log_locked(
                 LiveLogRecord(
                     timestamp=_now_hms(),
                     strategy_id=s.id,
@@ -901,6 +1008,8 @@ class LiveStrategyEngine:
                 "testnet_order_enabled": self.testnet_order_enabled,
                 "use_maker_orders": self.use_maker_orders,
                 "hard_stop_enabled": self.hard_stop_enabled,
+                "maker_fills_count": self.maker_fills_count,
+                "taker_fills_count": self.taker_fills_count,
                 "strategies": strategies_data,
                 "logs": logs_data,
             }
@@ -914,6 +1023,10 @@ class LiveStrategyEngine:
                 self.use_maker_orders = bool(payload["use_maker_orders"])
             if "hard_stop_enabled" in payload:
                 self.hard_stop_enabled = bool(payload["hard_stop_enabled"])
+            if "maker_fills_count" in payload:
+                self.maker_fills_count = int(payload["maker_fills_count"] or 0)
+            if "taker_fills_count" in payload:
+                self.taker_fills_count = int(payload["taker_fills_count"] or 0)
 
             by_id = {s.id: s for s in self._strategies}
             saved_strats = payload.get("strategies")
@@ -1525,7 +1638,7 @@ class LiveStrategyEngine:
         exchange: ccxt.Exchange | None,
         send_order: bool,
     ) -> None:
-        if price <= 0:
+        if price <= 0 or self.risk_halted:
             return
         notional = s.allocated_capital * 0.90
         slip_bps = 0.5
@@ -1560,8 +1673,9 @@ class LiveStrategyEngine:
             order_style="maker_post_only",
             ref_price=price,
             order_qty_scale=self.order_qty_scale,
+            on_fill=self.apply_exchange_fill,
         )
-        self._logs.appendleft(
+        self._record_log_locked(
             LiveLogRecord(
                 timestamp=_now_hms(),
                 strategy_id=s.id,
@@ -1627,8 +1741,9 @@ class LiveStrategyEngine:
             order_style="maker_post_only",
             ref_price=cur_p,
             order_qty_scale=self.order_qty_scale,
+            on_fill=self.apply_exchange_fill,
         )
-        self._logs.appendleft(
+        self._record_log_locked(
             LiveLogRecord(
                 timestamp=_now_hms(),
                 strategy_id=s.id,
@@ -1740,7 +1855,7 @@ class LiveStrategyEngine:
         exchange: ccxt.Exchange | None,
         send_order: bool,
     ) -> None:
-        if price <= 0:
+        if price <= 0 or self.risk_halted:
             return
         if s.id == "whale-flow-pro":
             eff_lev = 1
@@ -1781,8 +1896,9 @@ class LiveStrategyEngine:
             ref_price=price,
             stop_loss_pct=hard_sl,
             order_qty_scale=self.order_qty_scale,
+            on_fill=self.apply_exchange_fill,
         )
-        self._logs.appendleft(
+        self._record_log_locked(
             LiveLogRecord(
                 timestamp=_now_hms(),
                 strategy_id=s.id,
@@ -1846,8 +1962,9 @@ class LiveStrategyEngine:
             eff_lev,
             cancel_stop_orders=True,
             order_qty_scale=self.order_qty_scale,
+            on_fill=self.apply_exchange_fill,
         )
-        self._logs.appendleft(
+        self._record_log_locked(
             LiveLogRecord(
                 timestamp=_now_hms(),
                 strategy_id=s.id,
@@ -1877,6 +1994,8 @@ class LiveStrategyEngine:
         exchange: ccxt.Exchange | None,
         send_order: bool,
     ) -> None:
+        if self.risk_halted and side_str == "BUY":
+            return
         slice_usd = s.allocated_capital / 10.0
         qty = slice_usd / price
         fee_rate = 0.0002  # Maker limit grid order
@@ -1909,9 +2028,17 @@ class LiveStrategyEngine:
         s.last_trade_mono = time.monotonic()
         eff_lev = self.leverage if self.market_type == "future" else 1
         status = self._dispatch_testnet_order(
-            exchange, send_order, symbol, side_str, qty, self.market_type, eff_lev
+            exchange,
+            send_order,
+            symbol,
+            side_str,
+            qty,
+            self.market_type,
+            eff_lev,
+            order_qty_scale=self.order_qty_scale,
+            on_fill=self.apply_exchange_fill,
         )
-        self._logs.appendleft(
+        self._record_log_locked(
             LiveLogRecord(
                 timestamp=_now_hms(),
                 strategy_id=s.id,
@@ -2012,8 +2139,9 @@ class LiveStrategyEngine:
         stop_loss_pct: float = 0.0,
         cancel_stop_orders: bool = False,
         order_qty_scale: float = 0.1,
+        on_fill: Callable[[ExchangeFill], None] | None = None,
     ) -> Literal["FILLED", "SIMULATED"]:
-        """Execute Sandbox/Testnet order with optional Maker Post-Only + hard stop order."""
+        """Execute Sandbox/Testnet order with Maker Post-Only, hard stop & fill backfill."""
         if not send_order or exchange is None:
             return "SIMULATED"
 
@@ -2022,10 +2150,44 @@ class LiveStrategyEngine:
         order_symbol = f"{symbol}:USDT" if market_type == "future" and ":" not in symbol else symbol
         side_lower = side.lower()
 
-        def _place_market(amt: float) -> None:
+        def _place_market(amt: float) -> object:
             if amt <= 1e-6:
+                return None
+            return exchange.create_order(order_symbol, "market", side_lower, amt)
+
+        def _emit_fill(
+            resp: object, fallback_price: float, fallback_qty: float, is_maker: bool
+        ) -> None:
+            if on_fill is None:
                 return
-            exchange.create_order(order_symbol, "market", side_lower, amt)
+            info = resp if isinstance(resp, dict) else {}
+            try:
+                avg_p = float(
+                    info.get("average") or info.get("price") or fallback_price or 0.0
+                )
+                f_qty = float(info.get("filled") or fallback_qty or 0.0)
+                fee_obj = info.get("fee")
+                fee_cost = (
+                    float(fee_obj.get("cost") or 0.0) if isinstance(fee_obj, dict) else 0.0
+                )
+            except (TypeError, ValueError):
+                avg_p = fallback_price
+                f_qty = fallback_qty
+                fee_cost = 0.0
+            try:
+                on_fill(
+                    ExchangeFill(
+                        symbol=symbol,
+                        side=side,
+                        avg_price=avg_p,
+                        filled_qty=f_qty,
+                        fee_usdt=fee_cost,
+                        is_maker=is_maker,
+                        order_id=str(info.get("id") or ""),
+                    )
+                )
+            except Exception:  # noqa: BLE001
+                pass
 
         def _post_execution(stop_ref_price: float) -> None:
             if market_type != "future":
@@ -2046,7 +2208,8 @@ class LiveStrategyEngine:
                         pass
 
                 if order_style != "maker_post_only":
-                    _place_market(capped_qty)
+                    mkt_resp = _place_market(capped_qty)
+                    _emit_fill(mkt_resp, ref_price, capped_qty, is_maker=False)
                     _post_execution(ref_price)
                     return
 
@@ -2066,7 +2229,8 @@ class LiveStrategyEngine:
                     limit_p = ref_price * (0.9999 if side_lower == "buy" else 1.0001)
 
                 if limit_p <= 0.0:
-                    _place_market(capped_qty)
+                    mkt_resp = _place_market(capped_qty)
+                    _emit_fill(mkt_resp, ref_price, capped_qty, is_maker=False)
                     _post_execution(ref_price)
                     return
 
@@ -2084,13 +2248,16 @@ class LiveStrategyEngine:
                         order_symbol, "limit", side_lower, capped_qty, limit_p, maker_params
                     )
                 except Exception:  # noqa: BLE001
-                    _place_market(capped_qty)
-                    _post_execution(ref_price if ref_price > 0 else limit_p)
+                    mkt_resp = _place_market(capped_qty)
+                    fb_p = ref_price if ref_price > 0 else limit_p
+                    _emit_fill(mkt_resp, fb_p, capped_qty, is_maker=False)
+                    _post_execution(fb_p)
                     return
 
                 order_id = str((order or {}).get("id") or "")
                 init_status = str((order or {}).get("status") or "").lower()
                 if init_status in ("closed", "filled") or not order_id:
+                    _emit_fill(order, limit_p, capped_qty, is_maker=True)
                     _post_execution(limit_p)
                     return
 
@@ -2104,6 +2271,7 @@ class LiveStrategyEngine:
                             if info.get("remaining") is not None:
                                 remaining = float(info["remaining"])
                             if st in ("closed", "filled") or remaining <= 1e-6:
+                                _emit_fill(info, limit_p, capped_qty, is_maker=True)
                                 _post_execution(limit_p)
                                 return
                         except Exception:  # noqa: BLE001
@@ -2126,12 +2294,16 @@ class LiveStrategyEngine:
                         if info.get("remaining") is not None:
                             remaining = float(info["remaining"])
                         if st in ("closed", "filled") or remaining <= 1e-6:
+                            _emit_fill(info, limit_p, capped_qty, is_maker=True)
                             _post_execution(limit_p)
                             return
                     except Exception:  # noqa: BLE001
                         pass
-                _place_market(round(max(0.0, remaining), 4))
-                _post_execution(ref_price if ref_price > 0 else limit_p)
+                fb_qty = round(max(0.0, remaining), 4)
+                mkt_resp = _place_market(fb_qty)
+                fb_p = ref_price if ref_price > 0 else limit_p
+                _emit_fill(mkt_resp, fb_p, capped_qty, is_maker=False)
+                _post_execution(fb_p)
             except Exception:  # noqa: BLE001
                 pass
 

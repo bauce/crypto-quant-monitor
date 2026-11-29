@@ -1,0 +1,303 @@
+"""Account-level risk circuit breaker and multi-platform Webhook notifier."""
+
+from __future__ import annotations
+
+import json
+import os
+import threading
+import time
+import urllib.request
+from datetime import datetime
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+
+def _now_hms() -> str:
+    return datetime.now().astimezone().strftime("%H:%M:%S")
+
+
+def _today_ymd() -> str:
+    return datetime.now().astimezone().strftime("%Y-%m-%d")
+
+
+WebhookType = Literal["auto", "feishu", "dingtalk", "wecom", "telegram", "generic"]
+
+
+class RiskConfig(BaseModel):
+    enabled: bool = True
+    max_daily_loss_pct: float = Field(default=3.0, ge=0.5, le=50.0)
+    max_total_dd_pct: float = Field(default=10.0, ge=1.0, le=80.0)
+    auto_pause_on_trip: bool = True
+    webhook_url: str = ""
+    webhook_type: WebhookType = "auto"
+    telegram_chat_id: str = ""
+    notify_trades: bool = True
+    notify_alerts: bool = True
+
+
+class RiskStatus(BaseModel):
+    tripped: bool = False
+    trip_reason: str = ""
+    tripped_at: str = ""
+    daily_start_equity: float = 0.0
+    peak_equity: float = 0.0
+    daily_loss_pct: float = 0.0
+    total_dd_pct: float = 0.0
+    config: RiskConfig = Field(default_factory=RiskConfig)
+
+
+class AccountRiskGuard:
+    """Evaluates account equity against daily loss and peak-to-trough drawdown limits."""
+
+    def __init__(self, config: RiskConfig | None = None) -> None:
+        self._lock = threading.Lock()
+        if config is None:
+            env_url = os.getenv("QUANT_WEBHOOK_URL", "").strip()
+            env_chat = os.getenv("QUANT_TELEGRAM_CHAT_ID", "").strip()
+            config = RiskConfig(webhook_url=env_url, telegram_chat_id=env_chat)
+        self._config = config
+        self._tripped: bool = False
+        self._trip_reason: str = ""
+        self._tripped_at: str = ""
+        self._daily_date: str = ""
+        self._daily_start_equity: float = 0.0
+        self._peak_equity: float = 0.0
+        self._last_daily_loss_pct: float = 0.0
+        self._last_total_dd_pct: float = 0.0
+
+    @property
+    def config(self) -> RiskConfig:
+        with self._lock:
+            return self._config.model_copy()
+
+    def status(self) -> RiskStatus:
+        with self._lock:
+            return self._build_status_locked()
+
+    def _build_status_locked(self) -> RiskStatus:
+        return RiskStatus(
+            tripped=self._tripped,
+            trip_reason=self._trip_reason,
+            tripped_at=self._tripped_at,
+            daily_start_equity=round(self._daily_start_equity, 2),
+            peak_equity=round(self._peak_equity, 2),
+            daily_loss_pct=round(self._last_daily_loss_pct, 2),
+            total_dd_pct=round(self._last_total_dd_pct, 2),
+            config=self._config.model_copy(),
+        )
+
+    def evaluate(
+        self, current_equity: float, today_str: str | None = None
+    ) -> tuple[RiskStatus, bool]:
+        """Update equity high-watermarks and check daily loss / total DD circuit breakers."""
+        eq = float(current_equity)
+        day = today_str or _today_ymd()
+        newly_tripped = False
+        with self._lock:
+            if eq <= 0.0:
+                return self._build_status_locked(), False
+
+            if self._daily_date != day or self._daily_start_equity <= 0.0:
+                self._daily_date = day
+                self._daily_start_equity = eq
+
+            if self._peak_equity <= 0.0 or eq > self._peak_equity:
+                self._peak_equity = eq
+
+            daily_loss_pct = (
+                max(0.0, ((self._daily_start_equity - eq) / self._daily_start_equity) * 100.0)
+                if self._daily_start_equity > 0.0
+                else 0.0
+            )
+            total_dd_pct = (
+                max(0.0, ((self._peak_equity - eq) / self._peak_equity) * 100.0)
+                if self._peak_equity > 0.0
+                else 0.0
+            )
+            self._last_daily_loss_pct = daily_loss_pct
+            self._last_total_dd_pct = total_dd_pct
+
+            if self._config.enabled and not self._tripped:
+                if daily_loss_pct >= self._config.max_daily_loss_pct:
+                    self._tripped = True
+                    self._tripped_at = _now_hms()
+                    self._trip_reason = (
+                        f"单日亏损达到 -{daily_loss_pct:.2f}% "
+                        f"(阈值 -{self._config.max_daily_loss_pct:.1f}%)"
+                    )
+                    newly_tripped = True
+                elif total_dd_pct >= self._config.max_total_dd_pct:
+                    self._tripped = True
+                    self._tripped_at = _now_hms()
+                    self._trip_reason = (
+                        f"账户总回撤达到 -{total_dd_pct:.2f}% "
+                        f"(阈值 -{self._config.max_total_dd_pct:.1f}%)"
+                    )
+                    newly_tripped = True
+
+            return self._build_status_locked(), newly_tripped
+
+    def update_config(self, cfg: RiskConfig) -> RiskStatus:
+        with self._lock:
+            self._config = cfg.model_copy()
+            if not self._config.enabled and self._tripped:
+                self._tripped = False
+                self._trip_reason = ""
+                self._tripped_at = ""
+            return self._build_status_locked()
+
+    def reset_breaker(self, current_equity: float = 0.0) -> RiskStatus:
+        with self._lock:
+            self._tripped = False
+            self._trip_reason = ""
+            self._tripped_at = ""
+            self._daily_date = _today_ymd()
+            if current_equity > 0.0:
+                self._daily_start_equity = float(current_equity)
+                self._peak_equity = float(current_equity)
+            else:
+                self._daily_start_equity = 0.0
+                self._peak_equity = 0.0
+            self._last_daily_loss_pct = 0.0
+            self._last_total_dd_pct = 0.0
+            return self._build_status_locked()
+
+    def export_state(self) -> dict[str, object]:
+        with self._lock:
+            return {
+                "config": self._config.model_dump(),
+                "tripped": self._tripped,
+                "trip_reason": self._trip_reason,
+                "tripped_at": self._tripped_at,
+                "daily_date": self._daily_date,
+                "daily_start_equity": self._daily_start_equity,
+                "peak_equity": self._peak_equity,
+            }
+
+    def import_state(self, payload: dict[str, object]) -> None:
+        with self._lock:
+            raw_cfg = payload.get("config")
+            if isinstance(raw_cfg, dict):
+                try:
+                    self._config = RiskConfig(**raw_cfg)
+                except Exception:  # noqa: BLE001
+                    pass
+            self._tripped = bool(payload.get("tripped", False))
+            self._trip_reason = str(payload.get("trip_reason") or "")
+            self._tripped_at = str(payload.get("tripped_at") or "")
+            self._daily_date = str(payload.get("daily_date") or "")
+            self._daily_start_equity = float(payload.get("daily_start_equity") or 0.0)
+            self._peak_equity = float(payload.get("peak_equity") or 0.0)
+
+
+class WebhookNotifier:
+    """Multi-platform non-blocking Webhook notifier (Feishu / DingTalk / WeCom / Telegram)."""
+
+    def __init__(self, proxy: str | None = None) -> None:
+        self._proxy = proxy.strip() if proxy and proxy.strip() else None
+        self._lock = threading.Lock()
+        self._last_sent: dict[str, float] = {}
+
+    def set_proxy(self, proxy: str | None) -> None:
+        with self._lock:
+            self._proxy = proxy.strip() if proxy and proxy.strip() else None
+
+    @staticmethod
+    def detect_webhook_type(url: str) -> str:
+        low = url.lower()
+        if "feishu.cn" in low or "larksuite.com" in low:
+            return "feishu"
+        if "dingtalk.com" in low:
+            return "dingtalk"
+        if "qyapi.weixin.qq.com" in low:
+            return "wecom"
+        if "api.telegram.org" in low:
+            return "telegram"
+        return "generic"
+
+    @classmethod
+    def build_payload(
+        cls,
+        title: str,
+        message: str,
+        level: str,
+        webhook_url: str,
+        webhook_type: str = "auto",
+        chat_id: str = "",
+    ) -> dict[str, object]:
+        kind = cls.detect_webhook_type(webhook_url) if webhook_type == "auto" else webhook_type
+        text = f"[{level}] {title}\n{message}"
+        if kind == "feishu":
+            return {"msg_type": "text", "content": {"text": text}}
+        if kind in ("dingtalk", "wecom"):
+            return {"msgtype": "text", "text": {"content": text}}
+        if kind == "telegram":
+            payload: dict[str, object] = {"text": text}
+            if chat_id.strip():
+                payload["chat_id"] = chat_id.strip()
+            return payload
+        return {"title": title, "message": message, "level": level}
+
+    def send_sync(
+        self,
+        url: str,
+        payload: dict[str, object],
+        timeout: float = 5.0,
+    ) -> tuple[bool, str]:
+        clean_url = url.strip()
+        if not clean_url:
+            return False, "未配置 Webhook URL"
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            clean_url,
+            data=body,
+            headers={"Content-Type": "application/json; charset=utf-8"},
+            method="POST",
+        )
+        try:
+            with self._lock:
+                proxy = self._proxy
+            if proxy:
+                opener = urllib.request.build_opener(
+                    urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+                )
+            else:
+                opener = urllib.request.build_opener()
+            with opener.open(req, timeout=timeout) as resp:
+                code = int(getattr(resp, "status", 200) or 200)
+                return (200 <= code < 300), f"HTTP {code}"
+        except Exception as exc:  # noqa: BLE001
+            return False, str(exc)
+
+    def notify_async(
+        self,
+        config: RiskConfig,
+        event_key: str,
+        title: str,
+        message: str,
+        level: str = "INFO",
+        min_interval_sec: float = 5.0,
+    ) -> bool:
+        url = config.webhook_url.strip()
+        if not url:
+            return False
+        now = time.monotonic()
+        with self._lock:
+            last = self._last_sent.get(event_key, 0.0)
+            if (now - last) < min_interval_sec:
+                return False
+            self._last_sent[event_key] = now
+
+        payload = self.build_payload(
+            title=title,
+            message=message,
+            level=level,
+            webhook_url=url,
+            webhook_type=config.webhook_type,
+            chat_id=config.telegram_chat_id,
+        )
+        threading.Thread(
+            target=self.send_sync, args=(url, payload), name="quant-webhook", daemon=True
+        ).start()
+        return True

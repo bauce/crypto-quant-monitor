@@ -8,12 +8,20 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
-from quant.web.live_engine import LiveStrategyEngine, WhaleSignal, compute_tech_indicators
+from quant.web.live_engine import (
+    ExchangeFill,
+    LiveStrategyEngine,
+    WhaleSignal,
+    compute_tech_indicators,
+)
 from quant.web.reconciler import PositionReconciler
+from quant.web.risk_notify import AccountRiskGuard, RiskConfig, WebhookNotifier
 from quant.web.server import create_app
 from quant.web.state import DEFAULT_SYMBOLS, ConnectRequest, DashboardState, PositionItem
-from quant.web.ws_feed import BinanceWebSocketFeed
+from quant.web.storage import HistoryStore
+from quant.web.ws_feed import BinanceUserDataStream, BinanceWebSocketFeed
 
 
 def _demo_state() -> DashboardState:
@@ -24,6 +32,7 @@ def _demo_state() -> DashboardState:
         runtime_state_path=None,
         auto_load_saved=False,
         enable_background_worker=False,
+        history_db_path=None,
     )
 
 
@@ -178,6 +187,7 @@ def test_save_and_delete_credentials_file(tmp_path: Path) -> None:
         runtime_state_path=None,
         auto_load_saved=False,
         enable_background_worker=False,
+        history_db_path=None,
     )
     req = ConnectRequest(
         exchange_id="binance",
@@ -371,6 +381,7 @@ def test_runtime_state_persists_and_recovers_across_restart(tmp_path: Path) -> N
         runtime_state_path=runtime_file,
         auto_load_saved=False,
         enable_background_worker=False,
+        history_db_path=None,
     )
     client1 = TestClient(create_app(s1))
     # Enable grid-eth & futures-pro-v4, and update leader-rotation allocation
@@ -394,6 +405,7 @@ def test_runtime_state_persists_and_recovers_across_restart(tmp_path: Path) -> N
         runtime_state_path=runtime_file,
         auto_load_saved=True,
         enable_background_worker=False,
+        history_db_path=None,
     )
     assert s2._runtime_restored is True
     by_id = {st.id: st for st in s2._engine.strategies}
@@ -743,6 +755,7 @@ def test_background_worker_runs_7x24_via_lifespan_without_snapshot_polls() -> No
         auto_load_saved=False,
         enable_background_worker=True,
         worker_interval_sec=0.05,
+        history_db_path=None,
     )
     with TestClient(create_app(state)) as client:
         time.sleep(0.25)
@@ -1133,3 +1146,265 @@ def test_cross_coin_funding_carry_enters_settles_rotates_and_exits() -> None:
     engine.on_market_tick(prices, chgs, funding_rates_pct=rates, funding_bucket=103)
     assert carry.pos_side == 0
     assert carry.pos_symbol is None
+
+
+def test_ws_mark_price_updates_funding_rates_and_user_data_stream_parses_events() -> None:
+    feed = BinanceWebSocketFeed(DEFAULT_SYMBOLS[:6])
+    with feed._lock:
+        feed._connected = True
+    for sym in DEFAULT_SYMBOLS[:5]:
+        assert feed.ingest_message(
+            {
+                "stream": f"{sym.replace('/', '').lower()}@ticker",
+                "data": {"s": sym.replace("/", ""), "c": "100.0", "P": "1.2", "q": "1e8"},
+            }
+        )
+    assert feed.ingest_message(
+        {
+            "stream": "suiusdt@markPrice@1s",
+            "data": {"e": "markPriceUpdate", "s": "BTCUSDT", "p": "61000.0", "r": "0.00035"},
+        }
+    )
+    assert feed.get_latest_funding_rates()["BTC/USDT"] == 0.035
+
+    state = _demo_state()
+    state._enable_public_market_fetch = True
+    state._ws_feed = feed
+    state._history_seeded = True
+    state._futures_pro_fetching = True
+    state._whale_fetching = True
+    markets = state._fetch_public_markets()
+    assert markets is not None
+    assert state._funding_rates_pct["BTC/USDT"] == 0.035
+    assert markets[0].funding_rate_pct == 0.035
+
+    acc_hits = 0
+    fills: list[dict[str, object]] = []
+
+    def _on_acc() -> None:
+        nonlocal acc_hits
+        acc_hits += 1
+
+    uds = BinanceUserDataStream(
+        object(),
+        on_account_event=_on_acc,
+        on_order_fill=lambda ev: fills.append(ev),
+    )
+    assert uds.ingest_event({"e": "ACCOUNT_UPDATE", "a": {}}) == "ACCOUNT_UPDATE"
+    assert acc_hits == 1
+
+    assert (
+        uds.ingest_event(
+            {
+                "e": "ORDER_TRADE_UPDATE",
+                "o": {
+                    "s": "BTCUSDT",
+                    "S": "BUY",
+                    "i": 9988,
+                    "X": "FILLED",
+                    "ap": "60123.5",
+                    "z": "0.25",
+                    "n": "3.006",
+                    "m": True,
+                    "rp": "0",
+                },
+            }
+        )
+        == "ORDER_TRADE_UPDATE"
+    )
+    assert len(fills) == 1
+    assert fills[0]["symbol"] == "BTC/USDT"
+    assert fills[0]["is_maker"] is True
+    assert fills[0]["avg_price"] == 60123.5
+
+
+def test_frontend_websocket_snapshot_stream_and_auth(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = TestClient(create_app(_demo_state()))
+    with client.websocket_connect("/ws/snapshot") as ws:
+        snap = ws.receive_json()
+        assert snap["connection"]["mode"] == "demo"
+        assert "pnl" in snap
+        assert len(snap["markets"]) == len(DEFAULT_SYMBOLS)
+
+    monkeypatch.setenv("DASHBOARD_USER", "admin")
+    monkeypatch.setenv("DASHBOARD_PASSWORD", "pw123")
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect("/ws/snapshot") as ws:
+            ws.receive_json()
+
+    tok = base64.b64encode(b"admin:pw123").decode("ascii")
+    with client.websocket_connect(
+        "/ws/snapshot", headers={"Authorization": f"Basic {tok}"}
+    ) as ws:
+        snap_auth = ws.receive_json()
+        assert snap_auth["pnl"]["total_equity"] > 0
+
+
+def test_account_risk_guard_trips_pauses_strategies_and_formats_webhooks() -> None:
+    guard = AccountRiskGuard(RiskConfig(max_daily_loss_pct=3.0, max_total_dd_pct=10.0))
+    st0, tripped0 = guard.evaluate(10_000.0, today_str="2026-11-29")
+    assert st0.tripped is False and tripped0 is False
+
+    st1, tripped1 = guard.evaluate(9_650.0, today_str="2026-11-29")
+    assert tripped1 is True
+    assert st1.tripped is True
+    assert st1.daily_loss_pct >= 3.0
+
+    # Test state integration: trips, pauses running strategy, blocks new entries, then resets
+    state = _demo_state()
+    client = TestClient(create_app(state))
+    client.post(
+        "/api/risk",
+        json={"enabled": True, "max_daily_loss_pct": 3.0, "max_total_dd_pct": 10.0},
+    )
+    assert client.post("/api/strategies/breakout-sol/toggle").json()["status"] == "running"
+    state._risk_guard.evaluate(10_000.0, today_str="2026-11-29")
+    state._evaluate_risk_and_record(9_500.0, total_fees=1.0)
+    assert state._engine.risk_halted is True
+    assert all(s.status == "paused" for s in state._engine.strategies)
+
+    reset_res = client.post("/api/risk/reset").json()
+    assert reset_res["tripped"] is False
+    assert state._engine.risk_halted is False
+
+    # Verify webhook payload schemas across platforms
+    feishu = WebhookNotifier.build_payload(
+        "t", "m", "ALERT", "https://open.feishu.cn/open-apis/bot/v2/hook/abc"
+    )
+    assert feishu["msg_type"] == "text"
+    ding = WebhookNotifier.build_payload(
+        "t", "m", "INFO", "https://oapi.dingtalk.com/robot/send?access_token=x"
+    )
+    assert ding["msgtype"] == "text"
+    tg = WebhookNotifier.build_payload(
+        "t", "m", "INFO", "https://api.telegram.org/bot123/sendMessage", chat_id="456"
+    )
+    assert tg["chat_id"] == "456"
+
+
+def test_fill_driven_accounting_backfills_real_price_fee_and_maker_rate() -> None:
+    prices = {sym: 100.0 for sym in DEFAULT_SYMBOLS}
+    chgs = {sym: 0.0 for sym in DEFAULT_SYMBOLS}
+    engine = LiveStrategyEngine(DEFAULT_SYMBOLS)
+    pro = next(s for s in engine.strategies if s.id == "futures-pro-v4")
+    pro.status = "running"
+
+    class _FillExchange:
+        def set_leverage(self, lev: int, sym: str) -> None:
+            pass
+
+        def fetch_order_book(self, sym: str, limit: int = 5) -> dict[str, list[list[float]]]:
+            return {"bids": [[99.8, 10.0]], "asks": [[100.2, 10.0]]}
+
+        def create_order(
+            self,
+            sym: str,
+            order_type: str,
+            side: str,
+            amount: float,
+            price: float | None = None,
+            params: dict[str, object] | None = None,
+        ) -> dict[str, object]:
+            return {
+                "id": "ord-99",
+                "status": "closed",
+                "average": 99.8,
+                "filled": amount,
+                "fee": {"cost": amount * 99.8 * 0.0002},
+            }
+
+    engine.on_market_tick(
+        prices,
+        chgs,
+        futures_pro_targets={"BTC/USDT": 0.4},
+        exchange=None,
+        is_sandbox=False,
+    )
+    # Mark latest log as FILLED and apply exact exchange fill directly
+    engine._logs[0].status = "FILLED"
+    rec = engine._logs[0]
+    ok = engine.apply_exchange_fill(
+        ExchangeFill(
+            symbol="BTC/USDT",
+            side="BUY",
+            avg_price=99.8,
+            filled_qty=rec.qty * 0.1,
+            fee_usdt=(rec.qty * 0.1 * 99.8) * 0.0002,
+            is_maker=True,
+            order_id="ord-99",
+        )
+    )
+    assert ok is True
+    assert engine.logs[0].price == 99.8
+    assert engine.logs[0].order_type == "LIMIT (Maker-Fill)"
+    assert engine.maker_fill_rate_pct == 100.0
+    assert pro.pro_legs["BTC/USDT"][1] == 99.8
+
+
+def test_sqlite_history_store_persists_equity_and_strategy_attribution(tmp_path: Path) -> None:
+    db_file = tmp_path / "hist.db"
+    state = DashboardState(
+        seed=1,
+        enable_public_market_fetch=False,
+        credentials_path=None,
+        runtime_state_path=None,
+        auto_load_saved=False,
+        enable_background_worker=False,
+        history_db_path=db_file,
+    )
+    assert state._history_store is not None
+    now_s = int(time.time())
+    state._history_store.record_equity(
+        "demo", 20_000.0, 0.0, 0.0, ts=now_s - 7200, min_interval_sec=0
+    )
+    state._history_store.record_equity(
+        "demo", 20_450.0, 450.0, 2.5, ts=now_s - 60, min_interval_sec=0
+    )
+    state._history_store.record_trade(
+        strategy_id="futures-pro-v4",
+        strategy_name="FuturesPro V5",
+        symbol="BTC/USDT",
+        side="BUY",
+        price=60000.0,
+        signal_price=60000.0,
+        qty=0.1,
+        notional_usdt=6000.0,
+        fee=1.2,
+        slippage_bps=0.5,
+        realized_pnl=120.0,
+        order_type="LIMIT (Maker-Fill)",
+        ts=now_s - 100,
+    )
+    state._history_store.record_trade(
+        strategy_id="futures-pro-v4",
+        strategy_name="FuturesPro V5",
+        symbol="ETH/USDT",
+        side="SELL",
+        price=2000.0,
+        signal_price=2000.0,
+        qty=1.0,
+        notional_usdt=2000.0,
+        fee=1.0,
+        slippage_bps=2.5,
+        realized_pnl=-40.0,
+        order_type="MARKET (Taker-Fill)",
+        ts=now_s - 50,
+    )
+
+    client = TestClient(create_app(state))
+    eq_hist = client.get("/api/history/equity?range=7d").json()
+    assert len(eq_hist) == 2
+    assert eq_hist[-1]["equity"] == 20_450.0
+
+    attr = client.get("/api/analytics/strategies?days=30").json()
+    assert len(attr) == 1
+    assert attr[0]["trades_count"] == 2
+    assert attr[0]["win_rate_pct"] == 50.0
+    assert attr[0]["profit_factor"] == 3.0
+    assert attr[0]["maker_ratio_pct"] == 50.0
+    assert attr[0]["total_realized_pnl"] == 80.0
+
+    # Reset clears SQLite ledger cleanly
+    assert client.post("/api/reset").status_code == 200
+    assert client.get("/api/analytics/strategies?days=30").json() == []
+    assert isinstance(HistoryStore(db_file), HistoryStore)

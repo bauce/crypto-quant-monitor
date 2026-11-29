@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import os
 import secrets
@@ -9,21 +10,41 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from quant.web.reconciler import ReconcileReport
+from quant.web.risk_notify import RiskConfig, RiskStatus
 from quant.web.state import (
     AllocationRequest,
     ConnectionStatus,
     ConnectRequest,
     DashboardSnapshot,
     DashboardState,
+    EquityPoint,
     StrategyItem,
 )
+from quant.web.storage import HistoryRange, StrategyAttribution
 
 STATIC_DIR = Path(__file__).parent / "static"
+
+
+def _is_basic_auth_valid(auth_header: str) -> bool:
+    expected_pw = os.getenv("DASHBOARD_PASSWORD", "").strip()
+    if not expected_pw:
+        return True
+    expected_user = os.getenv("DASHBOARD_USER", "admin").strip() or "admin"
+    if auth_header.startswith("Basic "):
+        try:
+            decoded = base64.b64decode(auth_header[6:].strip()).decode("utf-8")
+            user, _, pw = decoded.partition(":")
+            return secrets.compare_digest(user, expected_user) and secrets.compare_digest(
+                pw, expected_pw
+            )
+        except Exception:  # noqa: BLE001
+            return False
+    return False
 
 
 def create_app(state: DashboardState | None = None) -> FastAPI:
@@ -37,29 +58,17 @@ def create_app(state: DashboardState | None = None) -> FastAPI:
         finally:
             dashboard_state.stop_background_loop()
 
-    app = FastAPI(title="Quant Local Monitor", version="0.3.0", lifespan=lifespan)
+    app = FastAPI(title="Quant Local Monitor", version="0.4.0", lifespan=lifespan)
 
     @app.middleware("http")
     async def optional_basic_auth(
         request: Request,
         call_next: Callable[[Request], Awaitable[Response]],
     ) -> Response:
-        expected_pw = os.getenv("DASHBOARD_PASSWORD", "").strip()
-        if not expected_pw or request.url.path == "/health":
+        if request.url.path == "/health" or _is_basic_auth_valid(
+            request.headers.get("Authorization", "")
+        ):
             return await call_next(request)
-
-        expected_user = os.getenv("DASHBOARD_USER", "admin").strip() or "admin"
-        auth_header = request.headers.get("Authorization", "")
-        if auth_header.startswith("Basic "):
-            try:
-                decoded = base64.b64decode(auth_header[6:].strip()).decode("utf-8")
-                user, _, pw = decoded.partition(":")
-                if secrets.compare_digest(user, expected_user) and secrets.compare_digest(
-                    pw, expected_pw
-                ):
-                    return await call_next(request)
-            except Exception:  # noqa: BLE001
-                pass
 
         return Response(
             status_code=401,
@@ -80,6 +89,45 @@ def create_app(state: DashboardState | None = None) -> FastAPI:
     @app.get("/api/snapshot", response_model=DashboardSnapshot)
     def get_snapshot() -> DashboardSnapshot:
         return dashboard_state.get_snapshot()
+
+    @app.websocket("/ws/snapshot")
+    async def ws_snapshot(websocket: WebSocket) -> None:
+        if not _is_basic_auth_valid(websocket.headers.get("Authorization", "")):
+            await websocket.close(code=1008)
+            return
+        await websocket.accept()
+        try:
+            while True:
+                snap = dashboard_state.get_snapshot()
+                await websocket.send_json(snap.model_dump())
+                await asyncio.sleep(1.0)
+        except (WebSocketDisconnect, RuntimeError):
+            pass
+
+    @app.get("/api/risk", response_model=RiskStatus)
+    def get_risk_status() -> RiskStatus:
+        return dashboard_state.get_risk_status()
+
+    @app.post("/api/risk", response_model=RiskStatus)
+    def update_risk_config(cfg: RiskConfig) -> RiskStatus:
+        return dashboard_state.update_risk_config(cfg)
+
+    @app.post("/api/risk/reset", response_model=RiskStatus)
+    def reset_risk_breaker() -> RiskStatus:
+        return dashboard_state.reset_risk_breaker()
+
+    @app.post("/api/notifications/test")
+    def test_notification() -> dict[str, object]:
+        ok, detail = dashboard_state.send_test_notification()
+        return {"ok": ok, "detail": detail}
+
+    @app.get("/api/history/equity", response_model=list[EquityPoint])
+    def get_equity_history(range: HistoryRange = "24h") -> list[EquityPoint]:  # noqa: A002
+        return dashboard_state.get_equity_history(range)
+
+    @app.get("/api/analytics/strategies", response_model=list[StrategyAttribution])
+    def get_strategy_analytics(days: int = 30) -> list[StrategyAttribution]:
+        return dashboard_state.get_strategy_analytics(days=days)
 
     @app.post("/api/connect", response_model=ConnectionStatus)
     def connect_api(req: ConnectRequest) -> ConnectionStatus:

@@ -19,9 +19,17 @@ import pandas as pd
 from pydantic import BaseModel, Field
 
 from quant.strategies.futures_pro import FuturesProConfig, generate_futures_pro_weights
-from quant.web.live_engine import LiveStrategyEngine, RuntimeStrategy, WhaleSignal
+from quant.web.live_engine import (
+    ExchangeFill,
+    LiveLogRecord,
+    LiveStrategyEngine,
+    RuntimeStrategy,
+    WhaleSignal,
+)
 from quant.web.reconciler import PositionReconciler, ReconcileReport
-from quant.web.ws_feed import BinanceWebSocketFeed
+from quant.web.risk_notify import AccountRiskGuard, RiskConfig, RiskStatus, WebhookNotifier
+from quant.web.storage import HistoryRange, HistoryStore, StrategyAttribution
+from quant.web.ws_feed import BinanceUserDataStream, BinanceWebSocketFeed
 
 DEFAULT_SYMBOLS = [
     "BTC/USDT",
@@ -103,6 +111,10 @@ class ConnectionStatus(BaseModel):
     reconcile_mismatches: int = 0
     reconcile_detail: str = ""
     reconcile_last_at: str = ""
+    user_ws_connected: bool = False
+    risk_tripped: bool = False
+    risk_reason: str = ""
+    maker_fill_rate_pct: float = 0.0
 
 
 class PnLSummary(BaseModel):
@@ -263,6 +275,7 @@ def _to_strategy_item(s: RuntimeStrategy) -> StrategyItem:
 _STATE_DIR = Path(os.getenv("QUANT_STATE_DIR", ".")).expanduser()
 DEFAULT_CREDENTIALS_PATH = _STATE_DIR / ".env.api.json"
 DEFAULT_RUNTIME_STATE_PATH = _STATE_DIR / ".env.runtime_state.json"
+DEFAULT_HISTORY_DB_PATH = _STATE_DIR / "quant_history.db"
 
 
 class DashboardState:
@@ -278,6 +291,7 @@ class DashboardState:
         enable_background_worker: bool = True,
         worker_interval_sec: float = 1.5,
         enable_ws_feed: bool = True,
+        history_db_path: Path | None = DEFAULT_HISTORY_DB_PATH,
     ) -> None:
         self._rng = random.Random(seed)
         self._enable_public_market_fetch = enable_public_market_fetch
@@ -354,9 +368,21 @@ class DashboardState:
         self._reconciler = PositionReconciler()
         self._last_reconcile_ts: float = 0.0
         self._last_reconcile_report: ReconcileReport | None = None
+        self._history_store: HistoryStore | None = (
+            HistoryStore(history_db_path) if history_db_path is not None else None
+        )
+        self._risk_guard = AccountRiskGuard()
+        self._notifier = WebhookNotifier(proxy=self._proxy)
+        self._user_ws: BinanceUserDataStream | None = None
+        self._cached_live_balances: list[BalanceItem] = []
+        self._cached_live_total_eq: float = 0.0
+        self._cached_live_positions: list[PositionItem] = []
+        self._last_account_rest_ts: float = 0.0
+        self._account_dirty: bool = True
 
         # Real-time tick-by-tick strategy engine
         self._engine = LiveStrategyEngine(DEFAULT_SYMBOLS)
+        self._engine._on_trade_callback = self._on_engine_trade
 
         # Fallback prices & sparklines (used before first live fetch or in offline tests)
         self._prices: dict[str, float] = dict(_BASE_PRICES)
@@ -394,6 +420,7 @@ class DashboardState:
         try:
             self._runtime_state_path.parent.mkdir(parents=True, exist_ok=True)
             payload = self._engine.export_state()
+            payload["risk_guard"] = self._risk_guard.export_state()
             tmp_path = self._runtime_state_path.with_suffix(".tmp")
             tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
             os.replace(tmp_path, self._runtime_state_path)
@@ -413,6 +440,10 @@ class DashboardState:
             raw = json.loads(self._runtime_state_path.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
                 self._engine.import_state(raw)
+                raw_risk = raw.get("risk_guard")
+                if isinstance(raw_risk, dict):
+                    self._risk_guard.import_state(raw_risk)
+                    self._engine.risk_halted = self._risk_guard.status().tripped
                 self._runtime_restored = True
                 self._last_saved_trade_count = sum(
                     s.trades_count for s in self._engine.strategies
@@ -551,6 +582,19 @@ class DashboardState:
 
         if self._ws_feed is not None:
             self._ws_feed.set_proxy(self._proxy)
+        self._notifier.set_proxy(self._proxy)
+        self._stop_user_ws()
+        if (
+            self._mode == "live"
+            and self._exchange is not None
+            and self._exchange_id == "binance"
+            and self._market_type == "future"
+            and self._enable_ws_feed
+        ):
+            self._start_user_ws(self._exchange)
+        self._account_dirty = True
+        self._cached_live_balances = []
+        self._cached_live_positions = []
         self._last_reconcile_report = None
         self._last_reconcile_ts = 0.0
         self._invalidate_snapshot_cache()
@@ -558,6 +602,7 @@ class DashboardState:
 
     def disconnect(self) -> ConnectionStatus:
         """Clear API credentials from memory and disk, and return to Demo mode."""
+        self._stop_user_ws()
         self._mode = "demo"
         self._api_key = ""
         self._api_secret = ""
@@ -568,9 +613,13 @@ class DashboardState:
         self._live_account_logs.clear()
         self._live_open_orders = []
         self._live_account_fees = 0.0
+        self._cached_live_balances = []
+        self._cached_live_positions = []
+        self._account_dirty = True
         self._last_error = None
         if self._ws_feed is not None:
             self._ws_feed.set_proxy(None)
+        self._notifier.set_proxy(None)
         self._last_reconcile_report = None
         self._last_reconcile_ts = 0.0
         self._engine.reset(clear_ticks=False)
@@ -680,6 +729,13 @@ class DashboardState:
         )
         self._last_reconcile_report = None
         self._last_reconcile_ts = 0.0
+        self._cached_live_balances = []
+        self._cached_live_positions = []
+        self._account_dirty = True
+        self._risk_guard.reset_breaker(self._initial_equity if self._mode == "demo" else 0.0)
+        self._engine.risk_halted = False
+        if self._history_store is not None:
+            self._history_store.clear_all()
         self._save_runtime_state()
         self._invalidate_snapshot_cache()
         return {
@@ -747,8 +803,172 @@ class DashboardState:
         self._worker_thread = t
         t.start()
 
+    def _start_user_ws(self, exchange: ccxt.Exchange) -> None:
+        self._stop_user_ws()
+
+        def _on_acc() -> None:
+            self._account_dirty = True
+            self._invalidate_snapshot_cache()
+
+        def _on_fill(ev: dict[str, object]) -> None:
+            side_raw = str(ev.get("side") or "BUY").upper()
+            side: Literal["BUY", "SELL"] = "SELL" if side_raw == "SELL" else "BUY"
+            fill = ExchangeFill(
+                symbol=str(ev.get("symbol") or ""),
+                side=side,
+                avg_price=float(ev.get("avg_price") or 0.0),
+                filled_qty=float(ev.get("filled_qty") or 0.0),
+                fee_usdt=float(ev.get("fee_usdt") or 0.0),
+                is_maker=bool(ev.get("is_maker", False)),
+                order_id=str(ev.get("order_id") or ""),
+                realized_pnl=(
+                    float(ev["realized_pnl"]) if ev.get("realized_pnl") is not None else None
+                ),
+            )
+            self._engine.apply_exchange_fill(fill)
+            self._account_dirty = True
+            self._invalidate_snapshot_cache()
+
+        self._user_ws = BinanceUserDataStream(
+            exchange,
+            sandbox=self._sandbox,
+            proxy=self._proxy,
+            on_account_event=_on_acc,
+            on_order_fill=_on_fill,
+        )
+        self._user_ws.start()
+
+    def _stop_user_ws(self) -> None:
+        if self._user_ws is not None:
+            self._user_ws.stop()
+            self._user_ws = None
+
+    def _on_engine_trade(self, rec: LiveLogRecord) -> None:
+        """Persist executed trades to SQLite and emit optional Webhook notification."""
+        if rec.status == "FILLED":
+            self._account_dirty = True
+        if self._history_store is not None:
+            try:
+                self._history_store.record_trade(
+                    strategy_id=rec.strategy_id,
+                    strategy_name=rec.strategy_name,
+                    symbol=rec.symbol,
+                    side=rec.side,
+                    price=rec.price,
+                    signal_price=rec.signal_price,
+                    qty=rec.qty,
+                    notional_usdt=rec.notional_usdt,
+                    fee=rec.fee,
+                    slippage_bps=rec.slippage_bps,
+                    realized_pnl=rec.realized_pnl,
+                    order_type=rec.order_type,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+        cfg = self._risk_guard.config
+        if cfg.notify_trades and cfg.webhook_url.strip():
+            pnl_txt = f" · 结算 {rec.realized_pnl:+.2f}U" if rec.realized_pnl is not None else ""
+            msg = (
+                f"[{rec.strategy_name}] {rec.side} {rec.symbol}\n"
+                f"价格: ${rec.price:,.4f} | 名义金额: ${rec.notional_usdt:,.2f} | "
+                f"类型: {rec.order_type}{pnl_txt}"
+            )
+            self._notifier.notify_async(
+                cfg,
+                event_key=f"trade:{rec.strategy_id}:{rec.symbol}:{rec.side}",
+                title="策略交易执行通知",
+                message=msg,
+                level="INFO",
+                min_interval_sec=2.0,
+            )
+
+    def _evaluate_risk_and_record(
+        self, total_equity: float, total_fees: float
+    ) -> None:
+        risk_st, newly_tripped = self._risk_guard.evaluate(total_equity)
+        self._engine.risk_halted = risk_st.tripped
+        if newly_tripped:
+            if risk_st.config.auto_pause_on_trip:
+                self._engine.set_all_strategies(False, self._prices)
+                self._save_runtime_state()
+            if risk_st.config.notify_alerts:
+                self._notifier.notify_async(
+                    risk_st.config,
+                    event_key="risk:circuit_breaker",
+                    title="账户级风控熔断触发",
+                    message=(
+                        f"{risk_st.trip_reason}\n当前净值: ${total_equity:,.2f} · "
+                        f"已暂停所有新开仓保护资金"
+                    ),
+                    level="ALERT",
+                    min_interval_sec=30.0,
+                )
+        if self._history_store is not None:
+            try:
+                self._history_store.record_equity(
+                    mode=self._mode,
+                    equity=total_equity,
+                    strategy_pnl=self._engine.total_strategy_pnl,
+                    total_fees=total_fees,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+    def get_risk_status(self) -> RiskStatus:
+        return self._risk_guard.status()
+
+    def update_risk_config(self, cfg: RiskConfig) -> RiskStatus:
+        st = self._risk_guard.update_config(cfg)
+        self._engine.risk_halted = st.tripped
+        self._save_runtime_state()
+        self._invalidate_snapshot_cache()
+        return st
+
+    def reset_risk_breaker(self) -> RiskStatus:
+        cur_eq = (
+            self._live_equity_history[-1].equity
+            if (self._mode == "live" and self._live_equity_history)
+            else (self._equity_history[-1].equity if self._equity_history else self._initial_equity)
+        )
+        st = self._risk_guard.reset_breaker(cur_eq)
+        self._engine.risk_halted = False
+        self._save_runtime_state()
+        self._invalidate_snapshot_cache()
+        return st
+
+    def send_test_notification(self) -> tuple[bool, str]:
+        cfg = self._risk_guard.config
+        if not cfg.webhook_url.strip():
+            return False, "请先填写并保存 Webhook URL"
+        payload = self._notifier.build_payload(
+            title="Quant Monitor 推送测试",
+            message="Webhook 通知通道配置成功，7×24 风控与交易通知已就绪。",
+            level="INFO",
+            webhook_url=cfg.webhook_url,
+            webhook_type=cfg.webhook_type,
+            chat_id=cfg.telegram_chat_id,
+        )
+        return self._notifier.send_sync(cfg.webhook_url, payload)
+
+    def get_equity_history(self, range_key: HistoryRange = "24h") -> list[EquityPoint]:
+        if self._history_store is None:
+            pts = self._live_equity_history if self._mode == "live" else self._equity_history
+            return list(pts)
+        rows = self._history_store.get_equity_history(self._mode, range_key)
+        if not rows:
+            pts = self._live_equity_history if self._mode == "live" else self._equity_history
+            return list(pts)
+        return [EquityPoint(timestamp=r.timestamp, equity=r.equity) for r in rows]
+
+    def get_strategy_analytics(self, days: int = 30) -> list[StrategyAttribution]:
+        if self._history_store is None:
+            return []
+        return self._history_store.get_strategy_analytics(days=days)
+
     def stop_background_loop(self) -> None:
-        """Gracefully stop the 7x24 background worker, WebSocket feed, and flush state."""
+        """Gracefully stop 7x24 worker, WebSocket streams, SQLite store, and flush state."""
+        self._stop_user_ws()
         if self._ws_feed is not None:
             self._ws_feed.stop()
         self._worker_stop_event.set()
@@ -757,9 +977,12 @@ class DashboardState:
             t.join(timeout=3.0)
         self._worker_thread = None
         self._save_runtime_state()
+        if self._history_store is not None:
+            self._history_store.close()
 
     def _connection_status(self) -> ConnectionStatus:
         rep = self._last_reconcile_report
+        risk_st = self._risk_guard.status()
         return ConnectionStatus(
             mode=self._mode,
             exchange_id=self._exchange_id,
@@ -783,6 +1006,10 @@ class DashboardState:
             reconcile_mismatches=(rep.mismatches if rep else 0),
             reconcile_detail=(rep.summary if rep else ""),
             reconcile_last_at=(rep.checked_at if rep else ""),
+            user_ws_connected=(self._user_ws is not None and self._user_ws.is_connected()),
+            risk_tripped=risk_st.tripped,
+            risk_reason=risk_st.trip_reason,
+            maker_fill_rate_pct=self._engine.maker_fill_rate_pct,
         )
 
     def _build_public_exchange(self, exchange_id: str) -> ccxt.Exchange:
@@ -1204,11 +1431,18 @@ class DashboardState:
                     )
                 )
             if ws_markets:
+                ws_funding = self._ws_feed.get_latest_funding_rates()
+                if ws_funding:
+                    with self._lock:
+                        self._funding_rates_pct.update(ws_funding)
+                    for m in ws_markets:
+                        m.funding_rate_pct = self._funding_rates_pct.get(m.symbol, 0.01)
                 self._cached_markets = ws_markets
                 self._last_market_fetch_ts = now
                 self._market_source = "BINANCE WebSocket 实时推送"
                 self._seed_history_async("binance")
-                self._refresh_funding_rates_async()
+                if not ws_funding:
+                    self._refresh_funding_rates_async()
                 self._refresh_futures_pro_targets_async()
                 self._refresh_whale_flow_async()
                 return ws_markets
@@ -1331,7 +1565,8 @@ class DashboardState:
         self,
         exchange: ccxt.Exchange,
     ) -> tuple[list[MarketTicker], list[BalanceItem], float]:
-        markets = self._fetch_public_markets() if self._sandbox else None
+        use_public_ws = self._sandbox or self._exchange_id == "binance"
+        markets = self._fetch_public_markets() if use_public_ws else None
         price_map: dict[str, float] = {}
 
         if markets is None:
@@ -1363,6 +1598,19 @@ class DashboardState:
 
         for m in markets:
             price_map[m.symbol.split("/")[0]] = m.price
+
+        now = time.monotonic()
+        need_account_rest = (
+            self._account_dirty
+            or not self._cached_live_balances
+            or (now - self._last_account_rest_ts) >= 10.0
+        )
+        if not need_account_rest:
+            return (
+                markets,
+                [b.model_copy() for b in self._cached_live_balances],
+                self._cached_live_total_eq,
+            )
 
         bal_raw = exchange.fetch_balance()
         totals = bal_raw.get("total", {}) or {}
@@ -1427,7 +1675,14 @@ class DashboardState:
             self._live_available_capital = round(free_stables, 2)
 
         balances.sort(key=lambda b: b.usd_value, reverse=True)
-        return markets, balances[:24], round(total_usd, 2)
+        trimmed = balances[:24]
+        rounded_eq = round(total_usd, 2)
+        self._cached_live_balances = [b.model_copy() for b in trimmed]
+        self._cached_live_total_eq = rounded_eq
+        self._cached_live_positions = self._fetch_live_positions(exchange)
+        self._last_account_rest_ts = now
+        self._account_dirty = False
+        return markets, trimmed, rounded_eq
 
     def _refresh_live_trades(self, exchange: ccxt.Exchange) -> None:
         logs: list[ExecutionLog] = []
@@ -1740,7 +1995,7 @@ class DashboardState:
                 now = time.monotonic()
                 with self._exchange_io_lock:
                     markets, balances, total_eq = self._fetch_live_markets_and_balances(exchange)
-                    positions = self._fetch_live_positions(exchange)
+                    positions = list(self._cached_live_positions)
                     if (now - self._last_open_orders_ts) > 6.0:
                         self._refresh_open_orders(exchange)
                 if self._market_type == "future" and (now - self._last_reconcile_ts) >= 30.0:
@@ -1769,6 +2024,8 @@ class DashboardState:
                     now - self._last_runtime_save_ts
                 ) >= 10.0:
                     self._save_runtime_state()
+                total_fees = round(self._live_account_fees + self._engine.total_strategy_fees, 2)
+                self._evaluate_risk_and_record(total_eq, total_fees)
                 self._last_error = None
             except Exception as exc:  # noqa: BLE001
                 self._last_error = f"实时刷新异常（保留最近数据）: {exc}"
@@ -1779,7 +2036,6 @@ class DashboardState:
             session_pnl = round(total_eq - start_eq, 2)
             session_pct = round((session_pnl / start_eq) * 100.0, 2) if start_eq > 0 else 0.0
             strat_items = [_to_strategy_item(s) for s in self._engine.strategies]
-            total_fees = round(self._live_account_fees + self._engine.total_strategy_fees, 2)
             alloc_total = round(sum(s.allocated_capital for s in strat_items), 2)
             rem_cap = round(max(0.0, avail_cap - alloc_total), 2)
 
@@ -1838,6 +2094,7 @@ class DashboardState:
                 self._save_runtime_state()
             new_eq = round(max(100.0, self._demo_base_equity + self._engine.total_strategy_pnl), 2)
             self._equity_history.append(EquityPoint(timestamp=_now_iso(), equity=new_eq))
+            self._evaluate_risk_and_record(new_eq, self._engine.total_strategy_fees)
 
         eq_values = [pt.equity for pt in self._equity_history]
         total_eq = eq_values[-1]

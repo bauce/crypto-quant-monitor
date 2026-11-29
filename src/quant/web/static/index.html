@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#0b0f17" />
   <title>Quant Monitor · 本地量化交易监控台</title>
-  <link rel="stylesheet" href="/static/styles.css?v=9" />
+  <link rel="stylesheet" href="/static/styles.css?v=10" />
 </head>
 <body data-active-view="overview">
   <div class="app-shell">
@@ -22,6 +22,7 @@
       <div class="topbar-actions">
         <span id="mode-badge" class="badge badge-demo">演示模式</span>
         <span id="updated-at" class="meta-text">更新于 --:--:--</span>
+        <button id="btn-toggle-risk" class="btn btn-outline">风控/通知</button>
         <button id="btn-toggle-api" class="btn btn-outline">API 配置</button>
         <button id="btn-refresh" class="btn btn-primary">立即刷新</button>
       </div>
@@ -102,6 +103,72 @@
       </form>
     </section>
 
+    <!-- Risk Guard & Webhook Alerts Panel (Hidden by default) -->
+    <section id="risk-panel" class="card api-card hidden">
+      <div class="card-header">
+        <div>
+          <h2>账户级风控熔断与 Webhook 手机通知</h2>
+          <p class="hint">触发单日亏损或总回撤上限时自动熔断并停止新开仓；支持飞书 / 钉钉 / 企业微信 / Telegram 机器人推送（自动识别）。</p>
+        </div>
+        <div class="btn-group">
+          <span id="risk-status-badge" class="tag up">风控正常</span>
+          <span id="risk-metrics-meta" class="meta-text">今日亏损 0.00% · 总回撤 0.00%</span>
+        </div>
+      </div>
+
+      <form id="risk-form" class="api-grid">
+        <label class="field">
+          <span>单日最大亏损熔断 (%)</span>
+          <input id="risk-max-daily" type="number" step="0.5" min="0.5" max="50" value="3.0" />
+        </label>
+        <label class="field">
+          <span>账户最大总回撤熔断 (%)</span>
+          <input id="risk-max-dd" type="number" step="0.5" min="1.0" max="80" value="10.0" />
+        </label>
+        <label class="field">
+          <span>Webhook 推送地址</span>
+          <input id="risk-webhook-url" type="text" placeholder="飞书/钉钉/企微/Telegram Webhook URL" autocomplete="off" />
+        </label>
+        <label class="field">
+          <span>推送平台</span>
+          <select id="risk-webhook-type">
+            <option value="auto">自动识别</option>
+            <option value="feishu">飞书 Feishu</option>
+            <option value="dingtalk">钉钉 DingTalk</option>
+            <option value="wecom">企业微信 WeCom</option>
+            <option value="telegram">Telegram Bot</option>
+            <option value="generic">通用 JSON</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Telegram Chat ID (可选)</span>
+          <input id="risk-tg-chat-id" type="text" placeholder="仅 Telegram 必填" autocomplete="off" />
+        </label>
+        <div class="field field-inline">
+          <div style="display:flex;gap:12px;flex-wrap:wrap;">
+            <label class="checkbox-label">
+              <input id="risk-enabled" type="checkbox" checked />
+              <span>启用总风控</span>
+            </label>
+            <label class="checkbox-label">
+              <input id="risk-auto-pause" type="checkbox" checked />
+              <span>熔断后全停策略</span>
+            </label>
+            <label class="checkbox-label">
+              <input id="risk-notify-trades" type="checkbox" checked />
+              <span>成交推送</span>
+            </label>
+          </div>
+          <div class="btn-group">
+            <button type="submit" id="btn-save-risk" class="btn btn-primary btn-sm">保存风控</button>
+            <button type="button" id="btn-test-webhook" class="btn btn-outline btn-sm">测试推送</button>
+            <button type="button" id="btn-reset-risk" class="btn btn-ghost btn-sm">解除熔断</button>
+          </div>
+        </div>
+      </form>
+      <div id="risk-feedback" class="meta-text" style="margin-top:8px;"></div>
+    </section>
+
     <!-- KPI Cards: Separated Account MTM vs Strategy Active PnL -->
     <section class="kpi-grid" data-mobile-view="overview">
       <div class="card kpi-card">
@@ -130,8 +197,16 @@
     <section class="two-col-grid" data-mobile-view="overview">
       <div class="card">
         <div class="card-header">
-          <h2>实时净值曲线</h2>
-          <span class="meta-text">每 1 秒自动同步</span>
+          <div>
+            <h2>实时净值曲线</h2>
+            <span id="equity-meta" class="meta-text">WebSocket 实时推送</span>
+          </div>
+          <div class="range-pills" role="group" aria-label="净值时间范围">
+            <button type="button" class="filter-pill active" data-range="live" onclick="setEquityRange('live')">实时</button>
+            <button type="button" class="filter-pill" data-range="24h" onclick="setEquityRange('24h')">24H</button>
+            <button type="button" class="filter-pill" data-range="7d" onclick="setEquityRange('7d')">7D</button>
+            <button type="button" class="filter-pill" data-range="30d" onclick="setEquityRange('30d')">30D</button>
+          </div>
         </div>
         <div class="chart-wrap">
           <svg id="equity-chart" viewBox="0 0 640 220" preserveAspectRatio="none"></svg>
@@ -211,6 +286,35 @@
             </tr>
           </thead>
           <tbody id="open-orders-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Strategy Performance Attribution (SQLite 30-day ledger) -->
+    <section class="card" data-mobile-view="overview">
+      <div class="card-header">
+        <div>
+          <h2>策略实战归因统计 (近 30 天)</h2>
+          <span id="attribution-meta" class="meta-text">基于 SQLite 持久化真实成交记录</span>
+        </div>
+        <span id="maker-rate-badge" class="tag">Maker 成率 --</span>
+      </div>
+      <div tabindex="0" role="region" aria-label="策略实战归因统计" class="table-wrap">
+        <table id="attribution-table" class="sticky-table sticky-first-col mobile-cards-table">
+          <thead>
+            <tr>
+              <th>策略</th>
+              <th class="num">总成交 / 已平仓</th>
+              <th class="num">胜率</th>
+              <th class="num">盈亏比</th>
+              <th class="num">Maker 占比</th>
+              <th class="num">累计净盈亏 (USDT)</th>
+              <th class="num">手续费 (USDT)</th>
+            </tr>
+          </thead>
+          <tbody id="attribution-body">
+            <tr><td colspan="7" style="text-align:center;color:#94a3b8;padding:14px 0;">暂无已落盘成交记录（开启策略产生交易后自动归因）</td></tr>
+          </tbody>
         </table>
       </div>
     </section>
@@ -312,6 +416,6 @@
   </nav>
 
   <div id="log-tooltip" class="log-tooltip hidden"></div>
-  <script src="/static/app.js?v=13"></script>
+  <script src="/static/app.js?v=14"></script>
 </body>
 </html>
