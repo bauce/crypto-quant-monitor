@@ -2150,3 +2150,170 @@ def test_kline_gap_splicing_limit_and_trades_fetch_all_18_coins() -> None:
     DashboardState._refresh_live_trades(state, ex)  # type: ignore[arg-type]
     assert "APT/USDT:USDT" in traded_symbols
     assert len(traded_symbols) == len(DEFAULT_SYMBOLS)
+
+
+def test_format_order_qty_rejects_below_min_precision_and_skips_dust_entries() -> None:
+    class _PrecisionExchange:
+        markets = {
+            "BNB/USDT:USDT": {"limits": {"amount": {"min": 0.01}, "cost": {"min": 5.0}}},
+            "AVAX/USDT:USDT": {"limits": {"amount": {"min": 1.0}, "cost": {"min": 5.0}}},
+        }
+
+        def __init__(self) -> None:
+            self.orders = 0
+
+        def amount_to_precision(self, sym: str, amt: float) -> str:
+            if sym == "BNB/USDT:USDT" and amt < 0.01:
+                raise ValueError(
+                    "binance amount of BNB/USDT:USDT must be greater than "
+                    "minimum amount precision of 0.01"
+                )
+            if sym == "AVAX/USDT:USDT" and amt < 1.0:
+                raise ValueError(
+                    "binance amount of AVAX/USDT:USDT must be greater than "
+                    "minimum amount precision of 1"
+                )
+            return f"{amt:.2f}"
+
+        def create_order(self, *args: object, **kwargs: object) -> dict[str, object]:
+            self.orders += 1
+            return {}
+
+    ex = _PrecisionExchange()
+    assert LiveStrategyEngine._format_order_qty(ex, "BNB/USDT:USDT", 0.008) == 0.0
+    assert LiveStrategyEngine._format_order_qty(ex, "AVAX/USDT:USDT", 0.75) == 0.0
+    assert LiveStrategyEngine._format_order_qty(ex, "BNB/USDT:USDT", 0.05) == 0.05
+
+    prices = {sym: 100.0 for sym in DEFAULT_SYMBOLS}
+    prices["BNB/USDT"] = 700.0
+    prices["AVAX/USDT"] = 40.0
+    chgs = {sym: 0.0 for sym in DEFAULT_SYMBOLS}
+    engine = LiveStrategyEngine(DEFAULT_SYMBOLS)
+    engine.order_qty_scale = 0.1
+    errs: list[str] = []
+    engine.set_order_error_callback(errs.append)
+
+    pro = next(s for s in engine.strategies if s.id == "futures-pro-v4")
+    pro.status = "running"
+    pro.allocated_capital = 500.0
+    # Scaled qty: BNB 0.08 * 500 * 0.1 / 700 = 0.0057 (<0.01),
+    # AVAX 0.50 * 500 * 0.1 / 40 = 0.625 (<1.0)
+    engine.on_market_tick(
+        prices,
+        chgs,
+        futures_pro_targets={"BNB/USDT": 0.08, "AVAX/USDT": 0.50},
+        exchange=ex,  # type: ignore[arg-type]
+        is_sandbox=True,
+    )
+    assert ex.orders == 0
+    assert errs == []
+    assert engine.logs == []
+
+
+def test_reduce_only_2022_when_already_flat_reconciles_without_alert() -> None:
+    class _FlatReduceOnlyExchange:
+        def __init__(self) -> None:
+            self.canceled: list[tuple[str, str]] = []
+            self.open_orders = [{"id": "sl-btc", "type": "STOP_MARKET", "symbol": "BTC/USDT:USDT"}]
+
+        def set_leverage(self, lev: int, sym: str) -> None:
+            pass
+
+        def fetch_open_orders(self, sym: str | None = None) -> list[dict[str, object]]:
+            return list(self.open_orders)
+
+        def cancel_order(self, oid: str, sym: str) -> dict[str, object]:
+            self.canceled.append((oid, sym))
+            self.open_orders = []
+            return {"id": oid, "status": "canceled"}
+
+        def fetch_positions(self, syms: list[str] | None = None) -> list[dict[str, object]]:
+            return []  # Exchange already flat!
+
+        def create_order(
+            self,
+            sym: str,
+            order_type: str,
+            side: str,
+            amount: float,
+            price: float | None = None,
+            params: dict[str, object] | None = None,
+        ) -> dict[str, object]:
+            raise RuntimeError('binance {"code":-2022,"msg":"ReduceOnly Order is rejected."}')
+
+    ex = _FlatReduceOnlyExchange()
+    errs: list[str] = []
+    st = LiveStrategyEngine._dispatch_testnet_order(
+        ex,  # type: ignore[arg-type]
+        True,
+        "BTC/USDT",
+        "BUY",
+        2.0,
+        market_type="future",
+        order_style="market",
+        reduce_only=True,
+        cancel_stop_orders=True,
+        sync_exec=True,
+        on_order_error=lambda _s, _d, m: errs.append(m),
+    )
+    assert st == "FILLED"
+    assert errs == []
+    assert ex.canceled == [("sl-btc", "BTC/USDT:USDT")]
+
+
+def test_reduce_only_2022_with_smaller_exchange_position_retries_exact_size() -> None:
+    class _SmallerPosExchange:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str, float, object]] = []
+            self.canceled: list[str] = []
+            self.attempt = 0
+
+        def fetch_open_orders(self, sym: str | None = None) -> list[dict[str, object]]:
+            return [{"id": "sl-1", "type": "STOP_MARKET", "symbol": "BTC/USDT:USDT"}]
+
+        def cancel_order(self, oid: str, sym: str) -> dict[str, object]:
+            self.canceled.append(oid)
+            return {"id": oid, "status": "canceled"}
+
+        def fetch_positions(self, syms: list[str] | None = None) -> list[dict[str, object]]:
+            # Actual exchange SHORT position is only 0.08 contracts (smaller than 0.2 requested)
+            return [{"symbol": "BTC/USDT:USDT", "side": "short", "contracts": 0.08}]
+
+        def create_order(
+            self,
+            sym: str,
+            order_type: str,
+            side: str,
+            amount: float,
+            price: float | None = None,
+            params: dict[str, object] | None = None,
+        ) -> dict[str, object]:
+            self.calls.append((order_type, side, amount, params))
+            self.attempt += 1
+            if self.attempt == 1:
+                raise RuntimeError('binance {"code":-2022,"msg":"ReduceOnly Order is rejected."}')
+            return {"id": "cls-ok", "status": "closed", "average": 60000.0, "filled": amount}
+
+    ex = _SmallerPosExchange()
+    errs: list[str] = []
+    fills: list[ExchangeFill] = []
+    st = LiveStrategyEngine._dispatch_testnet_order(
+        ex,  # type: ignore[arg-type]
+        True,
+        "BTC/USDT",
+        "BUY",
+        2.0,  # scaled 0.1 -> 0.2 requested, exchange only holds 0.08 SHORT
+        market_type="future",
+        order_style="market",
+        reduce_only=True,
+        cancel_stop_orders=False,
+        sync_exec=True,
+        on_fill=fills.append,
+        on_order_error=lambda _s, _d, m: errs.append(m),
+    )
+    assert st == "FILLED"
+    assert errs == []
+    assert ex.canceled == ["sl-1"]
+    assert len(ex.calls) == 2
+    assert ex.calls[1] == ("market", "buy", 0.08, {"reduceOnly": True})
+    assert len(fills) == 1 and fills[0].filled_qty == 0.08

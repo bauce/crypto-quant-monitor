@@ -581,6 +581,11 @@ class DashboardState:
                             raise
 
             ex.fetch_balance()
+            if hasattr(ex, "load_markets"):
+                try:
+                    ex.load_markets()
+                except Exception:  # noqa: BLE001
+                    pass
             self._exchange = ex
             self._mode = "live"
             self._last_error = None

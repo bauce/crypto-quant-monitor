@@ -989,13 +989,16 @@ class LiveStrategyEngine:
             trade_qty = abs(delta_notional) / exec_p
             if trade_qty * exec_p < 5.0:
                 continue
-            if (
-                send_order
-                and not is_exit
-                and self.order_qty_scale > 0.0
-                and (trade_qty * self.order_qty_scale) * exec_p < 5.5
-            ):
-                continue
+            if send_order and exchange is not None and self.order_qty_scale > 0.0:
+                order_sym = (
+                    f"{sym}:USDT" if self.market_type == "future" and ":" not in sym else sym
+                )
+                fmt_scaled = self._format_order_qty(
+                    exchange, order_sym, trade_qty * self.order_qty_scale
+                )
+                min_notional = self._exchange_min_notional(exchange, order_sym, default_min=5.5)
+                if not is_exit and (fmt_scaled <= 1e-8 or (fmt_scaled * exec_p) < min_notional):
+                    continue
 
             fee = (trade_qty * exec_p) * fee_rate
             slip_usd = (trade_qty * exec_p) * slip_ratio
@@ -2274,12 +2277,97 @@ class LiveStrategyEngine:
         val = max(0.0, float(raw_qty))
         if val <= 1e-8:
             return 0.0
+        fmt_val: float | None = None
         if exchange is not None and hasattr(exchange, "amount_to_precision"):
             try:
-                return float(exchange.amount_to_precision(order_symbol, val))
+                fmt_val = float(exchange.amount_to_precision(order_symbol, val))
+            except Exception as exc:  # noqa: BLE001
+                err = str(exc).lower()
+                if any(
+                    tok in err
+                    for tok in (
+                        "minimum",
+                        "greater than",
+                        "precision",
+                        "below",
+                        "too small",
+                        "must be",
+                    )
+                ):
+                    return 0.0
+        if fmt_val is None:
+            fmt_val = round(val, 4)
+
+        markets = getattr(exchange, "markets", None) if exchange is not None else None
+        if isinstance(markets, dict) and order_symbol in markets:
+            mkt = markets.get(order_symbol) or {}
+            limits = mkt.get("limits") if isinstance(mkt, dict) else None
+            amt_limits = limits.get("amount") if isinstance(limits, dict) else None
+            min_amt = amt_limits.get("min") if isinstance(amt_limits, dict) else None
+            if min_amt is not None:
+                try:
+                    min_f = float(min_amt)
+                    if min_f > 0.0 and fmt_val < min_f - 1e-12:
+                        return 0.0
+                except (TypeError, ValueError):
+                    pass
+        return fmt_val
+
+    @staticmethod
+    def _exchange_min_notional(
+        exchange: object, order_symbol: str, default_min: float = 5.5
+    ) -> float:
+        markets = getattr(exchange, "markets", None) if exchange is not None else None
+        if isinstance(markets, dict) and order_symbol in markets:
+            mkt = markets.get(order_symbol) or {}
+            limits = mkt.get("limits") if isinstance(mkt, dict) else None
+            cost_limits = limits.get("cost") if isinstance(limits, dict) else None
+            min_cost = cost_limits.get("min") if isinstance(cost_limits, dict) else None
+            if min_cost is not None:
+                try:
+                    return max(default_min, float(min_cost) * 1.05)
+                except (TypeError, ValueError):
+                    pass
+        return default_min
+
+    @staticmethod
+    def _is_reduce_only_rejected(exc: Exception) -> bool:
+        msg = str(exc).lower()
+        return "-2022" in msg or "reduceonly" in msg or "reduce only" in msg
+
+    @staticmethod
+    def _fetch_symbol_net_position(
+        exchange: ccxt.Exchange,
+        order_symbol: str,
+        exchange_lock: threading.Lock | None = None,
+    ) -> float | None:
+        """Query signed contracts for a symbol (None if exchange lacks fetch_positions)."""
+        if not hasattr(exchange, "fetch_positions"):
+            return None
+        ctx = exchange_lock if exchange_lock is not None else nullcontext()
+        raw_positions: list[dict[str, object]] = []
+        try:
+            with ctx:
+                raw_positions = exchange.fetch_positions([order_symbol]) or []
+        except Exception:  # noqa: BLE001
+            try:
+                with ctx:
+                    raw_positions = exchange.fetch_positions() or []
             except Exception:  # noqa: BLE001
-                pass
-        return round(val, 4)
+                return None
+
+        base_sym = order_symbol.replace(":USDT", "")
+        net = 0.0
+        for p in raw_positions:
+            p_sym = str(p.get("symbol") or "")
+            if p_sym not in (order_symbol, base_sym) and p_sym.replace(":USDT", "") != base_sym:
+                continue
+            contracts = float(p.get("contracts") or 0.0)
+            if abs(contracts) <= 1e-8:
+                continue
+            side_raw = str(p.get("side") or "").upper()
+            net += -abs(contracts) if side_raw == "SHORT" else abs(contracts)
+        return net
 
     @staticmethod
     def _cancel_symbol_stop_orders(
@@ -2393,6 +2481,20 @@ class LiveStrategyEngine:
         scale = max(0.0, float(order_qty_scale))
         capped_qty = LiveStrategyEngine._format_order_qty(exchange, order_symbol, qty * scale)
         if capped_qty <= 1e-8:
+            if reduce_only:
+                if cancel_stop_orders and market_type == "future":
+                    if sync_exec:
+                        LiveStrategyEngine._cancel_symbol_stop_orders(
+                            exchange, order_symbol, exchange_lock=exchange_lock
+                        )
+                    else:
+                        threading.Thread(
+                            target=LiveStrategyEngine._cancel_symbol_stop_orders,
+                            args=(exchange, order_symbol),
+                            kwargs={"exchange_lock": exchange_lock},
+                            daemon=True,
+                        ).start()
+                return "SIMULATED"
             if on_order_error is not None:
                 on_order_error(symbol, side, "下单数量过小或低于交易所精度要求")
             return "FAILED"
@@ -2410,16 +2512,73 @@ class LiveStrategyEngine:
             if on_order_error is not None:
                 on_order_error(symbol, side, reason)
 
+        stops_canceled = False
+
+        def _is_reconciled_flat(resp: object) -> bool:
+            return isinstance(resp, dict) and resp.get("status") == "reconciled_flat"
+
         def _place_market(amt: float) -> object:
+            nonlocal stops_canceled
             fmt_amt = LiveStrategyEngine._format_order_qty(exchange, order_symbol, amt)
             if fmt_amt <= 1e-6:
                 return None
-            with _ex_lock():
-                if reduce_only and market_type == "future":
+            if not (reduce_only and market_type == "future"):
+                with _ex_lock():
+                    return exchange.create_order(order_symbol, "market", side_lower, fmt_amt)
+            try:
+                with _ex_lock():
                     return exchange.create_order(
                         order_symbol, "market", side_lower, fmt_amt, None, {"reduceOnly": True}
                     )
-                return exchange.create_order(order_symbol, "market", side_lower, fmt_amt)
+            except Exception as exc:
+                if not LiveStrategyEngine._is_reduce_only_rejected(exc):
+                    raise
+                actual_signed = LiveStrategyEngine._fetch_symbol_net_position(
+                    exchange, order_symbol, exchange_lock=exchange_lock
+                )
+                if actual_signed is None:
+                    raise
+                no_opposite = (
+                    abs(actual_signed) <= 1e-8
+                    or (side_lower == "buy" and actual_signed > 0)
+                    or (side_lower == "sell" and actual_signed < 0)
+                )
+                if no_opposite:
+                    if not stops_canceled:
+                        LiveStrategyEngine._cancel_symbol_stop_orders(
+                            exchange, order_symbol, exchange_lock=exchange_lock
+                        )
+                        stops_canceled = True
+                    return {"id": "", "status": "reconciled_flat", "filled": 0.0}
+
+                if not stops_canceled:
+                    LiveStrategyEngine._cancel_symbol_stop_orders(
+                        exchange, order_symbol, exchange_lock=exchange_lock
+                    )
+                    stops_canceled = True
+                retry_qty = LiveStrategyEngine._format_order_qty(
+                    exchange, order_symbol, min(fmt_amt, abs(actual_signed))
+                )
+                if retry_qty <= 1e-8:
+                    return {"id": "", "status": "reconciled_flat", "filled": 0.0}
+                try:
+                    with _ex_lock():
+                        return exchange.create_order(
+                            order_symbol,
+                            "market",
+                            side_lower,
+                            retry_qty,
+                            None,
+                            {"reduceOnly": True},
+                        )
+                except Exception as exc2:
+                    if LiveStrategyEngine._is_reduce_only_rejected(exc2):
+                        recheck = LiveStrategyEngine._fetch_symbol_net_position(
+                            exchange, order_symbol, exchange_lock=exchange_lock
+                        )
+                        if recheck is not None and abs(recheck) <= 1e-8:
+                            return {"id": "", "status": "reconciled_flat", "filled": 0.0}
+                    raise
 
         def _extract_fill_fields(
             resp: object, fb_price: float, fb_qty: float
@@ -2461,9 +2620,10 @@ class LiveStrategyEngine:
             if market_type != "future":
                 return
             if cancel_stop_orders:
-                LiveStrategyEngine._cancel_symbol_stop_orders(
-                    exchange, order_symbol, exchange_lock=exchange_lock
-                )
+                if not stops_canceled:
+                    LiveStrategyEngine._cancel_symbol_stop_orders(
+                        exchange, order_symbol, exchange_lock=exchange_lock
+                    )
             elif stop_loss_pct > 0.0 and stop_ref_price > 0.0 and stop_qty > 1e-6:
                 LiveStrategyEngine._place_hard_stop_order(
                     exchange,
@@ -2478,7 +2638,7 @@ class LiveStrategyEngine:
         sync_failed = False
 
         def _execute() -> None:
-            nonlocal sync_failed
+            nonlocal sync_failed, stops_canceled
             try:
                 if market_type == "future" and hasattr(exchange, "set_leverage"):
                     try:
@@ -2488,7 +2648,15 @@ class LiveStrategyEngine:
                         pass
 
                 if order_style != "maker_post_only":
+                    if reduce_only and cancel_stop_orders and market_type == "future":
+                        LiveStrategyEngine._cancel_symbol_stop_orders(
+                            exchange, order_symbol, exchange_lock=exchange_lock
+                        )
+                        stops_canceled = True
                     mkt_resp = _place_market(capped_qty)
+                    if _is_reconciled_flat(mkt_resp):
+                        _post_execution(0.0)
+                        return
                     fill_p = _emit_fill(mkt_resp, ref_price, capped_qty, is_maker=False)
                     _post_execution(fill_p if fill_p > 0.0 else ref_price)
                     return
@@ -2511,6 +2679,9 @@ class LiveStrategyEngine:
 
                 if limit_p <= 0.0:
                     mkt_resp = _place_market(capped_qty)
+                    if _is_reconciled_flat(mkt_resp):
+                        _post_execution(0.0)
+                        return
                     fill_p = _emit_fill(mkt_resp, ref_price, capped_qty, is_maker=False)
                     _post_execution(fill_p if fill_p > 0.0 else ref_price)
                     return
@@ -2534,6 +2705,9 @@ class LiveStrategyEngine:
                         )
                 except Exception:  # noqa: BLE001
                     mkt_resp = _place_market(capped_qty)
+                    if _is_reconciled_flat(mkt_resp):
+                        _post_execution(0.0)
+                        return
                     fb_p = ref_price if ref_price > 0 else limit_p
                     fill_p = _emit_fill(mkt_resp, fb_p, capped_qty, is_maker=False)
                     _post_execution(fill_p if fill_p > 0.0 else fb_p)
@@ -2622,6 +2796,9 @@ class LiveStrategyEngine:
 
                 fb_qty = LiveStrategyEngine._format_order_qty(exchange, order_symbol, remaining)
                 mkt_resp = _place_market(fb_qty)
+                if _is_reconciled_flat(mkt_resp):
+                    _post_execution(0.0)
+                    return
                 fb_p = limit_p if limit_p > 0 else ref_price
                 mkt_avg, mkt_filled, mkt_fee, mkt_id = _extract_fill_fields(mkt_resp, fb_p, fb_qty)
                 tot_filled = maker_filled + mkt_filled
