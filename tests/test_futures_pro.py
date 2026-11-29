@@ -176,3 +176,44 @@ def test_futures_pro_sliding_window_aligns_with_full_history() -> None:
         w_tail = generate_futures_pro_weights(sub_tail, cfg).iloc[-1]
         drift = float((w_full - w_tail).abs().sum())
         assert drift < 1e-4, f"Expected zero sliding-window rebalance drift, got {drift}"
+
+
+def test_futures_engine_realistic_frictions_reduce_return_and_track_breakdown() -> None:
+    universe = _synthetic_futures_universe(n_bars=700, seed=99)
+    cfg = FuturesProConfig(
+        slow_horizons=(72, 144),
+        fast_confirm_span=12,
+        mid_confirm_span=48,
+        donchian_window=96,
+        atr_window=24,
+        vol_span=48,
+    )
+    w = generate_futures_pro_weights(universe, cfg)
+    res_opt = run_futures_portfolio_backtest(
+        universe,
+        w,
+        FuturesBacktestConfig(
+            taker_fee=0.0002,
+            slippage=0.00005,
+            alt_slippage_mult=1.0,
+            vol_slippage_k=0.0,
+            execution_delay_bps=0.0,
+            dynamic_funding=False,
+        ),
+    )
+    res_real = run_futures_portfolio_backtest(
+        universe,
+        w,
+        FuturesBacktestConfig(
+            taker_fee=0.0005,
+            slippage=0.0003,
+            alt_slippage_mult=1.6,
+            vol_slippage_k=0.5,
+            execution_delay_bps=1.0,
+            dynamic_funding=True,
+        ),
+    )
+    assert res_real.metrics.total_fee_drag > 0.0
+    assert res_real.metrics.total_slippage_drag > 0.0
+    assert res_real.metrics.total_cost_drag > res_opt.metrics.total_cost_drag
+    assert res_real.metrics.final_equity < res_opt.metrics.final_equity

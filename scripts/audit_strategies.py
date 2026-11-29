@@ -99,42 +99,73 @@ def audit_futures_pro(u18: dict[str, pd.DataFrame]) -> None:
     )
     print("[PASS] Zero look-ahead audit verified on 18-coin universe")
 
-    bt_taker = FuturesBacktestConfig(
-        initial_capital=10_000.0, taker_fee=0.0005, slippage=0.0003, funding_rate_8h=0.0001
+    bt_opt_maker = FuturesBacktestConfig(
+        initial_capital=10_000.0,
+        taker_fee=0.0002,
+        slippage=0.00005,
+        alt_slippage_mult=1.0,
+        vol_slippage_k=0.0,
+        execution_delay_bps=0.0,
+        funding_rate_8h=0.0001,
+        dynamic_funding=False,
     )
-    bt_maker = FuturesBacktestConfig(
-        initial_capital=10_000.0, taker_fee=0.0002, slippage=0.00005, funding_rate_8h=0.0001
+    bt_real_blend = FuturesBacktestConfig(
+        initial_capital=10_000.0,
+        taker_fee=0.000275,
+        slippage=0.00015,
+        alt_slippage_mult=1.6,
+        vol_slippage_k=0.5,
+        execution_delay_bps=0.5,
+        funding_rate_8h=0.0001,
+        dynamic_funding=True,
     )
-    bt_neg_fund = FuturesBacktestConfig(
-        initial_capital=10_000.0, taker_fee=0.0005, slippage=0.0003, funding_rate_8h=-0.0001
+    bt_real_taker = FuturesBacktestConfig(
+        initial_capital=10_000.0,
+        taker_fee=0.0005,
+        slippage=0.0003,
+        alt_slippage_mult=1.6,
+        vol_slippage_k=0.5,
+        execution_delay_bps=1.0,
+        funding_rate_8h=0.0001,
+        dynamic_funding=True,
+    )
+    bt_stress = FuturesBacktestConfig(
+        initial_capital=10_000.0,
+        taker_fee=0.0005,
+        slippage=0.0005,
+        alt_slippage_mult=2.0,
+        vol_slippage_k=0.8,
+        execution_delay_bps=2.0,
+        funding_rate_8h=-0.0001,
+        dynamic_funding=True,
     )
 
     ref_idx = next(iter(u18.values())).index
     cut = ref_idx[int(len(ref_idx) * 0.60)]
-    is_map = {k: v[v.index <= cut].copy() for k, v in u18.items()}
     oos_map = {k: v[v.index > cut].copy() for k, v in u18.items()}
 
     rows = [
-        ("Conservative V5 (1.75x) Taker", cfg_cons, bt_taker),
-        ("Conservative V5 (1.75x) Maker", cfg_cons, bt_maker),
-        ("Conservative V5 (1.75x) -1bpFund", cfg_cons, bt_neg_fund),
-        ("Legacy Aggr  V5 (3.50x) Taker", cfg_aggr, bt_taker),
+        ("Cons V5 (1.75x) Optimistic Maker", cfg_cons, bt_opt_maker),
+        ("Cons V5 (1.75x) Real Blend 75/25", cfg_cons, bt_real_blend),
+        ("Cons V5 (1.75x) Real Full Taker", cfg_cons, bt_real_taker),
+        ("Cons V5 (1.75x) Harsh Stress", cfg_cons, bt_stress),
+        ("Aggr V5 (3.50x) Real Full Taker", cfg_aggr, bt_real_taker),
     ]
     for label, scfg, bcfg in rows:
         res_full = run_futures_pro_backtest(u18, scfg, bcfg)
         res_oos = run_futures_pro_backtest(oos_map, scfg, bcfg)
-        _ = is_map
         pos, folds, any_liq = _walk_forward_5fold(u18, scfg, bcfg)
         m = res_full.metrics
         mo = res_oos.metrics
         f_str = " / ".join(f"{r:+.1%}" for r in folds)
         print(
             f"  {label:<32} | FULL {m.total_return:+6.1%} (Sh {m.sharpe_ratio:.2f}, "
-            f"DD {m.max_drawdown:.1%}, Lev {m.avg_gross_leverage:.2f}x) | "
+            f"DD {m.max_drawdown:.1%}, Fee {m.total_fee_drag:.1%}, "
+            f"Slip {m.total_slippage_drag:.1%}, Fund {m.total_funding_pnl:+.1%}) | "
             f"OOS {mo.total_return:+6.1%} | WF {pos}/5 [{f_str}] Liq={any_liq}"
         )
 
-    res_cons = run_futures_pro_backtest(u18, cfg_cons, bt_taker)
+    res_cons = run_futures_pro_backtest(u18, cfg_cons, bt_real_taker)
     eq_d = res_cons.equity_curve.resample("1D").last().dropna()
     print("  Conservative V5 rolling window win-rates (18-coin Taker):")
     for win in (1, 7, 14, 30):

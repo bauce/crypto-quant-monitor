@@ -12,11 +12,30 @@ from pydantic import BaseModel, Field
 
 class FuturesBacktestConfig(BaseModel):
     initial_capital: float = Field(default=10_000.0, gt=0.0)
-    taker_fee: float = Field(default=0.0004, ge=0.0, description="Binance USDT-M taker fee (0.04%)")
+    taker_fee: float = Field(default=0.0005, ge=0.0, description="Binance USDT-M taker fee (0.05%)")
     slippage: float = Field(default=0.0002, ge=0.0, description="Per-leg market impact slippage")
+    alt_slippage_mult: float = Field(
+        default=1.6,
+        ge=1.0,
+        description="Slippage multiplier for non-major altcoins",
+    )
+    vol_slippage_k: float = Field(
+        default=0.5,
+        ge=0.0,
+        description="Extra slippage scaling during intrabar volatility spikes",
+    )
+    execution_delay_bps: float = Field(
+        default=0.5,
+        ge=0.0,
+        description="Signal-to-fill latency adverse selection in bps",
+    )
     funding_rate_8h: float = Field(
         default=0.0001,
         description="Average 8h perp funding rate (net longs pay, net shorts receive)",
+    )
+    dynamic_funding: bool = Field(
+        default=True,
+        description="Model trend-correlated 8h funding crowding instead of constant funding",
     )
     max_gross_leverage: float = Field(default=10.0, gt=0.0, le=20.0)
     maintenance_margin_rate: float = Field(default=0.005, gt=0.0, lt=0.2)
@@ -38,6 +57,9 @@ class FuturesMetrics(BaseModel):
     avg_gross_leverage: float
     total_turnover: float
     total_cost_drag: float
+    total_fee_drag: float = 0.0
+    total_slippage_drag: float = 0.0
+    total_funding_pnl: float = 0.0
     liquidated: bool
     final_equity: float
 
@@ -88,21 +110,54 @@ def run_futures_portfolio_backtest(
     lows = low_df.to_numpy(dtype=float)
     n = len(idx)
 
+    major_coins = {"BTC", "ETH", "BNB", "SOL"}
+    base_slip = np.array(
+        [
+            cfg.slippage if s in major_coins else cfg.slippage * cfg.alt_slippage_mult
+            for s in symbols
+        ],
+        dtype=float,
+    )
+    bar_range = ((high_df - low_df) / close_df.replace(0.0, np.nan)).fillna(0.005)
+    med_range = (
+        bar_range.rolling(cfg.bars_per_day * 7, min_periods=cfg.bars_per_day)
+        .median()
+        .fillna(0.008)
+        .clip(lower=0.002)
+    )
+    vol_mult = (bar_range / med_range).clip(lower=1.0, upper=4.0).to_numpy(dtype=float)
+    mom_24h = close_df.pct_change(cfg.bars_per_day).fillna(0.0)
+    dyn_fund = (
+        (cfg.funding_rate_8h + 0.0025 * mom_24h)
+        .clip(lower=-0.0003, upper=0.0005)
+        .to_numpy(dtype=float)
+    )
+    delay_slip = cfg.execution_delay_bps / 10_000.0
+
     equities = np.empty(n, dtype=float)
     equities[0] = cfg.initial_capital
-    cost_rate = cfg.taker_fee + cfg.slippage
     funding_every = max(1, cfg.bars_per_day // 3)  # Every 8 hours
 
     total_turnover = 0.0
     total_cost_drag = 0.0
+    total_fee_drag = 0.0
+    total_slippage_drag = 0.0
+    total_funding_pnl = 0.0
     liquidated = False
 
     # Initial entry cost at t=0 if non-zero
-    init_to = float(np.sum(np.abs(w[0])))
+    init_dw = np.abs(w[0])
+    init_to = float(np.sum(init_dw))
     if init_to > 0:
-        equities[0] *= max(0.0, 1.0 - init_to * cost_rate)
+        init_slip_vec = base_slip * (1.0 + cfg.vol_slippage_k * (vol_mult[0] - 1.0)) + delay_slip
+        init_fee = init_to * cfg.taker_fee
+        init_slip = float(np.sum(init_dw * init_slip_vec))
+        init_cost = init_fee + init_slip
+        equities[0] *= max(0.0, 1.0 - init_cost)
         total_turnover += init_to
-        total_cost_drag += init_to * cost_rate
+        total_fee_drag += init_fee
+        total_slippage_drag += init_slip
+        total_cost_drag += init_cost
 
     for t in range(1, n):
         if liquidated or equities[t - 1] <= 0.0:
@@ -133,16 +188,26 @@ def run_futures_portfolio_backtest(
         bar_rets = np.where(valid, (closes[t] / np.where(valid, prev_c, 1.0)) - 1.0, 0.0)
         port_ret = float(np.sum(prev_w * bar_rets))
 
-        # 3. 8-hour perpetual funding settlement (net long pays, net short receives)
+        # 3. 8-hour perpetual funding settlement (dynamic crowding or constant rate)
         funding_ret = 0.0
         if t % funding_every == 0:
-            net_exposure = float(np.sum(prev_w))
-            funding_ret = -net_exposure * cfg.funding_rate_8h
+            if cfg.dynamic_funding:
+                funding_ret = float(-np.sum(prev_w * dyn_fund[t - 1]))
+            else:
+                net_exposure = float(np.sum(prev_w))
+                funding_ret = -net_exposure * cfg.funding_rate_8h
+            total_funding_pnl += funding_ret
 
-        # 4. Rebalance turnover cost at bar t close
-        turnover = float(np.sum(np.abs(w[t] - prev_w)))
-        cost_ret = turnover * cost_rate
+        # 4. Rebalance turnover cost (fee + vol-scaled tiered slippage + execution delay)
+        dw = np.abs(w[t] - prev_w)
+        turnover = float(np.sum(dw))
+        eff_slip = base_slip * (1.0 + cfg.vol_slippage_k * (vol_mult[t] - 1.0)) + delay_slip
+        fee_ret = turnover * cfg.taker_fee
+        slip_ret = float(np.sum(dw * eff_slip))
+        cost_ret = fee_ret + slip_ret
         total_turnover += turnover
+        total_fee_drag += fee_ret
+        total_slippage_drag += slip_ret
         total_cost_drag += cost_ret
 
         eq_next = equities[t - 1] * (1.0 + port_ret + funding_ret - cost_ret)
@@ -202,6 +267,9 @@ def run_futures_portfolio_backtest(
         avg_gross_leverage=avg_gross,
         total_turnover=total_turnover,
         total_cost_drag=total_cost_drag,
+        total_fee_drag=total_fee_drag,
+        total_slippage_drag=total_slippage_drag,
+        total_funding_pnl=total_funding_pnl,
         liquidated=liquidated,
         final_equity=final_eq,
     )

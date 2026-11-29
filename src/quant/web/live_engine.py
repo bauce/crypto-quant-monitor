@@ -235,28 +235,43 @@ class LiveStrategyEngine:
         self.leverage: int = 1
         self._fee_rate: float = 0.0005  # 0.05% Binance USDT-M VIP0 taker fee
         self._maker_fee_rate: float = 0.0002  # 0.02% Binance USDT-M VIP0 maker fee
+        self._maker_blended_fee_rate: float = 0.000275  # 75% Maker + 25% Taker fallback
         self._strategies: list[RuntimeStrategy] = self._build_default_strategies()
 
-    @staticmethod
-    def _estimate_slip_bps(symbol: str) -> float:
-        """Realistic spread + impact + REST polling latency slippage in bps."""
-        if symbol in ("BTC/USDT", "ETH/USDT", "BNB/USDT", "SOL/USDT"):
-            return 2.5
-        return 4.0
+    def _volatility_slip_mult(self, symbol: str) -> float:
+        """Scale slippage dynamically up to 3.0x when short-term range expands."""
+        dq = self._ticks.get(symbol)
+        if not dq or len(dq) < 5:
+            return 1.0
+        pts = list(dq)[-30:]
+        cur = pts[-1]
+        if cur <= 0.0:
+            return 1.0
+        range_pct = (max(pts) - min(pts)) / cur
+        if range_pct <= 0.004:
+            return 1.0
+        return 1.0 + min(2.0, (range_pct - 0.004) / 0.004)
 
-    @staticmethod
-    def _estimate_maker_slip_bps(symbol: str) -> float:
-        """Residual maker adverse-selection / fallback slippage in bps."""
-        if symbol in (
-            "BTC/USDT",
-            "ETH/USDT",
-            "BNB/USDT",
-            "SOL/USDT",
-            "XRP/USDT",
-            "DOGE/USDT",
-        ):
-            return 0.5
-        return 1.0
+    def _estimate_slip_bps(self, symbol: str) -> float:
+        """Tiered spread + market impact + volatility-scaled REST latency slippage in bps."""
+        if symbol in ("BTC/USDT", "ETH/USDT", "BNB/USDT", "SOL/USDT"):
+            base = 2.5
+        elif symbol in ("XRP/USDT", "DOGE/USDT", "AVAX/USDT", "LINK/USDT"):
+            base = 3.5
+        else:
+            base = 5.5
+        return round(base * self._volatility_slip_mult(symbol), 2)
+
+    def _estimate_maker_slip_bps(self, symbol: str) -> float:
+        """Tiered maker adverse-selection / Post-Only timeout fallback slippage in bps."""
+        if symbol in ("BTC/USDT", "ETH/USDT", "BNB/USDT", "SOL/USDT"):
+            base = 1.2
+        elif symbol in ("XRP/USDT", "DOGE/USDT", "AVAX/USDT", "LINK/USDT"):
+            base = 1.8
+        else:
+            base = 2.8
+        vol_scale = 1.0 + 0.5 * (self._volatility_slip_mult(symbol) - 1.0)
+        return round(base * vol_scale, 2)
 
     @staticmethod
     def _build_default_strategies() -> list[RuntimeStrategy]:
@@ -271,7 +286,7 @@ class LiveStrategyEngine:
                 allocated_capital=5_000.0,
                 allocation_pct=50.0,
                 signal_summary=(
-                    "V5稳健档(上限1.75x · 18币回测 +155%~+167% / MaxDD 35.6% / 日胜率~49%) · "
+                    "V5稳健档(上限1.75x · 18币真实损耗回测 +153.5% / MaxDD 35.4% / Sharpe 1.62) · "
                     "正在同步矩阵..."
                 ),
             ),
@@ -566,6 +581,7 @@ class LiveStrategyEngine:
                 return False
 
             old_fee = float(target_rec.fee)
+            old_price = float(target_rec.price)
             fill_notional = max(0.0, float(fill.filled_qty) * float(fill.avg_price))
             if fill.fee_usdt > 0.0 and fill_notional > 0.0 and target_rec.notional_usdt > 0.0:
                 scale = target_rec.notional_usdt / fill_notional
@@ -582,6 +598,19 @@ class LiveStrategyEngine:
             if strat is not None:
                 strat.fees_paid = max(0.0, strat.fees_paid - old_fee + new_fee)
                 if fill.avg_price > 0.0:
+                    if (
+                        old_price > 0.0
+                        and target_rec.realized_pnl is not None
+                        and target_rec.qty > 0.0
+                    ):
+                        if target_rec.side == "SELL":
+                            pnl_adj = (float(fill.avg_price) - old_price) * float(target_rec.qty)
+                        else:
+                            pnl_adj = (old_price - float(fill.avg_price)) * float(target_rec.qty)
+                        strat.realized_pnl += pnl_adj
+                        target_rec.realized_pnl = round(
+                            float(target_rec.realized_pnl) + pnl_adj + (old_fee - new_fee), 2
+                        )
                     if fill.symbol in strat.pro_legs:
                         sq, _ = strat.pro_legs[fill.symbol]
                         if (sq > 0 and fill.side == "BUY") or (sq < 0 and fill.side == "SELL"):
@@ -696,8 +725,54 @@ class LiveStrategyEngine:
                         can_send_testnet_order,
                         funding_bucket=funding_bucket,
                     )
+                bucket = (
+                    funding_bucket if funding_bucket is not None else int(time.time() // 28800)
+                )
+                self._settle_perp_funding_locked(s, prices, funding_rates_pct or {}, bucket)
                 # Refresh summary immediately if this tick opened/closed a trade
                 self._sync_position_summary(s, prices)
+
+    def _settle_perp_funding_locked(
+        self,
+        s: RuntimeStrategy,
+        prices: dict[str, float],
+        funding_rates_pct: dict[str, float],
+        bucket: int,
+    ) -> None:
+        """Settle 8h perpetual funding on directional positions (multi-leg or single-leg)."""
+        if s.id == "funding-btc":
+            return
+        has_single_perp = (
+            s.pos_side != 0
+            and s.pos_symbol is not None
+            and s.pos_qty > 0
+            and self.market_type == "future"
+        )
+        has_pos = bool(s.pro_legs) or has_single_perp
+        if not has_pos:
+            s.last_funding_bucket = 0
+            return
+        if s.last_funding_bucket <= 0:
+            s.last_funding_bucket = bucket
+            return
+        if bucket <= s.last_funding_bucket:
+            return
+        periods = min(3, bucket - s.last_funding_bucket)
+        funding_pnl = 0.0
+        if s.pro_legs:
+            for sym, (signed_qty, entry_p) in s.pro_legs.items():
+                cur_p = prices.get(sym, entry_p)
+                if cur_p > 0:
+                    rate = float(funding_rates_pct.get(sym, 0.01)) / 100.0
+                    funding_pnl += -(signed_qty * cur_p) * rate * periods
+        elif s.pos_symbol and s.pos_qty > 0:
+            cur_p = prices.get(s.pos_symbol, s.entry_price)
+            if cur_p > 0:
+                rate = float(funding_rates_pct.get(s.pos_symbol, 0.01)) / 100.0
+                funding_pnl += -(s.pos_side * s.pos_qty * cur_p) * rate * periods
+        s.realized_pnl += funding_pnl
+        s.funding_income_total += funding_pnl
+        s.last_funding_bucket = bucket
 
     @staticmethod
     def _sync_position_summary(s: RuntimeStrategy, prices: dict[str, float]) -> None:
@@ -754,7 +829,7 @@ class LiveStrategyEngine:
         """Execute verified FuturesPro V5 multi-coin target weights with Maker Post-Only."""
         if not targets:
             s.signal_summary = (
-                "FuturesPro V5 稳健档(上限1.75x · 18币回测 +155%~+167% / MaxDD 35.6%) · "
+                "FuturesPro V5 稳健档(上限1.75x · 18币真实损耗回测 +153.5% / MaxDD 35.4%) · "
                 "正在同步 1h/6h/8h 永续矩阵..."
             )
             return
@@ -797,7 +872,7 @@ class LiveStrategyEngine:
             return
 
         rebalanced = False
-        fee_rate = self._maker_fee_rate if self.use_maker_orders else self._fee_rate
+        fee_rate = self._maker_blended_fee_rate if self.use_maker_orders else self._fee_rate
         order_style: Literal["market", "maker_post_only"] = (
             "maker_post_only" if self.use_maker_orders else "market"
         )
@@ -1642,11 +1717,11 @@ class LiveStrategyEngine:
         if price <= 0 or self.risk_halted:
             return
         notional = s.allocated_capital * 0.90
-        slip_bps = 0.5
+        slip_bps = 1.5
         slip_ratio = slip_bps / 10_000.0
         exec_p = price * (1.0 - slip_ratio)
         qty = notional / exec_p
-        fee_rate = 0.0004  # 2-leg Maker entry (spot 0.02% + perp 0.02%)
+        fee_rate = 0.0012  # 2-leg Maker entry (VIP0 spot 0.10% + perp 0.02%)
         fee = notional * fee_rate
         now = time.monotonic()
 
@@ -1711,10 +1786,10 @@ class LiveStrategyEngine:
         if cur_p <= 0:
             return
         notional = s.pos_qty * cur_p
-        slip_bps = 0.5
+        slip_bps = 1.5
         slip_ratio = slip_bps / 10_000.0
         exec_p = cur_p * (1.0 + slip_ratio)
-        fee_rate = 0.0004  # 2-leg Maker exit
+        fee_rate = 0.0012  # 2-leg Maker exit (VIP0 spot 0.10% + perp 0.02%)
         fee = notional * fee_rate
         qty_closed = s.pos_qty
 
@@ -1787,8 +1862,19 @@ class LiveStrategyEngine:
                         now + 12.0 * 3600.0,
                     )
                     cur_p = prices.get(sym, entry_p)
-                    pnl = signed_qty * (cur_p - entry_p)
+                    stop_slip_bps = round(max(8.0, 2.0 * self._estimate_slip_bps(sym)), 2)
+                    slip_ratio = stop_slip_bps / 10_000.0
+                    exec_p = (
+                        cur_p * (1.0 - slip_ratio)
+                        if signed_qty > 0
+                        else cur_p * (1.0 + slip_ratio)
+                    )
+                    notional = abs(signed_qty) * exec_p
+                    fee = notional * self._fee_rate
+                    slip_usd = notional * slip_ratio
+                    pnl = signed_qty * (exec_p - entry_p)
                     s.realized_pnl += pnl
+                    s.fees_paid += fee
                     side_lbl: Literal["BUY", "SELL"] = "SELL" if signed_qty > 0 else "BUY"
                     self._logs.appendleft(
                         LiveLogRecord(
@@ -1797,31 +1883,44 @@ class LiveStrategyEngine:
                             strategy_name=s.name,
                             symbol=sym,
                             side=side_lbl,
-                            price=round(cur_p, 4),
+                            price=round(exec_p, 4),
                             signal_price=round(cur_p, 4),
                             qty=round(abs(signed_qty), 5),
-                            notional_usdt=round(abs(signed_qty) * cur_p, 2),
-                            fee=0.0,
-                            fee_rate_pct=0.0,
-                            slippage_usdt=0.0,
-                            slippage_bps=0.0,
-                            realized_pnl=round(pnl, 2),
+                            notional_usdt=round(notional, 2),
+                            fee=round(fee, 4),
+                            fee_rate_pct=round(self._fee_rate * 100.0, 3),
+                            slippage_usdt=round(slip_usd, 4),
+                            slippage_bps=stop_slip_bps,
+                            realized_pnl=round(pnl - fee, 2),
                             order_type="RECONCILE",
                             status="FILLED",
                         )
                     )
-                    actions.append(f"同步核销 {s.id} 缺失仓位 {sym} (结算 {pnl:+.2f} USDT)")
+                    actions.append(
+                        f"同步核销 {s.id} 缺失仓位 {sym} (结算 {pnl - fee:+.2f} USDT)"
+                    )
                 if s.pos_side != 0 and s.pos_symbol in missing_set:
                     sym = s.pos_symbol
                     cur_p = prices.get(sym, s.entry_price)
+                    stop_slip_bps = round(max(8.0, 2.0 * self._estimate_slip_bps(sym)), 2)
+                    slip_ratio = stop_slip_bps / 10_000.0
+                    exec_p = (
+                        cur_p * (1.0 - slip_ratio)
+                        if s.pos_side > 0
+                        else cur_p * (1.0 + slip_ratio)
+                    )
+                    qty_closed = s.pos_qty
+                    notional = qty_closed * exec_p
+                    fee = notional * self._fee_rate
+                    slip_usd = notional * slip_ratio
                     pnl = (
                         0.0
                         if s.id == "funding-btc"
-                        else s.pos_side * s.pos_qty * (cur_p - s.entry_price)
+                        else s.pos_side * qty_closed * (exec_p - s.entry_price)
                     )
-                    qty_closed = s.pos_qty
                     side_lbl = "SELL" if s.pos_side > 0 else "BUY"
                     s.realized_pnl += pnl
+                    s.fees_paid += fee
                     s.unrealized_pnl = 0.0
                     s.pos_side = 0
                     s.pos_qty = 0.0
@@ -1835,15 +1934,15 @@ class LiveStrategyEngine:
                             strategy_name=s.name,
                             symbol=sym,
                             side=side_lbl,
-                            price=round(cur_p, 4),
+                            price=round(exec_p, 4),
                             signal_price=round(cur_p, 4),
                             qty=round(qty_closed, 5),
-                            notional_usdt=round(qty_closed * cur_p, 2),
-                            fee=0.0,
-                            fee_rate_pct=0.0,
-                            slippage_usdt=0.0,
-                            slippage_bps=0.0,
-                            realized_pnl=round(pnl, 2),
+                            notional_usdt=round(notional, 2),
+                            fee=round(fee, 4),
+                            fee_rate_pct=round(self._fee_rate * 100.0, 3),
+                            slippage_usdt=round(slip_usd, 4),
+                            slippage_bps=stop_slip_bps,
+                            realized_pnl=round(pnl - fee, 2),
                             order_type="RECONCILE",
                             status="FILLED",
                         )
@@ -2002,32 +2101,37 @@ class LiveStrategyEngine:
         if self.risk_halted and side_str == "BUY":
             return
         slice_usd = s.allocated_capital / 10.0
-        qty = slice_usd / price
+        slip_bps = 0.5
+        slip_ratio = slip_bps / 10_000.0
+        exec_p = price * (1.0 + slip_ratio) if side_str == "BUY" else price * (1.0 - slip_ratio)
+        qty = slice_usd / exec_p
         fee_rate = 0.0002  # Maker limit grid order
-        fee = slice_usd * fee_rate
+        fee = (qty * exec_p) * fee_rate
         realized: float | None = None
 
         if side_str == "BUY":
-            total_cost = s.entry_price * s.pos_qty + price * qty
+            total_cost = s.entry_price * s.pos_qty + exec_p * qty
             s.pos_qty += qty
             s.entry_price = total_cost / s.pos_qty
             s.pos_side = 1
             s.pos_symbol = symbol
         else:
-            sell_qty = s.pos_qty if (s.pos_qty - qty) * price < 5.0 else min(qty, s.pos_qty)
+            sell_qty = s.pos_qty if (s.pos_qty - qty) * exec_p < 5.0 else min(qty, s.pos_qty)
             if sell_qty <= 1e-8:
                 return
             qty = sell_qty
-            gross_pnl = qty * (price - s.entry_price)
+            fee = (qty * exec_p) * fee_rate
+            gross_pnl = qty * (exec_p - s.entry_price)
             s.realized_pnl += gross_pnl
             realized = round(gross_pnl - fee, 2)
             s.pos_qty -= qty
-            if s.pos_qty * price < 1.0:
+            if s.pos_qty * exec_p < 1.0:
                 s.pos_qty = 0.0
                 s.pos_side = 0
                 s.pos_symbol = None
                 s.entry_price = 0.0
 
+        notional = qty * exec_p
         s.fees_paid += fee
         s.trades_count += 1
         s.last_trade_mono = time.monotonic()
@@ -2050,14 +2154,14 @@ class LiveStrategyEngine:
                 strategy_name=s.name,
                 symbol=symbol,
                 side=side_str,
-                price=round(price, 4),
+                price=round(exec_p, 4),
                 signal_price=round(price, 4),
                 qty=round(qty, 5),
-                notional_usdt=round(qty * price, 2),
+                notional_usdt=round(notional, 2),
                 fee=round(fee, 4),
                 fee_rate_pct=round(fee_rate * 100.0, 3),
-                slippage_usdt=0.0,
-                slippage_bps=0.0,
+                slippage_usdt=round(notional * slip_ratio, 4),
+                slippage_bps=slip_bps,
                 realized_pnl=realized,
                 order_type="LIMIT (Maker)",
                 status=status,

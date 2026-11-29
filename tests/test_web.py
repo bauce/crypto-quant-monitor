@@ -556,7 +556,7 @@ def test_whale_flow_strategy_follows_smart_money_and_filters_noise() -> None:
     assert whale_strat.pos_side == 1
     assert whale_strat.pos_symbol == "SOL/USDT"
     last_log = state._engine.logs[0]
-    assert last_log.slippage_bps == 2.5
+    assert last_log.slippage_bps >= 2.5
     assert abs(last_log.notional_usdt - whale_strat.allocated_capital * 0.95) < 5.0
 
     # 4. Immediate reverse signal right after entry -> blocked by 900s minimum hold time
@@ -600,8 +600,8 @@ def test_futures_pro_allows_small_initial_entry_weights_with_rebalance_hysteresi
     assert pro.trades_count == 1
     first_log = state._engine.logs[0]
     assert first_log.order_type == "LIMIT (Post-Only)"
-    assert first_log.fee_rate_pct == 0.02
-    assert first_log.slippage_bps == 0.5
+    assert first_log.fee_rate_pct == 0.028
+    assert 1.2 <= first_log.slippage_bps <= 2.4
 
     # Minor delta (-0.07x -> -0.10x = 3% < 6% hysteresis) stays suppressed
     pro.last_trade_mono = 0.0
@@ -1652,3 +1652,98 @@ def test_futures_pro_stop_cooldown_blocks_instant_reentry() -> None:
     engine.on_market_tick(prices, chgs, futures_pro_targets={"BTC/USDT": -0.40})
     assert "BTC/USDT" in pro.pro_legs
     assert pro.pro_legs["BTC/USDT"][0] < 0.0
+
+
+def test_futures_pro_settles_8h_funding_in_live_engine() -> None:
+    prices = {sym: 100.0 for sym in DEFAULT_SYMBOLS}
+    chgs = {sym: 0.0 for sym in DEFAULT_SYMBOLS}
+    engine = LiveStrategyEngine(DEFAULT_SYMBOLS)
+    pro = next(s for s in engine.strategies if s.id == "futures-pro-v4")
+    pro.status = "running"
+
+    # Bucket 100: open long BTC (+0.40) and short ETH (-0.40)
+    rates = {sym: 0.02 for sym in DEFAULT_SYMBOLS}
+    rates["ETH/USDT"] = -0.02
+    engine.on_market_tick(
+        prices,
+        chgs,
+        funding_rates_pct=rates,
+        futures_pro_targets={"BTC/USDT": 0.40, "ETH/USDT": -0.40},
+        funding_bucket=100,
+    )
+    assert pro.last_funding_bucket == 100
+    rpnl_before = pro.realized_pnl
+
+    # Bucket 101: long BTC pays +0.02%, short ETH pays -0.02% -> both reduce realized_pnl
+    engine.on_market_tick(
+        prices,
+        chgs,
+        funding_rates_pct=rates,
+        futures_pro_targets={"BTC/USDT": 0.40, "ETH/USDT": -0.40},
+        funding_bucket=101,
+    )
+    assert pro.last_funding_bucket == 101
+    assert pro.realized_pnl < rpnl_before
+    assert pro.funding_income_total < 0.0
+
+
+def test_apply_exchange_fill_reconciles_closing_slippage_into_realized_pnl() -> None:
+    prices = {sym: 100.0 for sym in DEFAULT_SYMBOLS}
+    chgs = {sym: 0.0 for sym in DEFAULT_SYMBOLS}
+    engine = LiveStrategyEngine(DEFAULT_SYMBOLS)
+    pro = next(s for s in engine.strategies if s.id == "futures-pro-v4")
+    pro.status = "running"
+
+    engine.on_market_tick(prices, chgs, futures_pro_targets={"BTC/USDT": 0.40})
+    # Mark open log confirmed so apply_exchange_fill targets the subsequent close log
+    engine._logs[0].fill_confirmed = True
+    pro.last_trade_mono = 0.0
+    engine.on_market_tick(prices, chgs, futures_pro_targets={"BTC/USDT": 0.0})
+    close_rec = engine._logs[0]
+    close_rec.status = "FILLED"
+    close_rec.fill_confirmed = False
+    rpnl_before = pro.realized_pnl
+    old_rec_rpnl = float(close_rec.realized_pnl or 0.0)
+
+    # Real exchange filled worse at 99.0 instead of ~99.988
+    ok = engine.apply_exchange_fill(
+        ExchangeFill(
+            symbol="BTC/USDT",
+            side="SELL",
+            avg_price=99.0,
+            filled_qty=close_rec.qty * 0.1,
+            fee_usdt=0.0,
+            is_maker=False,
+        )
+    )
+    assert ok is True
+    assert pro.realized_pnl < rpnl_before - 10.0
+    assert float(close_rec.realized_pnl or 0.0) < old_rec_rpnl - 10.0
+
+
+def test_reconcile_missing_leg_charges_taker_fee_and_stop_slippage() -> None:
+    prices = {sym: 100.0 for sym in DEFAULT_SYMBOLS}
+    engine = LiveStrategyEngine(DEFAULT_SYMBOLS)
+    pro = next(s for s in engine.strategies if s.id == "futures-pro-v4")
+    pro.status = "running"
+    pro.pro_legs["BTC/USDT"] = (10.0, 100.0)
+    pro.last_trade_mono = 0.0
+
+    actions = engine.sync_missing_exchange_positions(["BTC/USDT"], prices)
+    assert len(actions) == 1
+    assert pro.fees_paid > 0.0
+    assert pro.realized_pnl < 0.0
+    rec = engine._logs[0]
+    assert rec.order_type == "RECONCILE"
+    assert rec.fee > 0.0
+    assert rec.slippage_bps >= 8.0
+
+
+def test_volatility_scaled_slippage_increases_on_altcoins_and_spikes() -> None:
+    engine = LiveStrategyEngine(DEFAULT_SYMBOLS)
+    assert engine._estimate_slip_bps("ARB/USDT") > engine._estimate_slip_bps("BTC/USDT")
+    calm_btc = engine._estimate_slip_bps("BTC/USDT")
+    for p in (100.0, 100.5, 101.2, 102.0, 103.0):
+        engine._ticks["BTC/USDT"].append(p)
+    spiky_btc = engine._estimate_slip_bps("BTC/USDT")
+    assert spiky_btc > calm_btc
