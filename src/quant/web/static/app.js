@@ -1,0 +1,681 @@
+const POLL_INTERVAL_MS = 1000;
+let pollTimer = null;
+let isFetching = false;
+let isEditingAlloc = false;
+let latestAvailableCapital = 10000;
+let latestStrategyMaxPct = {};
+let latestStrategies = [];
+let latestLogs = [];
+
+function fmtUsd(val) {
+  return Number(val).toLocaleString("en-US", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+}
+
+function fmtSigned(val, suffix = "") {
+  const num = Number(val);
+  const sign = num > 0 ? "+" : "";
+  return `${sign}${num.toFixed(2)}${suffix}`;
+}
+
+function fmtVolume(val) {
+  const v = Number(val);
+  if (v >= 1e9) return `${(v / 1e9).toFixed(2)}B <span class="unit">USDT</span>`;
+  if (v >= 1e6) return `${(v / 1e6).toFixed(1)}M <span class="unit">USDT</span>`;
+  if (v >= 1e3) return `${(v / 1e3).toFixed(1)}K <span class="unit">USDT</span>`;
+  return `${v.toFixed(0)} <span class="unit">USDT</span>`;
+}
+
+const STABLE_ASSETS = new Set(["USDT", "USDC", "FDUSD", "TUSD", "BUSD", "USD"]);
+
+function fmtCoinQty(val, asset) {
+  const num = Number(val);
+  if (!Number.isFinite(num) || Math.abs(num) < 1e-8) {
+    return `0 <span class="unit">${asset}</span>`;
+  }
+  const maxFrac = STABLE_ASSETS.has(asset) ? 2 : Math.abs(num) >= 100 ? 2 : 4;
+  const formatted = num.toLocaleString("en-US", {
+    minimumFractionDigits: STABLE_ASSETS.has(asset) ? 2 : 0,
+    maximumFractionDigits: maxFrac,
+  });
+  return `${formatted} <span class="unit">${asset}</span>`;
+}
+
+function renderEquityChart(points) {
+  const svg = document.getElementById("equity-chart");
+  if (!points || points.length < 2) {
+    svg.innerHTML = "";
+    return;
+  }
+
+  const w = 640;
+  const h = 220;
+  const padX = 12;
+  const padY = 18;
+  const vals = points.map((p) => p.equity);
+  const minV = Math.min(...vals);
+  const maxV = Math.max(...vals);
+  const span = Math.max(maxV - minV, 1e-6);
+
+  const coords = points.map((p, idx) => {
+    const x = padX + (idx / (points.length - 1)) * (w - padX * 2);
+    const y = h - padY - ((p.equity - minV) / span) * (h - padY * 2);
+    return [x, y];
+  });
+
+  const linePath = coords
+    .map(([x, y], i) => `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`)
+    .join(" ");
+  const areaPath = `${linePath} L${coords[coords.length - 1][0].toFixed(1)},${h - padY} L${coords[0][0].toFixed(1)},${h - padY} Z`;
+
+  const isUp = vals[vals.length - 1] >= vals[0];
+  const stroke = isUp ? "#10b981" : "#f43f5e";
+  const fill = isUp ? "rgba(16,185,129,0.14)" : "rgba(244,63,94,0.14)";
+
+  svg.innerHTML = `
+    <line x1="${padX}" y1="${padY}" x2="${w - padX}" y2="${padY}" stroke="#1e293b" stroke-dasharray="3 3" />
+    <line x1="${padX}" y1="${h / 2}" x2="${w - padX}" y2="${h / 2}" stroke="#1e293b" stroke-dasharray="3 3" />
+    <line x1="${padX}" y1="${h - padY}" x2="${w - padX}" y2="${h - padY}" stroke="#1e293b" />
+    <path d="${areaPath}" fill="${fill}" />
+    <path d="${linePath}" fill="none" stroke="${stroke}" stroke-width="2.2" />
+    <text x="${padX + 4}" y="${padY + 12}" fill="#94a3b8" font-size="11">$${fmtUsd(maxV)}</text>
+    <text x="${padX + 4}" y="${h - padY - 4}" fill="#94a3b8" font-size="11">$${fmtUsd(minV)}</text>
+  `;
+}
+
+function renderSparkline(values, isUp) {
+  if (!values || values.length < 2) return "";
+  const w = 78;
+  const h = 24;
+  const minV = Math.min(...values);
+  const maxV = Math.max(...values);
+  const span = Math.max(maxV - minV, 1e-9);
+  const pts = values
+    .map((v, i) => {
+      const x = (i / (values.length - 1)) * w;
+      const y = h - 2 - ((v - minV) / span) * (h - 4);
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    })
+    .join(" ");
+  const color = isUp ? "#10b981" : "#f43f5e";
+  return `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}"><polyline fill="none" stroke="${color}" stroke-width="1.6" points="${pts}" /></svg>`;
+}
+
+function renderSnapshot(data) {
+  const conn = data.connection;
+  const badge = document.getElementById("mode-badge");
+  if (conn.mode === "live" && conn.connected) {
+    const typeLbl = conn.market_type === "future" ? `永续合约(${conn.leverage}x)` : "现货";
+    badge.textContent = `${conn.exchange_id.toUpperCase()} ${typeLbl}${conn.sandbox ? "模拟盘" : "实盘"}已连接`;
+    badge.className = "badge badge-live";
+  } else {
+    badge.textContent = "演示模式 (实时大盘影子跟单)";
+    badge.className = "badge badge-demo";
+  }
+  document.getElementById("updated-at").textContent = `更新于 ${conn.updated_at}`;
+  document.getElementById("masked-key-display").textContent = conn.masked_api_key
+    ? `当前 Key: ${conn.masked_api_key}${conn.saved_locally ? "（已本地保存）" : ""}`
+    : "";
+
+  const orderBtn = document.getElementById("btn-testnet-order");
+  if (conn.mode === "live" && !conn.sandbox) {
+    orderBtn.textContent = "实盘只读保护中";
+    orderBtn.disabled = true;
+  } else {
+    orderBtn.disabled = false;
+    orderBtn.textContent = `模拟盘API发单: ${conn.testnet_auto_order ? "开启" : "关闭"}`;
+  }
+
+  const errBanner = document.getElementById("error-banner");
+  if (conn.last_error) {
+    errBanner.textContent = conn.last_error;
+    errBanner.classList.remove("hidden");
+  } else {
+    errBanner.classList.add("hidden");
+  }
+
+  // KPIs
+  const pnl = data.pnl;
+  latestAvailableCapital = Math.max(0, Number(pnl.available_capital || 0));
+  document.getElementById("kpi-equity").textContent = `$${fmtUsd(pnl.total_equity)}`;
+  const totalRetEl = document.getElementById("kpi-total-ret");
+  totalRetEl.textContent = `累计 ${fmtSigned(pnl.total_return_pct, "%")} · MaxDD -${pnl.max_drawdown_pct.toFixed(2)}%`;
+  totalRetEl.className = `kpi-sub mono ${pnl.total_return_pct >= 0 ? "up" : "down"}`;
+
+  const stratPnlEl = document.getElementById("kpi-strategy-pnl");
+  stratPnlEl.textContent = `${pnl.strategy_pnl >= 0 ? "+" : "-"}$${fmtUsd(Math.abs(pnl.strategy_pnl))}`;
+  stratPnlEl.className = `kpi-value mono ${pnl.strategy_pnl >= 0 ? "up" : "down"}`;
+
+  const dailyPnlEl = document.getElementById("kpi-daily-pnl");
+  dailyPnlEl.textContent = `${pnl.daily_pnl >= 0 ? "+" : "-"}$${fmtUsd(Math.abs(pnl.daily_pnl))}`;
+  dailyPnlEl.className = `kpi-value mono ${pnl.daily_pnl >= 0 ? "up" : "down"}`;
+
+  const dailyPctEl = document.getElementById("kpi-daily-pct");
+  dailyPctEl.textContent = `区间幅度 ${fmtSigned(pnl.daily_pnl_pct, "%")}`;
+  dailyPctEl.className = `kpi-sub mono ${pnl.daily_pnl_pct >= 0 ? "up" : "down"}`;
+
+  const leaderEl = document.getElementById("kpi-leader");
+  leaderEl.textContent = pnl.market_leader || "--";
+  leaderEl.className = `kpi-value mono ${String(pnl.market_leader).includes("-") ? "down" : "up"}`;
+  document.getElementById("kpi-fees").textContent = `累计手续费 $${fmtUsd(pnl.total_fees)}`;
+
+  // Equity chart
+  renderEquityChart(data.equity_curve);
+
+  // Balances
+  const balBody = document.getElementById("balances-body");
+  balBody.innerHTML = data.balances
+    .map((b) => {
+      const stratPos = Number(b.strategy_pos || 0);
+      const usedQty = Number(b.used || 0);
+      let posCell = `<span class="muted-zero">0 <span class="unit">${b.asset}</span></span>`;
+      if (Math.abs(stratPos) > 1e-8) {
+        const dir = stratPos > 0 ? "多" : "空";
+        const cls = stratPos > 0 ? "up" : "down";
+        posCell = `<span class="${cls}">${dir} ${fmtCoinQty(Math.abs(stratPos), b.asset)}</span>`;
+        if (usedQty > 1e-8) {
+          posCell += ` <span class="muted-zero">(冻 ${fmtCoinQty(usedQty, b.asset)})</span>`;
+        }
+      } else if (usedQty > 1e-8) {
+        posCell = `冻 ${fmtCoinQty(usedQty, b.asset)}`;
+      }
+
+      const upnl = Number(b.unrealized_pnl || 0);
+      const upnlCls = Math.abs(upnl) < 1e-6 ? "muted-zero" : upnl > 0 ? "up" : "down";
+      const freeCls = Number(b.free || 0) < 1e-8 ? "muted-zero" : "";
+
+      return `
+      <tr>
+        <td><strong>${b.asset}</strong></td>
+        <td class="num ${freeCls}">${fmtCoinQty(b.free, b.asset)}</td>
+        <td class="num">${posCell}</td>
+        <td class="num">${fmtUsd(b.usd_value)} <span class="unit">USDT</span></td>
+        <td class="num ${upnlCls}">${fmtSigned(upnl)} <span class="unit">USDT</span></td>
+      </tr>`;
+    })
+    .join("");
+
+  // Futures Positions panel (visible in Futures mode)
+  const posPanel = document.getElementById("positions-panel");
+  const posBody = document.getElementById("positions-body");
+  if (conn.market_type === "future") {
+    posPanel.classList.remove("hidden");
+    document.getElementById("positions-meta").textContent =
+      `${conn.exchange_id.toUpperCase()} U本位永续 · 默认 ${conn.leverage}x 杠杆 · 持仓 ${(data.positions || []).length} 个`;
+    if (!data.positions || data.positions.length === 0) {
+      posBody.innerHTML = `<tr><td colspan="8" style="text-align:center;color:#94a3b8;padding:18px 0;">当前合约账户暂无持仓（策略触发多/空信号后将自动建仓）</td></tr>`;
+    } else {
+      posBody.innerHTML = data.positions
+        .map((p) => {
+          const isLong = p.side === "LONG";
+          const pnlCls = p.unrealized_pnl >= 0 ? "up" : "down";
+          const coin = String(p.symbol).split("/")[0];
+          return `
+          <tr>
+            <td><strong>${p.symbol}</strong></td>
+            <td><span class="${isLong ? "side-buy" : "side-sell"}">${isLong ? "做多 LONG" : "做空 SHORT"}</span> <span class="tag">${p.leverage}x</span></td>
+            <td class="num">${fmtCoinQty(p.contracts, coin)}</td>
+            <td class="num">${fmtUsd(p.entry_price)} <span class="unit">USDT</span></td>
+            <td class="num">${fmtUsd(p.mark_price)} <span class="unit">USDT</span></td>
+            <td class="num">${p.liquidation_price > 0 ? `${fmtUsd(p.liquidation_price)} <span class="unit">USDT</span>` : "--"}</td>
+            <td class="num">${fmtUsd(p.margin_usdt)} <span class="unit">USDT</span></td>
+            <td class="num ${pnlCls}">${fmtSigned(p.unrealized_pnl)} <span class="unit">USDT</span></td>
+          </tr>`;
+        })
+        .join("");
+    }
+  } else {
+    posPanel.classList.add("hidden");
+  }
+
+  // Open Orders panel (shown automatically whenever exchange has open orders)
+  const ordPanel = document.getElementById("open-orders-panel");
+  const ordBody = document.getElementById("open-orders-body");
+  const openOrders = data.open_orders || [];
+  if (openOrders.length > 0) {
+    ordPanel.classList.remove("hidden");
+    document.getElementById("open-orders-meta").textContent =
+      `共 ${openOrders.length} 笔交易所未成交挂单（重启自动找回）`;
+    ordBody.innerHTML = openOrders
+      .map((o) => {
+        const coin = String(o.symbol).split("/")[0];
+        const isBuy = o.side === "BUY";
+        return `
+        <tr>
+          <td class="mono">${o.timestamp}</td>
+          <td><strong>${o.symbol}</strong></td>
+          <td><span class="${isBuy ? "side-buy" : "side-sell"}">${o.side}</span> <span class="tag">${o.order_type}</span></td>
+          <td class="num">${fmtUsd(o.price)} <span class="unit">USDT</span></td>
+          <td class="num">${fmtCoinQty(o.amount, coin)} / ${fmtCoinQty(o.remaining, coin)}</td>
+          <td class="num"><span class="tag">${o.status}</span></td>
+          <td class="num"><button class="btn btn-outline btn-sm" onclick="cancelOrder('${o.order_id}', '${o.symbol}')">撤单</button></td>
+        </tr>`;
+      })
+      .join("");
+  } else {
+    ordPanel.classList.add("hidden");
+  }
+
+  // Markets
+  const upCount = data.markets.filter((m) => m.change_24h_pct >= 0).length;
+  document.getElementById("market-breadth").textContent =
+    `${conn.market_source} · 上涨 ${upCount} / 下跌 ${data.markets.length - upCount}`;
+
+  const mktBody = document.getElementById("markets-body");
+  mktBody.innerHTML = data.markets
+    .map((m) => {
+      const cls = m.change_24h_pct >= 0 ? "up" : "down";
+      const sigToneCls =
+        m.tech_tone === "bull" ? "sig-bull" : m.tech_tone === "bear" ? "sig-bear" : "sig-neutral";
+      const whaleToneCls =
+        m.whale_tone === "bull" ? "sig-bull" : m.whale_tone === "bear" ? "sig-bear" : "sig-neutral";
+      return `
+      <tr>
+        <td><strong>${m.symbol}</strong></td>
+        <td class="num">$${m.price.toLocaleString("en-US", { maximumFractionDigits: 4 })}</td>
+        <td class="num ${cls}">${fmtSigned(m.change_24h_pct, "%")}</td>
+        <td class="num">${m.high_24h} / ${m.low_24h}</td>
+        <td class="num">${fmtVolume(m.quote_volume_24h)}</td>
+        <td class="num ${m.funding_rate_pct >= 0 ? "up" : "down"}">${fmtSigned(m.funding_rate_pct, "%")}</td>
+        <td class="num"><span class="sig-pill ${sigToneCls}" title="${m.tech_detail || ""}">${m.tech_signal || "预热中"}</span></td>
+        <td class="num"><span class="sig-pill ${whaleToneCls}" title="${m.whale_detail || ""}">${m.whale_signal || "分析中"}</span></td>
+        <td class="num">${renderSparkline(m.sparkline, m.change_24h_pct >= 0)}</td>
+      </tr>`;
+    })
+    .join("");
+
+  // Strategies (skip re-rendering while user is dragging a slider or typing an amount)
+  const totalAllocPct = data.strategies.reduce((acc, s) => acc + Number(s.allocation_pct || 0), 0);
+  const frozenPct = data.strategies
+    .filter((s) => s.status === "running")
+    .reduce((acc, s) => acc + Number(s.allocation_pct || 0), 0);
+  const frozenUsd = data.strategies
+    .filter((s) => s.status === "running")
+    .reduce((acc, s) => acc + Number(s.allocated_capital || 0), 0);
+  const remainPct = Math.max(0, 100 - totalAllocPct);
+  const availCap = Number(pnl.available_capital || 0);
+  const remainUsd = Number(pnl.remaining_capital || 0);
+  const allocSumEl = document.getElementById("alloc-total-summary");
+  allocSumEl.textContent = `账户可用 USDT: $${fmtUsd(availCap)} · 运行冻结 ${frozenPct.toFixed(0)}% ($${fmtUsd(frozenUsd)}) · 剩余可分配 ${remainPct.toFixed(0)}% ($${fmtUsd(remainUsd)})`;
+  allocSumEl.style.color = remainPct <= 0.1 ? "#f59e0b" : "";
+
+  latestStrategies = data.strategies || [];
+  latestStrategyMaxPct = {};
+  for (const s of latestStrategies) {
+    const otherRunningPct = latestStrategies
+      .filter((x) => x.id !== s.id && x.status === "running")
+      .reduce((acc, x) => acc + Number(x.allocation_pct || 0), 0);
+    latestStrategyMaxPct[s.id] = Math.max(0, Math.min(100, Math.round(100 - otherRunningPct)));
+  }
+
+  if (!isEditingAlloc) {
+    const stratList = document.getElementById("strategies-list");
+    stratList.innerHTML = data.strategies
+      .map((s) => {
+        const running = s.status === "running";
+        const pnlCls = s.pnl >= 0 ? "up" : "down";
+        const pct = Math.min(100, Math.max(0, Number(s.allocation_pct || 0)));
+        const maxPct = latestStrategyMaxPct[s.id] ?? 100;
+        const maxUsd = Math.round(availCap * (maxPct / 100));
+        const cap = Number(s.allocated_capital || 0);
+        const lockAttr = running ? "disabled" : "";
+        const lockTitle = running
+          ? "策略运行中，分配资金已冻结；点击「暂停平仓」后可调整"
+          : `可自由拖动至最高 ${maxPct}%（超出部分自动扣减其他已暂停策略配资）`;
+        const tierBadge =
+          s.tier === "aggressive"
+            ? `<span class="tag-aggressive">🔥 激进追击</span>`
+            : `<span class="tag">稳健</span>`;
+        return `
+      <div class="strategy-item">
+        <div class="strategy-top">
+          <div class="strategy-title">
+            ${tierBadge}
+            <span>${s.name}</span>
+            <span class="status-pill ${running ? "status-running" : "status-paused"}">
+              ${running ? "运行中" : "已暂停"}
+            </span>
+          </div>
+          <button class="btn btn-outline btn-sm" onclick="toggleStrategy('${s.id}')">
+            ${running ? "暂停平仓" : "启动追击"}
+          </button>
+        </div>
+        <div class="strategy-metrics">
+          <span>标的: <strong>${s.symbol}</strong></span>
+          <span>策略净盈亏: <strong class="mono ${pnlCls}">${fmtSigned(s.pnl)} (${fmtSigned(s.pnl_pct, "%")})</strong></span>
+          <span>成交: <strong class="mono">${s.trades_count} 笔</strong></span>
+        </div>
+        <div class="alloc-row ${running ? "alloc-locked" : ""}" title="${lockTitle}">
+          <span class="alloc-label">分配资金</span>
+          ${running ? `<span class="lock-badge">🔒已冻结</span>` : ""}
+          <input
+            type="range"
+            id="alloc-slider-${s.id}"
+            class="alloc-slider"
+            min="0"
+            max="100"
+            step="1"
+            value="${pct.toFixed(0)}"
+            ${lockAttr}
+            onpointerdown="startAllocEdit()"
+            onpointercancel="isEditingAlloc = false;"
+            oninput="onAllocSliderInput('${s.id}', this)"
+            onchange="commitAllocPct('${s.id}', this)"
+          />
+          <span id="alloc-pct-${s.id}" class="alloc-pct mono">${pct.toFixed(0)}%</span>
+          <input
+            type="number"
+            id="alloc-amt-${s.id}"
+            class="alloc-input mono"
+            min="0"
+            max="${maxUsd}"
+            step="100"
+            value="${cap.toFixed(0)}"
+            ${lockAttr}
+            onfocus="startAllocEdit()"
+            onblur="commitAllocAmt('${s.id}', this.value)"
+            onkeydown="if(event.key==='Enter'){this.blur();}"
+          />
+          <span class="unit">USDT</span>
+        </div>
+        <div class="strategy-pos">持仓: ${s.position_summary}</div>
+        <div class="strategy-signal">${s.signal_summary}</div>
+      </div>`;
+      })
+      .join("");
+  }
+
+  // Execution logs
+  latestLogs = data.logs || [];
+  const logsBody = document.getElementById("logs-body");
+  if (latestLogs.length === 0) {
+    logsBody.innerHTML = `<tr><td colspan="7" style="text-align:center;color:#94a3b8;padding:24px 0;">策略正在过滤散户噪音并扫描主力资金流向，满足共振条件后将自动出手...</td></tr>`;
+  } else {
+    logsBody.innerHTML = latestLogs
+      .map((l, idx) => {
+        const baseCoin = String(l.symbol || "").split("/")[0] || "";
+        const hasPnl = l.realized_pnl !== null && l.realized_pnl !== undefined;
+        const pnlHtml = hasPnl
+          ? `<span class="${l.realized_pnl >= 0 ? "up" : "down"}">${fmtSigned(l.realized_pnl)} <span class="unit">USDT</span></span>`
+          : `<span class="muted-zero">开仓</span>`;
+        return `
+      <tr class="log-row" onmouseenter="showLogTooltip(event, ${idx})" onmousemove="moveLogTooltip(event)" onmouseleave="hideLogTooltip()">
+        <td class="mono">${l.timestamp}</td>
+        <td>${l.strategy_name}</td>
+        <td><strong>${l.symbol}</strong> <span class="${l.side === "BUY" ? "side-buy" : "side-sell"}">${l.side}</span></td>
+        <td class="num">${Number(l.price).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 4 })} <span class="unit">USDT</span></td>
+        <td class="num">${fmtCoinQty(l.qty, baseCoin)}</td>
+        <td class="num">${pnlHtml}</td>
+        <td class="num"><span class="tag">${l.status === "FILLED" ? "TESTNET成交" : "实时跟单"}</span></td>
+      </tr>`;
+      })
+      .join("");
+  }
+}
+
+async function fetchSnapshot() {
+  if (isFetching) return;
+  isFetching = true;
+  try {
+    const res = await fetch("/api/snapshot");
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    renderSnapshot(data);
+  } catch (err) {
+    const errBanner = document.getElementById("error-banner");
+    errBanner.textContent = `无法连接本地后端服务: ${err.message}`;
+    errBanner.classList.remove("hidden");
+  } finally {
+    isFetching = false;
+  }
+}
+
+async function toggleStrategy(strategyId) {
+  await fetch(`/api/strategies/${encodeURIComponent(strategyId)}/toggle`, {
+    method: "POST",
+  });
+  await fetchSnapshot();
+}
+
+async function cancelOrder(orderId, symbol) {
+  await fetch(
+    `/api/orders/${encodeURIComponent(orderId)}/cancel?symbol=${encodeURIComponent(symbol)}`,
+    { method: "POST" }
+  );
+  await fetchSnapshot();
+}
+
+window.cancelOrder = cancelOrder;
+
+function startAllocEdit() {
+  isEditingAlloc = true;
+}
+
+function onAllocSliderInput(strategyId, sliderEl) {
+  isEditingAlloc = true;
+  const maxPct = latestStrategyMaxPct[strategyId] ?? 100;
+  let pct = Math.max(0, Number(sliderEl.value) || 0);
+  if (pct > maxPct) {
+    pct = maxPct;
+    sliderEl.value = String(maxPct);
+  }
+  const usd = Math.round(latestAvailableCapital * (pct / 100));
+  const pctEl = document.getElementById(`alloc-pct-${strategyId}`);
+  const amtEl = document.getElementById(`alloc-amt-${strategyId}`);
+  if (pctEl) pctEl.textContent = `${pct.toFixed(0)}%`;
+  if (amtEl) amtEl.value = String(usd);
+
+  // Live preview of proportional reclaim from other paused strategies when total > 100%
+  const otherRunningPct = latestStrategies
+    .filter((x) => x.id !== strategyId && x.status === "running")
+    .reduce((acc, x) => acc + Number(x.allocation_pct || 0), 0);
+  const otherPaused = latestStrategies.filter((x) => x.id !== strategyId && x.status === "paused");
+  const otherPausedTotal = otherPaused.reduce((acc, x) => acc + Number(x.allocation_pct || 0), 0);
+  if (otherPausedTotal > 0 && pct + otherRunningPct + otherPausedTotal > 100) {
+    const budget = Math.max(0, 100 - otherRunningPct - pct);
+    const scale = budget / otherPausedTotal;
+    for (const o of otherPaused) {
+      const previewPct = Math.max(0, Math.round(Number(o.allocation_pct || 0) * scale));
+      const previewUsd = Math.round(latestAvailableCapital * (previewPct / 100));
+      const oSlider = document.getElementById(`alloc-slider-${o.id}`);
+      const oPctEl = document.getElementById(`alloc-pct-${o.id}`);
+      const oAmtEl = document.getElementById(`alloc-amt-${o.id}`);
+      if (oSlider) oSlider.value = String(previewPct);
+      if (oPctEl) oPctEl.textContent = `${previewPct.toFixed(0)}%`;
+      if (oAmtEl) oAmtEl.value = String(previewUsd);
+    }
+  }
+}
+
+async function commitAllocPct(strategyId, sliderEl) {
+  const maxPct = latestStrategyMaxPct[strategyId] ?? 100;
+  const pct = Math.min(maxPct, Math.max(0, Number(sliderEl.value) || 0));
+  sliderEl.value = String(pct);
+  try {
+    await fetch(`/api/strategies/${encodeURIComponent(strategyId)}/allocation`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ allocation_pct: pct }),
+    });
+  } finally {
+    isEditingAlloc = false;
+    await fetchSnapshot();
+  }
+}
+
+async function commitAllocAmt(strategyId, amtVal) {
+  try {
+    await fetch(`/api/strategies/${encodeURIComponent(strategyId)}/allocation`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ allocated_capital: Math.max(0, Number(amtVal) || 0) }),
+    });
+  } finally {
+    isEditingAlloc = false;
+    await fetchSnapshot();
+  }
+}
+
+function showLogTooltip(event, idx) {
+  const l = latestLogs[idx];
+  const tip = document.getElementById("log-tooltip");
+  if (!l || !tip) return;
+
+  const notional = Number(l.notional_usdt || l.price * l.qty || 0);
+  const fee = Number(l.fee || 0);
+  const slipUsd = Number(l.slippage_usdt || 0);
+  const totalFriction = fee + slipUsd;
+  const sigPrice = Number(l.signal_price || l.price || 0);
+  const pnlRow =
+    l.realized_pnl !== null && l.realized_pnl !== undefined
+      ? `<div class="log-tooltip-row">
+           <span class="log-tooltip-key">本笔平仓净盈亏</span>
+           <span class="mono ${l.realized_pnl >= 0 ? "up" : "down"}">${fmtSigned(l.realized_pnl)} USDT</span>
+         </div>`
+      : "";
+
+  tip.innerHTML = `
+    <div class="log-tooltip-title">
+      <span>${l.strategy_name}</span>
+      <span class="${l.side === "BUY" ? "side-buy" : "side-sell"}">${l.symbol} ${l.side}</span>
+    </div>
+    <div class="log-tooltip-row">
+      <span class="log-tooltip-key">订单类型</span>
+      <span class="mono">${l.order_type || "MARKET"}</span>
+    </div>
+    <div class="log-tooltip-row">
+      <span class="log-tooltip-key">成交名义金额</span>
+      <span class="mono">$${fmtUsd(notional)} USDT</span>
+    </div>
+    <div class="log-tooltip-row">
+      <span class="log-tooltip-key">信号价 / 成交价</span>
+      <span class="mono">$${sigPrice.toFixed(4)} / $${Number(l.price).toFixed(4)}</span>
+    </div>
+    <div class="log-tooltip-row">
+      <span class="log-tooltip-key">手续费 (${Number(l.fee_rate_pct || 0).toFixed(3)}%)</span>
+      <span class="mono down">-$${fee.toFixed(4)} USDT</span>
+    </div>
+    <div class="log-tooltip-row">
+      <span class="log-tooltip-key">滑点损耗 (${Number(l.slippage_bps || 0).toFixed(1)} bp)</span>
+      <span class="mono down">-$${slipUsd.toFixed(4)} USDT</span>
+    </div>
+    <div class="log-tooltip-row">
+      <span class="log-tooltip-key">合计摩擦成本</span>
+      <span class="mono down">-$${totalFriction.toFixed(4)} USDT</span>
+    </div>
+    ${pnlRow}
+  `;
+  tip.classList.remove("hidden");
+  moveLogTooltip(event);
+}
+
+function moveLogTooltip(event) {
+  const tip = document.getElementById("log-tooltip");
+  if (!tip || tip.classList.contains("hidden")) return;
+  const pad = 14;
+  let left = event.clientX + pad;
+  let top = event.clientY + pad;
+  if (left + 310 > window.innerWidth) left = Math.max(8, event.clientX - 305);
+  if (top + 220 > window.innerHeight) top = Math.max(8, event.clientY - 210);
+  tip.style.left = `${left}px`;
+  tip.style.top = `${top}px`;
+}
+
+function hideLogTooltip() {
+  const tip = document.getElementById("log-tooltip");
+  if (tip) tip.classList.add("hidden");
+}
+
+window.toggleStrategy = toggleStrategy;
+window.startAllocEdit = startAllocEdit;
+window.onAllocSliderInput = onAllocSliderInput;
+window.commitAllocPct = commitAllocPct;
+window.commitAllocAmt = commitAllocAmt;
+window.showLogTooltip = showLogTooltip;
+window.moveLogTooltip = moveLogTooltip;
+window.hideLogTooltip = hideLogTooltip;
+
+document.getElementById("btn-toggle-api").addEventListener("click", () => {
+  const panel = document.getElementById("api-panel");
+  const hidden = panel.classList.toggle("hidden");
+  document.getElementById("btn-toggle-api").textContent = hidden ? "API 配置" : "收起配置";
+});
+
+document.getElementById("btn-refresh").addEventListener("click", () => {
+  fetchSnapshot();
+});
+
+document.getElementById("btn-start-all").addEventListener("click", async () => {
+  await fetch("/api/strategies/all/start", { method: "POST" });
+  await fetchSnapshot();
+});
+
+document.getElementById("btn-start-agg").addEventListener("click", async () => {
+  await fetch("/api/strategies/aggressive/start", { method: "POST" });
+  await fetchSnapshot();
+});
+
+document.getElementById("btn-stop-all").addEventListener("click", async () => {
+  await fetch("/api/strategies/all/stop", { method: "POST" });
+  await fetchSnapshot();
+});
+
+document.getElementById("btn-reset-all").addEventListener("click", async () => {
+  const btn = document.getElementById("btn-reset-all");
+  btn.disabled = true;
+  btn.textContent = "清零中...";
+  try {
+    await fetch("/api/reset", { method: "POST" });
+    await fetchSnapshot();
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "全平清零";
+  }
+});
+
+document.getElementById("btn-testnet-order").addEventListener("click", async () => {
+  await fetch("/api/execution/testnet-order/toggle", { method: "POST" });
+  await fetchSnapshot();
+});
+
+document.getElementById("api-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const btn = document.getElementById("btn-connect");
+  btn.disabled = true;
+  btn.textContent = "连接中...";
+  try {
+    const payload = {
+      exchange_id: document.getElementById("exchange-id").value,
+      market_type: document.getElementById("market-type").value,
+      leverage: Number(document.getElementById("leverage").value) || 3,
+      api_key: document.getElementById("api-key").value,
+      api_secret: document.getElementById("api-secret").value,
+      passphrase: document.getElementById("passphrase").value,
+      proxy: document.getElementById("proxy").value || null,
+      sandbox: document.getElementById("sandbox").checked,
+      remember: document.getElementById("remember").checked,
+    };
+    await fetch("/api/connect", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    await fetchSnapshot();
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "连接交易所";
+  }
+});
+
+document.getElementById("btn-disconnect").addEventListener("click", async () => {
+  await fetch("/api/disconnect", { method: "POST" });
+  document.getElementById("api-key").value = "";
+  document.getElementById("api-secret").value = "";
+  document.getElementById("passphrase").value = "";
+  await fetchSnapshot();
+});
+
+fetchSnapshot();
+pollTimer = setInterval(fetchSnapshot, POLL_INTERVAL_MS);

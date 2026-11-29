@@ -1,0 +1,21 @@
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Secrets & local config
+.env
+.env.*
+!.env.example
+
+# Cached market data & generated plots
+data/raw/
+outputs/
+*.parquet
+*.png

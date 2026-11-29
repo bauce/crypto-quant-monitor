@@ -1,0 +1,713 @@
+"""Tests for the local FastAPI quant monitoring dashboard and live strategy engine."""
+
+from __future__ import annotations
+
+import base64
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from quant.web.live_engine import WhaleSignal, compute_tech_indicators
+from quant.web.server import create_app
+from quant.web.state import DEFAULT_SYMBOLS, ConnectRequest, DashboardState
+
+
+def _demo_state() -> DashboardState:
+    return DashboardState(
+        seed=1,
+        enable_public_market_fetch=False,
+        credentials_path=None,
+        runtime_state_path=None,
+        auto_load_saved=False,
+    )
+
+
+def test_index_serves_html() -> None:
+    client = TestClient(create_app(_demo_state()))
+    resp = client.get("/")
+    assert resp.status_code == 200
+    assert "Quant Local Monitor" in resp.text
+    assert 'id="api-panel" class="card api-card hidden"' in resp.text
+    assert 'id="btn-start-all"' in resp.text
+
+
+def test_snapshot_returns_demo_pnl_markets_and_strategies() -> None:
+    client = TestClient(create_app(_demo_state()))
+    resp = client.get("/api/snapshot")
+    assert resp.status_code == 200
+    data = resp.json()
+
+    assert data["connection"]["mode"] == "demo"
+    assert data["pnl"]["total_equity"] > 0
+    assert "strategy_pnl" in data["pnl"]
+    assert len(data["equity_curve"]) >= 40
+    assert len(data["markets"]) == 8
+    assert len(data["strategies"]) == 10
+    assert isinstance(data["logs"], list)
+
+
+def test_connect_without_keys_stays_in_demo_with_error() -> None:
+    client = TestClient(create_app(_demo_state()))
+    resp = client.post(
+        "/api/connect",
+        json={"exchange_id": "binance", "api_key": "", "api_secret": "", "sandbox": True},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["mode"] == "demo"
+    assert body["connected"] is False
+    assert body["last_error"] is not None
+
+
+def test_toggle_and_bulk_aggressive_controls() -> None:
+    client = TestClient(create_app(_demo_state()))
+    # grid-eth starts paused under noise-filtered defaults -> toggle to running, then back to paused
+    r1 = client.post("/api/strategies/grid-eth/toggle")
+    assert r1.status_code == 200
+    assert r1.json()["status"] == "running"
+
+    r2 = client.post("/api/strategies/grid-eth/toggle")
+    assert r2.status_code == 200
+    assert r2.json()["status"] == "paused"
+
+    r_stop = client.post("/api/strategies/aggressive/stop")
+    assert r_stop.status_code == 200
+    agg_stopped = [s for s in r_stop.json() if s["tier"] == "aggressive"]
+    assert all(s["status"] == "paused" for s in agg_stopped)
+
+    r_start = client.post("/api/strategies/aggressive/start")
+    assert r_start.status_code == 200
+    agg_started = [s for s in r_start.json() if s["tier"] == "aggressive"]
+    assert all(s["status"] == "running" for s in agg_started)
+
+    r_all_start = client.post("/api/strategies/all/start")
+    assert r_all_start.status_code == 200
+    assert all(s["status"] == "running" for s in r_all_start.json())
+
+    r_all_stop = client.post("/api/strategies/all/stop")
+    assert r_all_stop.status_code == 200
+    assert all(s["status"] == "paused" for s in r_all_stop.json())
+
+    r_order = client.post("/api/execution/testnet-order/toggle")
+    assert r_order.status_code == 200
+    assert r_order.json()["testnet_auto_order"] is False
+
+    r_missing = client.post("/api/strategies/nonexistent/toggle")
+    assert r_missing.status_code == 404
+
+
+def test_live_engine_tracks_market_surge_and_opens_positions() -> None:
+    state = _demo_state()
+    base = {sym: 100.0 for sym in DEFAULT_SYMBOLS}
+    chgs = {sym: 1.0 for sym in DEFAULT_SYMBOLS}
+    # Enable breakout-sol explicitly for this unit test
+    state._engine.toggle_strategy("breakout-sol", base)
+    for _ in range(8):
+        state._engine.on_market_tick(base, chgs)
+
+    # Simulate an aggressive +2.5% surge in SOL/USDT
+    surged = dict(base)
+    surged["SOL/USDT"] = 102.5
+    chgs["SOL/USDT"] = 6.5
+    state._engine.on_market_tick(surged, chgs)
+
+    # Move SOL higher to +4.0% so open long positions register positive MTM PnL
+    surged["SOL/USDT"] = 104.0
+    state._engine.on_market_tick(surged, chgs)
+
+    assert len(state._engine.logs) >= 1
+    assert state._engine.total_strategy_pnl > 0.0
+
+
+def test_disconnect_clears_credentials() -> None:
+    client = TestClient(create_app(_demo_state()))
+    resp = client.post("/api/disconnect")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["mode"] == "demo"
+    assert body["masked_api_key"] == ""
+
+
+def test_live_mode_starts_pnl_from_zero_and_does_not_leak_demo_history() -> None:
+    class _FakeExchange:
+        def fetch_tickers(self, symbols: list[str]) -> dict[str, dict[str, float]]:
+            return {
+                sym: {"last": 100.0, "percentage": 0.0, "high": 105.0, "low": 95.0}
+                for sym in symbols
+            }
+
+        def fetch_balance(self) -> dict[str, dict[str, float]]:
+            return {
+                "total": {"USDT": 10000.0, "BTC": 1.0, "LTC": 2.0},
+                "free": {"USDT": 10000.0, "BTC": 1.0, "LTC": 2.0},
+                "used": {"USDT": 0.0, "BTC": 0.0, "LTC": 0.0},
+            }
+
+        def fetch_my_trades(self, symbol: str, limit: int = 8) -> list[dict[str, object]]:
+            return []
+
+    state = _demo_state()
+    state._mode = "live"
+    state._sandbox = False
+    state._exchange = _FakeExchange()  # type: ignore[assignment]
+    state._live_equity_history.clear()
+    state._live_account_fees = 0.0
+    state._live_account_logs.clear()
+    state._engine.reset(clear_ticks=True)
+    state._engine.set_all_aggressive(False, {})
+
+    snap = state.get_snapshot()
+    # USDT (10000) + BTC (1 * 100) + LTC (2 * 100) = 10300
+    assert snap.pnl.total_equity == 10300.0
+    assert snap.pnl.daily_pnl == 0.0
+    assert snap.pnl.daily_pnl_pct == 0.0
+    assert snap.pnl.strategy_pnl == 0.0
+
+
+def test_save_and_delete_credentials_file(tmp_path: Path) -> None:
+    cred_file = tmp_path / ".env.api.json"
+    state = DashboardState(
+        seed=1,
+        enable_public_market_fetch=False,
+        credentials_path=cred_file,
+        runtime_state_path=None,
+        auto_load_saved=False,
+    )
+    req = ConnectRequest(
+        exchange_id="binance",
+        api_key="test_key_12345678",
+        api_secret="test_secret_abcdef",
+        sandbox=True,
+        remember=True,
+    )
+    state._save_credentials(req)
+    assert cred_file.exists()
+    assert state._saved_locally is True
+
+    status = state.disconnect()
+    assert not cred_file.exists()
+    assert status.saved_locally is False
+
+
+def test_futures_mode_fetches_positions_and_reports_leverage() -> None:
+    class _FakeFuturesExchange:
+        def fetch_tickers(self, symbols: list[str]) -> dict[str, dict[str, float]]:
+            return {
+                sym: {"last": 60000.0, "percentage": 2.0, "high": 61000.0, "low": 59000.0}
+                for sym in symbols
+            }
+
+        def fetch_balance(self) -> dict[str, dict[str, float]]:
+            return {
+                "total": {"USDT": 15000.0},
+                "free": {"USDT": 12000.0},
+                "used": {"USDT": 3000.0},
+            }
+
+        def fetch_positions(self) -> list[dict[str, object]]:
+            return [
+                {
+                    "symbol": "BTC/USDT:USDT",
+                    "side": "short",
+                    "contracts": 0.15,
+                    "entryPrice": 60500.0,
+                    "markPrice": 60000.0,
+                    "liquidationPrice": 78000.0,
+                    "leverage": 5,
+                    "unrealizedPnl": 75.0,
+                    "initialMargin": 1815.0,
+                }
+            ]
+
+        def fetch_my_trades(self, symbol: str, limit: int = 8) -> list[dict[str, object]]:
+            return []
+
+    state = _demo_state()
+    state._mode = "live"
+    state._market_type = "future"
+    state._leverage = 5
+    state._sandbox = False
+    state._exchange = _FakeFuturesExchange()  # type: ignore[assignment]
+    state._engine.market_type = "future"
+    state._engine.leverage = 5
+    state._engine.set_all_strategies(False, {})
+
+    snap = state.get_snapshot()
+    assert snap.connection.market_type == "future"
+    assert snap.connection.leverage == 5
+    assert len(snap.positions) == 1
+    pos = snap.positions[0]
+    assert pos.symbol == "BTC/USDT"
+    assert pos.side == "SHORT"
+    assert pos.unrealized_pnl == 75.0
+    assert pos.leverage == 5
+
+
+def test_strategy_allocation_slider_and_amount() -> None:
+    state = _demo_state()
+    client = TestClient(create_app(state))
+    avail = state.current_available_capital()
+
+    # Running strategy (whale-flow-pro) is frozen and MUST reject allocation edits with HTTP 409
+    r_locked = client.post(
+        "/api/strategies/whale-flow-pro/allocation", json={"allocation_pct": 30.0}
+    )
+    assert r_locked.status_code == 409
+
+    # Pause whale-flow-pro (futures-pro-v4 stays running at 50%; other paused sum to 20%)
+    assert client.post("/api/strategies/whale-flow-pro/toggle").status_code == 200
+    r_rebal = client.post(
+        "/api/strategies/whale-flow-pro/allocation", json={"allocation_pct": 50.0}
+    )
+    assert r_rebal.status_code == 200
+    body_r = r_rebal.json()
+    assert body_r["allocation_pct"] == 50.0
+    assert abs(body_r["allocated_capital"] - round(avail * 0.50, 2)) < 0.02
+
+    # Verify other paused strategies auto-reclaimed to 0% while running futures-pro-v4 stayed 50%
+    snap = client.get("/api/snapshot").json()
+    by_id = {s["id"]: s for s in snap["strategies"]}
+    assert by_id["futures-pro-v4"]["allocation_pct"] == 50.0
+    other_paused_sum = sum(
+        s["allocation_pct"]
+        for s in snap["strategies"]
+        if s["id"] != "whale-flow-pro" and s["status"] == "paused"
+    )
+    assert other_paused_sum == 0.0
+    assert sum(s["allocation_pct"] for s in snap["strategies"]) <= 100.0
+
+    # Pushing past 100% - running(50%) clamps cleanly to 50.0%
+    r_clamp = client.post(
+        "/api/strategies/whale-flow-pro/allocation", json={"allocation_pct": 80.0}
+    )
+    assert r_clamp.status_code == 200
+    assert r_clamp.json()["allocation_pct"] == 50.0
+
+    # Reduce whale-flow-pro to 10%, then allocate explicit USDT amount to paused breakout-sol
+    client.post("/api/strategies/whale-flow-pro/allocation", json={"allocation_pct": 10.0})
+    r2 = client.post("/api/strategies/breakout-sol/allocation", json={"allocated_capital": 1000.0})
+    assert r2.status_code == 200
+    body2 = r2.json()
+    assert body2["allocated_capital"] == 1000.0
+    assert body2["allocation_pct"] > 0.0
+
+
+def test_compute_tech_indicators_detects_bull_and_bear_states() -> None:
+    uptrend = [100.0 + i * 1.2 for i in range(40)]
+    ind_up = compute_tech_indicators(uptrend)
+    assert ind_up.signal_tone == "bull"
+    assert ind_up.ema_fast > ind_up.ema_slow
+
+    downtrend = [200.0 - i * 1.2 for i in range(40)]
+    ind_dn = compute_tech_indicators(downtrend)
+    assert ind_dn.signal_tone == "bear"
+    assert ind_dn.ema_fast < ind_dn.ema_slow
+
+
+def test_futures_pro_live_engine_rebalances_and_closes_multi_coin_legs() -> None:
+    state = _demo_state()
+    prices = {sym: 100.0 for sym in DEFAULT_SYMBOLS}
+    chgs = {sym: 0.5 for sym in DEFAULT_SYMBOLS}
+
+    # Pause other strategies so only futures-pro-v4 trades
+    for s in state._engine.strategies:
+        if s.id != "futures-pro-v4":
+            s.status = "paused"
+
+    targets = {"BTC/USDT": -0.40, "ARB/USDT": 0.35}
+    state._engine.on_market_tick(prices, chgs, futures_pro_targets=targets)
+
+    pro = next(s for s in state._engine.strategies if s.id == "futures-pro-v4")
+    assert set(pro.pro_legs.keys()) == {"BTC/USDT", "ARB/USDT"}
+    assert pro.trades_count == 2
+    assert len(state._engine.logs) == 2
+
+    # Move BTC down -5% (profitable short) and ARB up +10% (profitable long)
+    moved = dict(prices)
+    moved["BTC/USDT"] = 95.0
+    moved["ARB/USDT"] = 110.0
+    state._engine.on_market_tick(moved, chgs, futures_pro_targets=targets)
+    assert pro.unrealized_pnl > 0.0
+
+    # Verify overlay into balances table
+    overlaid = state._overlay_strategy_positions([], moved)
+    coins = {b.asset: b for b in overlaid}
+    assert coins["BTC"].strategy_pos < 0.0
+    assert coins["ARB"].strategy_pos > 0.0
+    assert coins["BTC"].unrealized_pnl > 0.0
+    assert coins["ARB"].unrealized_pnl > 0.0
+
+    # Toggling futures-pro-v4 off cleanly closes all legs
+    updated = state._engine.toggle_strategy("futures-pro-v4", moved)
+    assert updated is not None
+    assert updated.status == "paused"
+    assert len(updated.pro_legs) == 0
+    assert updated.realized_pnl > 0.0
+
+
+def test_runtime_state_persists_and_recovers_across_restart(tmp_path: Path) -> None:
+    runtime_file = tmp_path / ".env.runtime_state.json"
+    s1 = DashboardState(
+        seed=1,
+        enable_public_market_fetch=False,
+        credentials_path=None,
+        runtime_state_path=runtime_file,
+        auto_load_saved=False,
+    )
+    client1 = TestClient(create_app(s1))
+    # Enable grid-eth and update leader-rotation allocation (auto-reclaimed from paused strategies)
+    assert client1.post("/api/strategies/grid-eth/toggle").status_code == 200
+    assert client1.post(
+        "/api/strategies/leader-rotation/allocation", json={"allocation_pct": 15.0}
+    ).status_code == 200
+
+    prices = {sym: 100.0 for sym in DEFAULT_SYMBOLS}
+    chgs = {sym: 0.5 for sym in DEFAULT_SYMBOLS}
+    s1._engine.on_market_tick(prices, chgs, futures_pro_targets={"BTC/USDT": 0.4})
+    s1._save_runtime_state()
+    assert runtime_file.exists()
+
+    # Simulate backend restart with a brand-new DashboardState loading from runtime_file
+    s2 = DashboardState(
+        seed=1,
+        enable_public_market_fetch=False,
+        credentials_path=None,
+        runtime_state_path=runtime_file,
+        auto_load_saved=True,
+    )
+    assert s2._runtime_restored is True
+    by_id = {st.id: st for st in s2._engine.strategies}
+    assert by_id["grid-eth"].status == "running"
+    assert by_id["leader-rotation"].allocation_pct == 15.0
+    assert "BTC/USDT" in by_id["futures-pro-v4"].pro_legs
+    assert len(s2._engine.logs) >= 1
+
+
+def test_live_mode_recovers_open_orders_and_supports_cancel() -> None:
+    class _FakeOrderExchange:
+        def __init__(self) -> None:
+            self.orders = [
+                {
+                    "id": "ord-101",
+                    "symbol": "BTC/USDT:USDT",
+                    "side": "buy",
+                    "type": "limit",
+                    "price": 58000.0,
+                    "amount": 0.05,
+                    "filled": 0.0,
+                    "remaining": 0.05,
+                    "status": "open",
+                    "timestamp": 1_700_000_000_000,
+                }
+            ]
+
+        def fetch_tickers(self, symbols: list[str]) -> dict[str, dict[str, float]]:
+            return {
+                sym: {"last": 60000.0, "percentage": 1.0, "high": 61000.0, "low": 59000.0}
+                for sym in symbols
+            }
+
+        def fetch_balance(self) -> dict[str, dict[str, float]]:
+            return {"total": {"USDT": 10000.0}, "free": {"USDT": 9000.0}, "used": {"USDT": 1000.0}}
+
+        def fetch_positions(self) -> list[dict[str, object]]:
+            return []
+
+        def fetch_my_trades(self, symbol: str, limit: int = 25) -> list[dict[str, object]]:
+            return []
+
+        def fetch_open_orders(self, symbol: str | None = None) -> list[dict[str, object]]:
+            return list(self.orders)
+
+        def cancel_order(self, order_id: str, symbol: str) -> dict[str, object]:
+            self.orders = [o for o in self.orders if o["id"] != order_id]
+            return {"id": order_id, "status": "canceled"}
+
+    state = _demo_state()
+    state._mode = "live"
+    state._exchange_id = "okx"
+    state._market_type = "future"
+    state._sandbox = False
+    state._exchange = _FakeOrderExchange()  # type: ignore[assignment]
+    state._engine.set_all_strategies(False, {})
+
+    snap = state.get_snapshot()
+    assert len(snap.open_orders) == 1
+    assert snap.open_orders[0].order_id == "ord-101"
+    assert snap.open_orders[0].symbol == "BTC/USDT"
+
+    client = TestClient(create_app(state))
+    r_cancel = client.post("/api/orders/ord-101/cancel?symbol=BTC/USDT")
+    assert r_cancel.status_code == 200
+    assert len(state._live_open_orders) == 0
+
+
+def test_whale_flow_strategy_follows_smart_money_and_filters_noise() -> None:
+    state = _demo_state()
+    state._engine.market_type = "future"
+    state._engine.leverage = 3
+    prices = {sym: 100.0 for sym in DEFAULT_SYMBOLS}
+    chgs = {sym: 1.0 for sym in DEFAULT_SYMBOLS}
+    # Pause futures-pro-v4 so only whale-flow-pro trades
+    state._engine.toggle_strategy("futures-pro-v4", prices)
+
+    # Seed an uptrend on SOL/USDT so EMA7 > EMA25 trend filter is aligned bullishly
+    for i in range(15):
+        p_tick = dict(prices)
+        p_tick["SOL/USDT"] = 100.0 + i * 0.2
+        state._engine.on_market_tick(p_tick, chgs)
+    prices["SOL/USDT"] = 103.0
+
+    # 1. Low-confidence signal (65/100, weak OI & volume) -> stays flat ("不准就不行动")
+    low_conf = {
+        "SOL/USDT": WhaleSignal(
+            symbol="SOL/USDT",
+            obi=0.15,
+            taker_buy_ratio=0.54,
+            whale_net_usd=180_000.0,
+            label="🐟 观望(65分)",
+            tone="bull",
+            detail="low confidence",
+            streak=2,
+            confidence=65,
+            oi_chg_pct=0.02,
+            vol_ratio=1.1,
+            ret_15m_pct=0.05,
+        )
+    }
+    state._engine.on_market_tick(prices, chgs, whale_signals=low_conf)
+    whale_strat = next(s for s in state._engine.strategies if s.id == "whale-flow-pro")
+    assert whale_strat.pos_side == 0
+
+    # 2. Single-scan high-confidence spike (streak=1 < 2) -> waits for confirmation
+    single_spike = {
+        "SOL/USDT": WhaleSignal(
+            symbol="SOL/USDT",
+            obi=0.32,
+            taker_buy_ratio=0.64,
+            whale_net_usd=650_000.0,
+            label="👀 疑似主力(90分·观望)",
+            tone="bull",
+            detail="single scan",
+            streak=1,
+            confidence=90,
+            oi_chg_pct=0.25,
+            vol_ratio=2.2,
+            ret_15m_pct=0.45,
+        )
+    }
+    state._engine.on_market_tick(prices, chgs, whale_signals=single_spike)
+    assert whale_strat.pos_side == 0
+
+    # 3. Confirmed 5-pillar institutional accumulation -> enters LONG at 1x with 2.5bp slippage
+    accum = {
+        "SOL/USDT": WhaleSignal(
+            symbol="SOL/USDT",
+            obi=0.35,
+            taker_buy_ratio=0.66,
+            whale_net_usd=650_000.0,
+            label="🐳 主力确认吸筹(92分)",
+            tone="bull",
+            detail="confirmed 5-pillar bull",
+            streak=2,
+            confidence=92,
+            oi_chg_pct=0.25,
+            vol_ratio=2.2,
+            ret_15m_pct=0.45,
+            top_ls_delta=0.02,
+        )
+    }
+    state._engine.on_market_tick(prices, chgs, whale_signals=accum)
+    assert whale_strat.pos_side == 1
+    assert whale_strat.pos_symbol == "SOL/USDT"
+    last_log = state._engine.logs[0]
+    assert last_log.slippage_bps == 2.5
+    assert abs(last_log.notional_usdt - whale_strat.allocated_capital * 0.95) < 5.0
+
+    # 4. Immediate reverse signal right after entry -> blocked by 900s minimum hold time
+    flip = {
+        "SOL/USDT": WhaleSignal(
+            symbol="SOL/USDT",
+            obi=-0.30,
+            taker_buy_ratio=0.35,
+            whale_net_usd=-600_000.0,
+            label="🩸 主力确认砸盘(90分)",
+            tone="bear",
+            detail="flip",
+            streak=2,
+            confidence=90,
+            oi_chg_pct=0.20,
+            vol_ratio=2.0,
+            ret_15m_pct=-0.40,
+        )
+    }
+    state._engine.on_market_tick(prices, chgs, whale_signals=flip)
+    assert whale_strat.pos_side == 1
+
+    # 5. Hard stop-loss (-1.2%) still exits immediately to protect capital
+    stop_prices = dict(prices)
+    stop_prices["SOL/USDT"] = whale_strat.entry_price * 0.988
+    state._engine.on_market_tick(stop_prices, chgs, whale_signals=flip)
+    assert whale_strat.pos_side == 0
+
+
+def test_futures_pro_allows_small_initial_entry_weights_with_rebalance_hysteresis() -> None:
+    state = _demo_state()
+    prices = {sym: 100.0 for sym in DEFAULT_SYMBOLS}
+    chgs = {sym: 0.0 for sym in DEFAULT_SYMBOLS}
+    for s in state._engine.strategies:
+        if s.id != "futures-pro-v4":
+            s.status = "paused"
+
+    # Initial -0.07x weight (>= 0.05 threshold, < 0.08 hysteresis) must still enter
+    state._engine.on_market_tick(prices, chgs, futures_pro_targets={"BTC/USDT": -0.07})
+    pro = next(s for s in state._engine.strategies if s.id == "futures-pro-v4")
+    assert "BTC/USDT" in pro.pro_legs
+    assert pro.trades_count == 1
+    assert state._engine.logs[0].slippage_bps == 2.5
+
+    # Minor delta (-0.07x -> -0.10x = 3% < 8% hysteresis) stays suppressed
+    pro.last_trade_mono = 0.0
+    state._engine.on_market_tick(prices, chgs, futures_pro_targets={"BTC/USDT": -0.10})
+    assert pro.trades_count == 1
+
+
+def test_sync_capital_pool_resyncs_flat_running_but_freezes_active_positions() -> None:
+    state = _demo_state()
+    prices = {sym: 100.0 for sym in DEFAULT_SYMBOLS}
+    chgs = {sym: 0.0 for sym in DEFAULT_SYMBOLS}
+    # Pause whale-flow-pro, keep futures-pro-v4 running with no position first
+    state._engine.toggle_strategy("whale-flow-pro", prices)
+    state._engine.sync_capital_pool(4000.0)
+
+    pro = next(s for s in state._engine.strategies if s.id == "futures-pro-v4")
+    expected_cap = round(4000.0 * (pro.allocation_pct / 100.0), 2)
+    assert pro.allocated_capital == expected_cap
+
+    # Open a leg on futures-pro-v4 -> capital is now frozen against available balance changes
+    state._engine.on_market_tick(prices, chgs, futures_pro_targets={"BTC/USDT": 0.40})
+    assert bool(pro.pro_legs)
+    state._engine.sync_capital_pool(2000.0)
+    assert pro.allocated_capital == expected_cap
+
+
+def test_close_all_and_reset_closes_sandbox_positions_and_zeros_metrics() -> None:
+    class _FakeResetExchange:
+        def __init__(self) -> None:
+            self.closed_calls: list[tuple[str, str, str, float, dict[str, object] | None]] = []
+            self.positions_open = True
+
+        def fetch_tickers(self, symbols: list[str]) -> dict[str, dict[str, float]]:
+            return {
+                sym: {"last": 60000.0, "percentage": 0.0, "high": 61000.0, "low": 59000.0}
+                for sym in symbols
+            }
+
+        def fetch_balance(self) -> dict[str, dict[str, float]]:
+            return {"total": {"USDT": 10000.0}, "free": {"USDT": 9500.0}, "used": {"USDT": 500.0}}
+
+        def fetch_open_orders(self, symbol: str | None = None) -> list[dict[str, object]]:
+            return []
+
+        def fetch_positions(self) -> list[dict[str, object]]:
+            if not self.positions_open:
+                return []
+            return [
+                {
+                    "symbol": "BTC/USDT:USDT",
+                    "side": "short",
+                    "contracts": 0.25,
+                    "entryPrice": 60000.0,
+                    "markPrice": 60100.0,
+                    "liquidationPrice": 80000.0,
+                    "leverage": 3,
+                    "unrealizedPnl": -25.0,
+                    "initialMargin": 500.0,
+                }
+            ]
+
+        def create_order(
+            self,
+            symbol: str,
+            order_type: str,
+            side: str,
+            amount: float,
+            price: float | None = None,
+            params: dict[str, object] | None = None,
+        ) -> dict[str, object]:
+            self.closed_calls.append((symbol, order_type, side, amount, params))
+            self.positions_open = False
+            return {"id": "close-1", "status": "closed"}
+
+        def fetch_my_trades(self, symbol: str, limit: int = 25) -> list[dict[str, object]]:
+            if symbol != "BTC/USDT":
+                return []
+            return [
+                {
+                    "timestamp": 1_700_000_000_000,
+                    "side": "sell",
+                    "price": 60000.0,
+                    "amount": 0.25,
+                    "cost": 15000.0,
+                    "fee": {"cost": 7.5},
+                    "type": "market",
+                }
+            ]
+
+    state = _demo_state()
+    ex = _FakeResetExchange()
+    state._mode = "live"
+    state._market_type = "future"
+    state._sandbox = True
+    state._exchange = ex  # type: ignore[assignment]
+
+    # Seed non-zero pre-reset losses and fees
+    pro = next(s for s in state._engine.strategies if s.id == "futures-pro-v4")
+    pro.realized_pnl = -42.0
+    pro.fees_paid = 15.0
+    pro.trades_count = 6
+
+    client = TestClient(create_app(state))
+    resp = client.post("/api/reset")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["closed_positions"] == ["BTC/USDT"]
+    assert len(ex.closed_calls) == 1
+    assert ex.closed_calls[0][2] == "buy"
+    assert ex.closed_calls[0][4] == {"reduceOnly": True}
+
+    # Verify metrics & logs are zeroed and pre-reset exchange trades are filtered out
+    state._last_trades_fetch_ts = 0.0
+    snap = client.get("/api/snapshot").json()
+    assert snap["pnl"]["strategy_pnl"] == 0.0
+    assert snap["pnl"]["total_fees"] == 0.0
+    assert snap["logs"] == []
+    assert snap["positions"] == []
+
+
+def test_health_and_optional_dashboard_basic_auth(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = TestClient(create_app(_demo_state()))
+    assert client.get("/health").json() == {"status": "ok"}
+
+    monkeypatch.setenv("DASHBOARD_USER", "admin")
+    monkeypatch.setenv("DASHBOARD_PASSWORD", "secret123")
+
+    # /health stays exempt for cloud liveness probes
+    assert client.get("/health").status_code == 200
+    assert client.get("/").status_code == 401
+    assert client.get("/api/snapshot").status_code == 401
+
+    bad_tok = base64.b64encode(b"admin:wrong").decode("ascii")
+    assert (
+        client.get("/api/snapshot", headers={"Authorization": f"Basic {bad_tok}"}).status_code
+        == 401
+    )
+
+    good_tok = base64.b64encode(b"admin:secret123").decode("ascii")
+    assert client.get("/", headers={"Authorization": f"Basic {good_tok}"}).status_code == 200
+    assert (
+        client.get("/api/snapshot", headers={"Authorization": f"Basic {good_tok}"}).status_code
+        == 200
+    )

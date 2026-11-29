@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Quant Monitor · 本地量化交易监控台</title>
+  <link rel="stylesheet" href="/static/styles.css?v=7" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-dot"></div>
+        <div>
+          <h1>Quant Local Monitor</h1>
+          <span class="subtitle">Crypto 实时大盘追击 · 动量轮动 / 秒级突破 / 动态网格</span>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <span id="mode-badge" class="badge badge-demo">演示模式</span>
+        <span id="updated-at" class="meta-text">更新于 --:--:--</span>
+        <button id="btn-toggle-api" class="btn btn-outline">API 配置</button>
+        <button id="btn-refresh" class="btn btn-primary">立即刷新</button>
+      </div>
+    </header>
+
+    <!-- Error / Notice Banner -->
+    <div id="error-banner" class="alert-banner hidden"></div>
+
+    <!-- API Configuration Panel (Hidden by default) -->
+    <section id="api-panel" class="card api-card hidden">
+      <div class="card-header">
+        <div>
+          <h2>交易所 API 连接配置</h2>
+          <p class="hint">勾选「记住配置」后会以 <code>0600</code> 权限保存至本机 <code>.env.api.json</code>（已加入 .gitignore），重启服务自动重连。模拟盘支持真实 API 下单；实盘连接自动锁定只读安全保护。</p>
+        </div>
+        <span id="masked-key-display" class="meta-text"></span>
+      </div>
+
+      <form id="api-form" class="api-grid">
+        <label class="field">
+          <span>交易所</span>
+          <select id="exchange-id">
+            <option value="binance">Binance</option>
+            <option value="okx">OKX</option>
+            <option value="bybit">Bybit</option>
+          </select>
+        </label>
+
+        <label class="field">
+          <span>账户类型</span>
+          <select id="market-type">
+            <option value="spot">现货 (Spot)</option>
+            <option value="future">U本位永续合约 (Futures)</option>
+          </select>
+        </label>
+
+        <label class="field">
+          <span>合约杠杆（仅合约生效）</span>
+          <input id="leverage" type="number" min="1" max="20" value="3" />
+        </label>
+
+        <label class="field">
+          <span>API Key</span>
+          <input id="api-key" type="password" placeholder="输入交易所 API Key" autocomplete="off" />
+        </label>
+
+        <label class="field">
+          <span>API Secret</span>
+          <input id="api-secret" type="password" placeholder="输入交易所 API Secret" autocomplete="off" />
+        </label>
+
+        <label class="field">
+          <span>Passphrase（OKX 必填）</span>
+          <input id="passphrase" type="password" placeholder="可选" autocomplete="off" />
+        </label>
+
+        <label class="field">
+          <span>代理地址（可选）</span>
+          <input id="proxy" type="text" placeholder="如 http://127.0.0.1:7890" autocomplete="off" />
+        </label>
+
+        <div class="field field-inline">
+          <div style="display:flex;gap:14px;flex-wrap:wrap;">
+            <label class="checkbox-label">
+              <input id="sandbox" type="checkbox" checked />
+              <span>Testnet / 模拟盘</span>
+            </label>
+            <label class="checkbox-label">
+              <input id="remember" type="checkbox" checked />
+              <span>记住配置（本机保存）</span>
+            </label>
+          </div>
+          <div class="btn-group">
+            <button type="submit" id="btn-connect" class="btn btn-primary">连接交易所</button>
+            <button type="button" id="btn-disconnect" class="btn btn-ghost">断开并清除保存</button>
+          </div>
+        </div>
+      </form>
+    </section>
+
+    <!-- KPI Cards: Separated Account MTM vs Strategy Active PnL -->
+    <section class="kpi-grid">
+      <div class="card kpi-card">
+        <span class="kpi-label">账户总权益 (USDT)</span>
+        <div id="kpi-equity" class="kpi-value mono">--</div>
+        <span id="kpi-total-ret" class="kpi-sub mono">账户变动 --</span>
+      </div>
+      <div class="card kpi-card">
+        <span class="kpi-label">策略独立实战盈亏 (Active PnL)</span>
+        <div id="kpi-strategy-pnl" class="kpi-value mono">--</div>
+        <span class="kpi-sub">仅统计运行中策略实时开平仓与浮盈</span>
+      </div>
+      <div class="card kpi-card">
+        <span class="kpi-label">账户持仓净值波动</span>
+        <div id="kpi-daily-pnl" class="kpi-value mono">--</div>
+        <span id="kpi-daily-pct" class="kpi-sub mono">--</span>
+      </div>
+      <div class="card kpi-card">
+        <span class="kpi-label">24h 领涨风向标 / 累计手续费</span>
+        <div id="kpi-leader" class="kpi-value mono">--</div>
+        <span id="kpi-fees" class="kpi-sub mono">手续费 --</span>
+      </div>
+    </section>
+
+    <!-- Main Content Grid: Equity Chart + Balances -->
+    <section class="two-col-grid">
+      <div class="card">
+        <div class="card-header">
+          <h2>实时净值曲线</h2>
+          <span class="meta-text">每 1 秒自动同步</span>
+        </div>
+        <div class="chart-wrap">
+          <svg id="equity-chart" viewBox="0 0 640 220" preserveAspectRatio="none"></svg>
+        </div>
+      </div>
+
+      <div class="card balances-card">
+        <div class="card-header">
+          <h2>账户资产与持仓</h2>
+          <span class="meta-text">估值按最新主网价折算 · 单位已标注</span>
+        </div>
+        <div class="table-wrap balances-wrap">
+          <table class="sticky-table">
+            <thead>
+              <tr>
+                <th>币种</th>
+                <th class="num">账户可用 (数量)</th>
+                <th class="num">策略持仓 / 冻结 (数量)</th>
+                <th class="num">折合估值 (USDT)</th>
+                <th class="num">策略浮盈 (USDT)</th>
+              </tr>
+            </thead>
+            <tbody id="balances-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Futures Open Positions (Shown automatically in Futures mode) -->
+    <section id="positions-panel" class="card hidden">
+      <div class="card-header">
+        <h2>永续合约实时持仓 (USDT-M Futures)</h2>
+        <span id="positions-meta" class="meta-text">多空双向 · 实时强平价与浮盈监控</span>
+      </div>
+      <div class="table-wrap">
+        <table class="sticky-table">
+          <thead>
+            <tr>
+              <th>合约标的</th>
+              <th>方向 / 杠杆</th>
+              <th class="num">持仓数量 (币)</th>
+              <th class="num">开仓均价 (USDT)</th>
+              <th class="num">标记价 (USDT)</th>
+              <th class="num">强平价 (USDT)</th>
+              <th class="num">保证金 (USDT)</th>
+              <th class="num">未实现盈亏 (USDT)</th>
+            </tr>
+          </thead>
+          <tbody id="positions-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Exchange Open Orders (Auto-recovered on restart/connect) -->
+    <section id="open-orders-panel" class="card hidden">
+      <div class="card-header">
+        <h2>交易所当前挂单 (Open Orders)</h2>
+        <span id="open-orders-meta" class="meta-text">重启后自动从交易所找回未成交挂单</span>
+      </div>
+      <div class="table-wrap">
+        <table class="sticky-table">
+          <thead>
+            <tr>
+              <th>时间</th>
+              <th>标的</th>
+              <th>方向 / 类型</th>
+              <th class="num">委托价 (USDT)</th>
+              <th class="num">委托 / 剩余 (币)</th>
+              <th class="num">状态</th>
+              <th class="num">操作</th>
+            </tr>
+          </thead>
+          <tbody id="open-orders-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Market Overview -->
+    <section class="card">
+      <div class="card-header">
+        <h2>大盘实时行情（秒级跟踪）</h2>
+        <span id="market-breadth" class="meta-text">主流币种监控</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>交易对</th>
+              <th class="num">最新价 (USDT)</th>
+              <th class="num">24h 涨跌幅 (%)</th>
+              <th class="num">24h 最高 / 最低 (USDT)</th>
+              <th class="num">24h 成交额 (USDT)</th>
+              <th class="num">资金费率 (%/8h)</th>
+              <th class="num">技术信号 (金叉/死叉)</th>
+              <th class="num">主力资金动向</th>
+              <th class="num">走势</th>
+            </tr>
+          </thead>
+          <tbody id="markets-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Strategy Execution & Logs -->
+    <section class="two-col-grid strategy-logs-grid">
+      <div class="card strategy-card">
+        <div class="card-header strategy-header-bar">
+          <div>
+            <h2>实时大盘策略执行引擎</h2>
+            <span id="alloc-total-summary" class="meta-text">每秒扫描真实盘口自动计算信号、追踪持仓与移动止盈</span>
+          </div>
+          <div class="btn-group">
+            <button id="btn-testnet-order" class="btn btn-outline btn-sm" title="连接 Testnet 模拟盘时同步发送真实测试网订单">模拟盘API发单: 开启</button>
+            <button id="btn-start-all" class="btn btn-primary btn-sm">一键全开</button>
+            <button id="btn-start-agg" class="btn btn-outline btn-sm">全开激进</button>
+            <button id="btn-stop-all" class="btn btn-ghost btn-sm">一键全平</button>
+            <button id="btn-reset-all" class="btn btn-ghost btn-sm" title="平掉模拟盘全部持仓并清零历史盈亏与日志重新开始">全平清零</button>
+          </div>
+        </div>
+        <div id="strategies-list" class="strategy-list"></div>
+      </div>
+
+      <div class="card logs-card">
+        <div class="card-header">
+          <h2>实时成交与执行日志</h2>
+          <span class="meta-text">表头已冻结 · 鼠标悬停任意行查看手续费与滑点明细</span>
+        </div>
+        <div class="logs-body-shell">
+          <div class="table-wrap logs-wrap">
+            <table class="sticky-table">
+              <thead>
+                <tr>
+                  <th>时间</th>
+                  <th>策略</th>
+                  <th>标的 / 方向</th>
+                  <th class="num">成交价 (USDT)</th>
+                  <th class="num">成交数量 (币)</th>
+                  <th class="num">盈亏 (USDT)</th>
+                  <th class="num">状态</th>
+                </tr>
+              </thead>
+              <tbody id="logs-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <div id="log-tooltip" class="log-tooltip hidden"></div>
+  <script src="/static/app.js?v=9"></script>
+</body>
+</html>

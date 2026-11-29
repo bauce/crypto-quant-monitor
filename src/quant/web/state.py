@@ -1,0 +1,1688 @@
+"""In-memory dashboard state manager with real-time market tracking & Testnet execution."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import random
+import threading
+import time
+from collections import deque
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Literal
+
+import ccxt
+import pandas as pd
+from pydantic import BaseModel, Field
+
+from quant.strategies.futures_pro import FuturesProConfig, generate_futures_pro_weights
+from quant.web.live_engine import LiveStrategyEngine, RuntimeStrategy, WhaleSignal
+
+DEFAULT_SYMBOLS = [
+    "BTC/USDT",
+    "ETH/USDT",
+    "SOL/USDT",
+    "BNB/USDT",
+    "DOGE/USDT",
+    "XRP/USDT",
+    "AVAX/USDT",
+    "ARB/USDT",
+]
+
+_BASE_PRICES: dict[str, float] = {
+    "BTC/USDT": 60000.0,
+    "ETH/USDT": 1700.0,
+    "SOL/USDT": 75.0,
+    "BNB/USDT": 550.0,
+    "DOGE/USDT": 0.15,
+    "XRP/USDT": 1.40,
+    "AVAX/USDT": 18.0,
+    "ARB/USDT": 0.12,
+}
+
+
+class ConnectRequest(BaseModel):
+    exchange_id: Literal["binance", "okx", "bybit"] = "binance"
+    market_type: Literal["spot", "future"] = Field(
+        default="spot", description="spot or USDT-M perpetual futures"
+    )
+    leverage: int = Field(default=3, ge=1, le=20, description="Futures leverage (1x-20x)")
+    api_key: str = Field(default="", description="Exchange API key")
+    api_secret: str = Field(default="", description="Exchange API secret")
+    passphrase: str = Field(default="", description="Optional passphrase (required by OKX)")
+    proxy: str | None = Field(default=None, description="Optional HTTP/HTTPS proxy URL")
+    sandbox: bool = Field(default=True, description="Use exchange testnet/demo environment")
+    remember: bool = Field(default=True, description="Persist credentials locally with 0600 perms")
+
+
+class ConnectionStatus(BaseModel):
+    mode: Literal["demo", "live"] = "demo"
+    exchange_id: str = "binance"
+    market_type: Literal["spot", "future"] = "spot"
+    leverage: int = 3
+    sandbox: bool = True
+    connected: bool = False
+    saved_locally: bool = False
+    runtime_restored: bool = False
+    testnet_auto_order: bool = True
+    masked_api_key: str = ""
+    proxy: str | None = None
+    market_source: str = "离线模拟数据"
+    last_error: str | None = None
+    updated_at: str
+
+
+class PnLSummary(BaseModel):
+    total_equity: float
+    available_capital: float = 0.0
+    allocated_capital_total: float = 0.0
+    remaining_capital: float = 0.0
+    daily_pnl: float
+    daily_pnl_pct: float
+    total_return_pct: float
+    strategy_pnl: float = 0.0
+    market_leader: str = "--"
+    max_drawdown_pct: float
+    sharpe_ratio: float
+    total_fees: float
+
+
+class EquityPoint(BaseModel):
+    timestamp: str
+    equity: float
+
+
+class BalanceItem(BaseModel):
+    asset: str
+    free: float
+    used: float
+    strategy_pos: float = 0.0
+    total: float
+    usd_value: float
+    unrealized_pnl: float = 0.0
+
+
+class MarketTicker(BaseModel):
+    symbol: str
+    price: float
+    change_24h_pct: float
+    high_24h: float
+    low_24h: float
+    quote_volume_24h: float
+    funding_rate_pct: float
+    tech_signal: str = "预热中"
+    tech_tone: Literal["bull", "bear", "neutral"] = "neutral"
+    tech_detail: str = ""
+    whale_signal: str = "分析中"
+    whale_tone: Literal["bull", "bear", "neutral"] = "neutral"
+    whale_detail: str = ""
+    sparkline: list[float]
+
+
+class StrategyItem(BaseModel):
+    id: str
+    name: str
+    strategy_type: str
+    tier: Literal["aggressive", "neutral"] = "aggressive"
+    symbol: str
+    status: Literal["running", "paused"]
+    allocated_capital: float
+    allocation_pct: float = 10.0
+    pnl: float
+    pnl_pct: float
+    trades_count: int
+    position_summary: str = "空仓待命"
+    signal_summary: str
+    last_updated: str
+
+
+class AllocationRequest(BaseModel):
+    allocation_pct: float | None = Field(default=None, ge=0.0, le=100.0)
+    allocated_capital: float | None = Field(default=None, ge=0.0)
+
+
+class ExecutionLog(BaseModel):
+    timestamp: str
+    strategy_id: str
+    strategy_name: str
+    symbol: str
+    side: Literal["BUY", "SELL"]
+    price: float
+    signal_price: float = 0.0
+    qty: float
+    notional_usdt: float = 0.0
+    fee: float
+    fee_rate_pct: float = 0.04
+    slippage_usdt: float = 0.0
+    slippage_bps: float = 0.0
+    realized_pnl: float | None = None
+    order_type: str = "MARKET"
+    status: Literal["FILLED", "SIMULATED"]
+
+
+class PositionItem(BaseModel):
+    symbol: str
+    side: Literal["LONG", "SHORT"]
+    contracts: float
+    entry_price: float
+    mark_price: float
+    liquidation_price: float
+    leverage: int
+    unrealized_pnl: float
+    margin_usdt: float
+
+
+class OpenOrderItem(BaseModel):
+    order_id: str
+    symbol: str
+    side: Literal["BUY", "SELL"]
+    order_type: str
+    price: float
+    amount: float
+    filled: float
+    remaining: float
+    status: str
+    timestamp: str
+
+
+class DashboardSnapshot(BaseModel):
+    connection: ConnectionStatus
+    pnl: PnLSummary
+    equity_curve: list[EquityPoint]
+    balances: list[BalanceItem]
+    positions: list[PositionItem] = []
+    open_orders: list[OpenOrderItem] = []
+    markets: list[MarketTicker]
+    strategies: list[StrategyItem]
+    logs: list[ExecutionLog]
+
+
+def _mask_key(key: str) -> str:
+    clean = key.strip()
+    if len(clean) <= 8:
+        return "*" * len(clean)
+    return f"{clean[:4]}****{clean[-4:]}"
+
+
+def _now_iso() -> str:
+    return datetime.now().astimezone().strftime("%H:%M:%S")
+
+
+def _to_strategy_item(s: RuntimeStrategy) -> StrategyItem:
+    return StrategyItem(
+        id=s.id,
+        name=s.name,
+        strategy_type=s.strategy_type,
+        tier=s.tier,
+        symbol=s.symbol,
+        status=s.status,
+        allocated_capital=s.allocated_capital,
+        allocation_pct=s.allocation_pct,
+        pnl=s.total_pnl,
+        pnl_pct=s.total_pnl_pct,
+        trades_count=s.trades_count,
+        position_summary=s.position_summary,
+        signal_summary=s.signal_summary,
+        last_updated=s.last_updated,
+    )
+
+
+_STATE_DIR = Path(os.getenv("QUANT_STATE_DIR", ".")).expanduser()
+DEFAULT_CREDENTIALS_PATH = _STATE_DIR / ".env.api.json"
+DEFAULT_RUNTIME_STATE_PATH = _STATE_DIR / ".env.runtime_state.json"
+
+
+class DashboardState:
+    """Single-process state for local quant dashboard with real-time strategy engine."""
+
+    def __init__(
+        self,
+        seed: int = 42,
+        enable_public_market_fetch: bool = True,
+        credentials_path: Path | None = DEFAULT_CREDENTIALS_PATH,
+        runtime_state_path: Path | None = DEFAULT_RUNTIME_STATE_PATH,
+        auto_load_saved: bool = True,
+    ) -> None:
+        self._rng = random.Random(seed)
+        self._enable_public_market_fetch = enable_public_market_fetch
+        self._credentials_path = credentials_path
+        self._runtime_state_path = runtime_state_path
+        self._saved_locally = False
+        self._runtime_restored = False
+        self._lock = threading.Lock()
+        self._mode: Literal["demo", "live"] = "demo"
+        self._exchange_id: str = "binance"
+        self._market_type: Literal["spot", "future"] = "spot"
+        self._leverage: int = 3
+        self._sandbox: bool = True
+        self._proxy: str | None = None
+        self._api_key: str = ""
+        self._api_secret: str = ""
+        self._passphrase: str = ""
+        self._last_error: str | None = None
+        self._exchange: ccxt.Exchange | None = None
+
+        # Public market data client cache (no API key needed for real-time tickers)
+        self._public_exchange: ccxt.Exchange | None = None
+        self._public_exchange_id: str | None = None
+        self._futures_public_exchange: ccxt.Exchange | None = None
+        self._futures_exchange_lock = threading.Lock()
+        self._market_source: str = "离线模拟数据"
+        self._cached_markets: list[MarketTicker] = []
+        self._last_market_fetch_ts: float = 0.0
+        self._market_cache_ttl_sec: float = 0.9
+        self._public_retry_after_ts: float = 0.0
+        self._history_seeded: bool = False
+        self._funding_rates_pct: dict[str, float] = {s: 0.01 for s in DEFAULT_SYMBOLS}
+        self._last_funding_fetch_ts: float = 0.0
+        self._funding_fetching: bool = False
+        self._futures_pro_targets: dict[str, float] = {}
+        self._last_futures_pro_ts: float = 0.0
+        self._futures_pro_fetching: bool = False
+        self._futures_pro_cfg = FuturesProConfig()
+        self._whale_signals: dict[str, WhaleSignal] = {}
+        self._last_whale_ts: float = 0.0
+        self._whale_fetching: bool = False
+
+        # Live mode state (strictly separated from Demo mock equity)
+        self._live_equity_history: deque[EquityPoint] = deque(maxlen=120)
+        self._live_available_capital: float = 10_000.0
+        self._live_account_fees: float = 0.0
+        self._live_account_logs: deque[ExecutionLog] = deque(maxlen=40)
+        self._live_open_orders: list[OpenOrderItem] = []
+        self._last_open_orders_ts: float = 0.0
+        self._extra_price_cache: dict[str, float] = {}
+        self._last_extra_price_ts: float = 0.0
+        self._last_trades_fetch_ts: float = 0.0
+        self._live_reset_epoch_ms: int = 0
+        self._exchange_io_lock = threading.Lock()
+        self._resetting: bool = False
+        self._last_saved_trade_count: int = 0
+        self._last_runtime_save_ts: float = 0.0
+
+        # Real-time tick-by-tick strategy engine
+        self._engine = LiveStrategyEngine(DEFAULT_SYMBOLS)
+
+        # Fallback prices & sparklines (used before first live fetch or in offline tests)
+        self._prices: dict[str, float] = dict(_BASE_PRICES)
+        self._changes_24h: dict[str, float] = {sym: 0.0 for sym in DEFAULT_SYMBOLS}
+        self._open_24h: dict[str, float] = {
+            sym: p * (1.0 + self._rng.uniform(-0.025, 0.025)) for sym, p in _BASE_PRICES.items()
+        }
+        self._sparklines: dict[str, deque[float]] = {}
+        for sym, p in self._prices.items():
+            pts = [p * (1.0 + self._rng.uniform(-0.008, 0.008)) for _ in range(24)]
+            pts[-1] = p
+            self._sparklines[sym] = deque(pts, maxlen=36)
+            if not enable_public_market_fetch:
+                self._engine.seed_history(sym, pts)
+
+        # Demo base equity curve (40 points)
+        now = datetime.now().astimezone()
+        self._initial_equity = 20_000.0
+        self._equity_history: deque[EquityPoint] = deque(maxlen=90)
+        eq = self._initial_equity
+        for i in range(39, -1, -1):
+            eq *= 1.0 + self._rng.uniform(-0.0015, 0.0020)
+            ts = (now - timedelta(minutes=i * 15)).strftime("%H:%M")
+            self._equity_history.append(EquityPoint(timestamp=ts, equity=round(eq, 2)))
+        self._demo_base_equity = self._equity_history[-1].equity
+
+        if auto_load_saved:
+            self._load_saved_credentials()
+            self._load_runtime_state()
+
+    def _save_runtime_state(self) -> None:
+        """Atomically persist enabled strategies, allocations, positions, and logs to disk."""
+        if self._runtime_state_path is None:
+            return
+        try:
+            self._runtime_state_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = self._engine.export_state()
+            tmp_path = self._runtime_state_path.with_suffix(".tmp")
+            tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            os.replace(tmp_path, self._runtime_state_path)
+            try:
+                os.chmod(self._runtime_state_path, 0o600)
+            except OSError:
+                pass
+            self._last_runtime_save_ts = time.monotonic()
+            self._last_saved_trade_count = sum(s.trades_count for s in self._engine.strategies)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _load_runtime_state(self) -> None:
+        if self._runtime_state_path is None or not self._runtime_state_path.exists():
+            return
+        try:
+            raw = json.loads(self._runtime_state_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                self._engine.import_state(raw)
+                self._runtime_restored = True
+                self._last_saved_trade_count = sum(
+                    s.trades_count for s in self._engine.strategies
+                )
+        except Exception as exc:  # noqa: BLE001
+            self._last_error = f"恢复策略运行状态失败: {exc}"
+
+    def _save_credentials(self, req: ConnectRequest) -> None:
+        if self._credentials_path is None:
+            return
+        payload = {
+            "exchange_id": req.exchange_id,
+            "market_type": req.market_type,
+            "leverage": req.leverage,
+            "api_key": req.api_key.strip(),
+            "api_secret": req.api_secret.strip(),
+            "passphrase": req.passphrase.strip(),
+            "proxy": req.proxy.strip() if req.proxy and req.proxy.strip() else None,
+            "sandbox": req.sandbox,
+        }
+        self._credentials_path.parent.mkdir(parents=True, exist_ok=True)
+        self._credentials_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        try:
+            os.chmod(self._credentials_path, 0o600)
+        except OSError:
+            pass
+        self._saved_locally = True
+
+    def _delete_saved_credentials(self) -> None:
+        if self._credentials_path is not None and self._credentials_path.exists():
+            try:
+                self._credentials_path.unlink()
+            except OSError:
+                pass
+        self._saved_locally = False
+
+    def _load_saved_credentials(self) -> None:
+        if self._credentials_path is None or not self._credentials_path.exists():
+            return
+        try:
+            raw = json.loads(self._credentials_path.read_text(encoding="utf-8"))
+            req = ConnectRequest(**raw, remember=True)
+            if req.api_key and req.api_secret:
+                self._saved_locally = True
+                self.connect(req)
+        except Exception as exc:  # noqa: BLE001
+            self._last_error = f"读取本地保存的 API 配置失败: {exc}"
+
+    def connect(self, req: ConnectRequest) -> ConnectionStatus:
+        """Store API credentials in memory/disk and verify connectivity with ccxt."""
+        self._exchange_id = req.exchange_id
+        self._market_type = req.market_type
+        self._leverage = req.leverage
+        self._sandbox = req.sandbox
+        self._proxy = req.proxy.strip() if req.proxy and req.proxy.strip() else None
+        self._api_key = req.api_key.strip()
+        self._api_secret = req.api_secret.strip()
+        self._passphrase = req.passphrase.strip()
+        self._futures_public_exchange = None
+        self._engine.market_type = req.market_type
+        self._engine.leverage = req.leverage
+
+        if not self._api_key or not self._api_secret:
+            self._mode = "demo"
+            self._exchange = None
+            self._public_exchange = None
+            self._public_exchange_id = None
+            self._public_retry_after_ts = 0.0
+            self._last_error = "请填写完整的 API Key 和 API Secret（当前保持演示模式）"
+            return self._connection_status()
+
+        try:
+            exchange_cls = getattr(ccxt, self._exchange_id)
+            default_type = (
+                ("future" if self._exchange_id == "binance" else "swap")
+                if self._market_type == "future"
+                else "spot"
+            )
+            params: dict[str, object] = {
+                "apiKey": self._api_key,
+                "secret": self._api_secret,
+                "enableRateLimit": True,
+                "timeout": 15000,
+                "options": {
+                    "defaultType": default_type,
+                    "warnOnFetchOpenOrdersWithoutSymbol": False,
+                },
+            }
+            if self._passphrase:
+                params["password"] = self._passphrase
+            if self._proxy:
+                params["proxies"] = {"http": self._proxy, "https": self._proxy}
+
+            ex: ccxt.Exchange = exchange_cls(params)
+            if self._sandbox:
+                if (
+                    self._exchange_id == "binance"
+                    and self._market_type == "future"
+                    and hasattr(ex, "enable_demo_trading")
+                ):
+                    ex.enable_demo_trading(True)
+                elif hasattr(ex, "set_sandbox_mode"):
+                    try:
+                        ex.set_sandbox_mode(True)
+                    except Exception:  # noqa: BLE001
+                        if hasattr(ex, "enable_demo_trading"):
+                            ex.enable_demo_trading(True)
+                        else:
+                            raise
+
+            ex.fetch_balance()
+            self._exchange = ex
+            self._mode = "live"
+            self._last_error = None
+
+            # Cleanly reset live account history & strategy PnL upon fresh connection
+            self._live_equity_history.clear()
+            self._live_account_fees = 0.0
+            self._live_account_logs.clear()
+            self._live_open_orders = []
+            self._extra_price_cache.clear()
+            self._last_extra_price_ts = 0.0
+            self._last_trades_fetch_ts = 0.0
+            self._last_open_orders_ts = 0.0
+            self._engine.reset(clear_ticks=False)
+            self._refresh_open_orders(ex)
+
+            if req.remember:
+                self._save_credentials(req)
+            else:
+                self._delete_saved_credentials()
+        except Exception as exc:  # noqa: BLE001
+            self._exchange = None
+            self._mode = "demo"
+            self._last_error = f"连接 {self._exchange_id} 失败（已回退演示模式）: {exc}"
+
+        return self._connection_status()
+
+    def disconnect(self) -> ConnectionStatus:
+        """Clear API credentials from memory and disk, and return to Demo mode."""
+        self._mode = "demo"
+        self._api_key = ""
+        self._api_secret = ""
+        self._passphrase = ""
+        self._exchange = None
+        self._futures_public_exchange = None
+        self._live_equity_history.clear()
+        self._live_account_logs.clear()
+        self._live_open_orders = []
+        self._live_account_fees = 0.0
+        self._last_error = None
+        self._engine.reset(clear_ticks=False)
+        self._delete_saved_credentials()
+        self._save_runtime_state()
+        return self._connection_status()
+
+    def toggle_strategy(self, strategy_id: str) -> StrategyItem | None:
+        updated = self._engine.toggle_strategy(strategy_id, self._prices)
+        if updated:
+            self._save_runtime_state()
+        return _to_strategy_item(updated) if updated else None
+
+    def set_all_aggressive(self, running: bool) -> list[StrategyItem]:
+        self._engine.set_all_aggressive(running, self._prices)
+        self._save_runtime_state()
+        return [_to_strategy_item(s) for s in self._engine.strategies]
+
+    def set_all_strategies(self, running: bool) -> list[StrategyItem]:
+        self._engine.set_all_strategies(running, self._prices)
+        self._save_runtime_state()
+        return [_to_strategy_item(s) for s in self._engine.strategies]
+
+    def close_all_and_reset(self) -> dict[str, object]:
+        """Close all sandbox exchange positions & orders, reset PnL/fees/logs, and restart clean."""
+        exchange = self._exchange
+        closed_positions: list[str] = []
+        close_errors: list[str] = []
+        canceled_orders = 0
+
+        if self._mode == "live" and self._sandbox and exchange is not None:
+            self._resetting = True
+            try:
+                with self._exchange_io_lock:
+                    self._refresh_open_orders(exchange)
+                    for o in list(self._live_open_orders):
+                        target_sym = (
+                            f"{o.symbol}:USDT"
+                            if self._market_type == "future" and ":" not in o.symbol
+                            else o.symbol
+                        )
+                        try:
+                            exchange.cancel_order(o.order_id, target_sym)
+                            canceled_orders += 1
+                        except Exception as exc:  # noqa: BLE001
+                            close_errors.append(f"撤单 {o.symbol}#{o.order_id}: {exc}")
+
+                    if self._market_type == "future" and hasattr(exchange, "fetch_positions"):
+                        raw_positions: list[dict[str, object]] = []
+                        for attempt in range(2):
+                            try:
+                                raw_positions = exchange.fetch_positions() or []
+                                break
+                            except Exception as exc:  # noqa: BLE001
+                                if attempt == 0:
+                                    time.sleep(0.5)
+                                else:
+                                    close_errors.append(f"读取持仓失败: {exc}")
+
+                        for p in raw_positions:
+                            contracts = float(p.get("contracts") or 0.0)
+                            if abs(contracts) <= 1e-8:
+                                continue
+                            side_raw = str(p.get("side") or "").lower()
+                            is_short = side_raw == "short" or contracts < 0
+                            close_side = "buy" if is_short else "sell"
+                            raw_sym = str(p.get("symbol") or "")
+                            if not raw_sym:
+                                continue
+                            try:
+                                exchange.create_order(
+                                    raw_sym,
+                                    "market",
+                                    close_side,
+                                    abs(contracts),
+                                    None,
+                                    {"reduceOnly": True},
+                                )
+                                closed_positions.append(raw_sym.replace(":USDT", ""))
+                            except Exception as exc1:  # noqa: BLE001
+                                try:
+                                    exchange.create_order(
+                                        raw_sym, "market", close_side, abs(contracts)
+                                    )
+                                    closed_positions.append(raw_sym.replace(":USDT", ""))
+                                except Exception as exc2:  # noqa: BLE001
+                                    close_errors.append(f"平仓 {raw_sym}: {exc2 or exc1}")
+            finally:
+                self._resetting = False
+
+        self._engine.reset(clear_ticks=False)
+        self._live_equity_history.clear()
+        self._live_account_fees = 0.0
+        self._live_account_logs.clear()
+        self._live_open_orders = []
+        self._live_reset_epoch_ms = int(time.time() * 1000) + 1500
+        self._last_trades_fetch_ts = time.monotonic()
+        self._last_open_orders_ts = 0.0
+        self._last_error = f"部分平仓异常: {'; '.join(close_errors)}" if close_errors else None
+        self._demo_base_equity = self._initial_equity
+        self._equity_history = deque(
+            [EquityPoint(timestamp=_now_iso(), equity=self._initial_equity)], maxlen=90
+        )
+        self._save_runtime_state()
+        return {
+            "ok": len(close_errors) == 0,
+            "closed_positions": closed_positions,
+            "canceled_orders": canceled_orders,
+            "close_errors": close_errors,
+        }
+
+    def current_available_capital(self) -> float:
+        if self._mode == "live":
+            return max(0.0, float(self._live_available_capital))
+        eq = (
+            float(self._equity_history[-1].equity)
+            if self._equity_history
+            else self._initial_equity
+        )
+        return round(eq * 0.56 * 0.72, 2)
+
+    def set_strategy_allocation(
+        self, strategy_id: str, req: AllocationRequest
+    ) -> StrategyItem | None:
+        updated = self._engine.set_allocation(
+            strategy_id=strategy_id,
+            available_capital=self.current_available_capital(),
+            allocation_pct=req.allocation_pct,
+            allocated_capital=req.allocated_capital,
+        )
+        if updated:
+            self._save_runtime_state()
+        return _to_strategy_item(updated) if updated else None
+
+    def toggle_testnet_auto_order(self) -> ConnectionStatus:
+        self._engine.testnet_order_enabled = not self._engine.testnet_order_enabled
+        self._save_runtime_state()
+        return self._connection_status()
+
+    def _connection_status(self) -> ConnectionStatus:
+        return ConnectionStatus(
+            mode=self._mode,
+            exchange_id=self._exchange_id,
+            market_type=self._market_type,
+            leverage=self._leverage,
+            sandbox=self._sandbox,
+            connected=(self._mode == "live" and self._exchange is not None),
+            saved_locally=self._saved_locally,
+            runtime_restored=self._runtime_restored,
+            testnet_auto_order=self._engine.testnet_order_enabled,
+            masked_api_key=_mask_key(self._api_key) if self._api_key else "",
+            proxy=self._proxy,
+            market_source=self._market_source,
+            last_error=self._last_error,
+            updated_at=_now_iso(),
+        )
+
+    def _build_public_exchange(self, exchange_id: str) -> ccxt.Exchange:
+        exchange_cls = getattr(ccxt, exchange_id)
+        params: dict[str, object] = {
+            "enableRateLimit": True,
+            "timeout": 4000,
+        }
+        if self._proxy:
+            params["proxies"] = {"http": self._proxy, "https": self._proxy}
+        return exchange_cls(params)
+
+    def _get_futures_public_exchange(self) -> ccxt.Exchange:
+        """Return a cached Binance USDT-M public ccxt client to avoid repeated load_markets()."""
+        with self._futures_exchange_lock:
+            if self._futures_public_exchange is None:
+                params: dict[str, object] = {
+                    "enableRateLimit": True,
+                    "timeout": 5000,
+                    "options": {"defaultType": "future"},
+                }
+                if self._proxy:
+                    params["proxies"] = {"http": self._proxy, "https": self._proxy}
+                ex = ccxt.binance(params)
+                try:
+                    ex.load_markets()
+                except Exception:  # noqa: BLE001
+                    pass
+                self._futures_public_exchange = ex
+            return self._futures_public_exchange
+
+    def _seed_history_async(self, exchange_id: str) -> None:
+        """Warm up rolling 1m close windows in background so indicators activate immediately."""
+        if self._history_seeded:
+            return
+        self._history_seeded = True
+
+        def _worker() -> None:
+            try:
+                ex = self._build_public_exchange(exchange_id)
+                for sym in DEFAULT_SYMBOLS:
+                    bars = ex.fetch_ohlcv(sym, timeframe="1m", limit=35)
+                    closes = [float(b[4]) for b in bars if b and len(b) >= 5 and float(b[4]) > 0]
+                    if closes:
+                        self._engine.seed_history(sym, closes)
+                        with self._lock:
+                            self._sparklines[sym] = deque(
+                                [round(c, 4) for c in closes[-36:]], maxlen=36
+                            )
+            except Exception:  # noqa: BLE001
+                self._history_seeded = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _refresh_funding_rates_async(self) -> None:
+        """Fetch real perpetual 8h funding rates every 30s in background (no API key needed)."""
+        now = time.monotonic()
+        if self._funding_fetching or (now - self._last_funding_fetch_ts) < 30.0:
+            return
+        self._funding_fetching = True
+
+        def _worker() -> None:
+            try:
+                params: dict[str, object] = {
+                    "enableRateLimit": True,
+                    "timeout": 4000,
+                    "options": {"defaultType": "future"},
+                }
+                if self._proxy:
+                    params["proxies"] = {"http": self._proxy, "https": self._proxy}
+                ex = ccxt.binance(params)
+                perp_syms = [f"{s}:USDT" for s in DEFAULT_SYMBOLS]
+                rates_raw = ex.fetch_funding_rates(perp_syms)
+                updated: dict[str, float] = {}
+                for sym in DEFAULT_SYMBOLS:
+                    entry = rates_raw.get(f"{sym}:USDT") or rates_raw.get(sym)
+                    if entry and entry.get("fundingRate") is not None:
+                        updated[sym] = round(float(entry["fundingRate"]) * 100.0, 4)
+                if updated:
+                    with self._lock:
+                        self._funding_rates_pct.update(updated)
+                self._last_funding_fetch_ts = time.monotonic()
+            except Exception:  # noqa: BLE001
+                self._last_funding_fetch_ts = time.monotonic() - 15.0
+            finally:
+                self._funding_fetching = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _refresh_futures_pro_targets_async(self) -> None:
+        """Compute verified FuturesPro V5 target weights on closed 1h/6h/8h Futures candles."""
+        if not self._enable_public_market_fetch:
+            return
+        now = time.monotonic()
+        interval = 120.0 if self._futures_pro_targets else 15.0
+        if self._futures_pro_fetching or (
+            self._last_futures_pro_ts > 0 and (now - self._last_futures_pro_ts) < interval
+        ):
+            return
+        self._futures_pro_fetching = True
+
+        def _worker() -> None:
+            try:
+                data_dir = Path("data/raw/futures")
+                ohlcv_1h: dict[str, pd.DataFrame] = {}
+                ex: ccxt.Exchange | None = None
+                try:
+                    ex = self._get_futures_public_exchange()
+                except Exception:  # noqa: BLE001
+                    ex = None
+
+                now_utc = pd.Timestamp.now(tz="UTC")
+                for sym in DEFAULT_SYMBOLS:
+                    coin = sym.split("/")[0]
+                    cache = data_dir / f"binance_{coin}_USDT_USDT_1h.parquet"
+                    df: pd.DataFrame | None = None
+                    if cache.exists():
+                        df = pd.read_parquet(cache).sort_index().tail(1500)
+                        df.index = pd.to_datetime(df.index, utc=True)
+
+                    if ex is not None:
+                        try:
+                            fetch_limit = 120 if df is not None else 1500
+                            bars = ex.fetch_ohlcv(f"{sym}:USDT", timeframe="1h", limit=fetch_limit)
+                            if bars:
+                                fresh = pd.DataFrame(
+                                    bars,
+                                    columns=["timestamp", "open", "high", "low", "close", "volume"],
+                                )
+                                fresh["timestamp"] = pd.to_datetime(
+                                    fresh["timestamp"], unit="ms", utc=True
+                                )
+                                fresh = fresh.set_index("timestamp").sort_index()
+                                if df is not None:
+                                    df = pd.concat([df, fresh])
+                                    df = df[~df.index.duplicated(keep="last")].sort_index()
+                                    df = df.tail(1500)
+                                else:
+                                    df = fresh
+                        except Exception:  # noqa: BLE001
+                            pass
+
+                    if df is not None and not df.empty:
+                        # Drop the trailing incomplete 1h candle so intra-hour ticks never whip
+                        if len(df) > 1 and (now_utc - df.index[-1]) < pd.Timedelta(hours=1):
+                            df = df.iloc[:-1]
+                        ohlcv_1h[coin] = df
+
+                if len(ohlcv_1h) >= 4 and min(len(v) for v in ohlcv_1h.values()) >= 520:
+                    weights_df = generate_futures_pro_weights(ohlcv_1h, self._futures_pro_cfg)
+                    last_row = weights_df.iloc[-1]
+                    targets = {
+                        f"{coin}/USDT": round(float(val), 4)
+                        for coin, val in last_row.items()
+                    }
+                    with self._lock:
+                        self._futures_pro_targets = targets
+                self._last_futures_pro_ts = time.monotonic()
+            except Exception:  # noqa: BLE001
+                with self._futures_exchange_lock:
+                    self._futures_public_exchange = None
+                self._last_futures_pro_ts = time.monotonic()
+            finally:
+                self._futures_pro_fetching = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _refresh_whale_flow_async(self) -> None:
+        """Scan 5m closed CVD, volume surge, OI expansion, and whale L/S ratio every 30s."""
+        if not self._enable_public_market_fetch:
+            return
+        now = time.monotonic()
+        interval = 30.0 if self._whale_signals else 3.0
+        if self._whale_fetching or (
+            self._last_whale_ts > 0 and (now - self._last_whale_ts) < interval
+        ):
+            return
+        self._whale_fetching = True
+
+        def _worker() -> None:
+            try:
+                ex = self._get_futures_public_exchange()
+                updated: dict[str, WhaleSignal] = {}
+                with self._lock:
+                    prev_signals = dict(self._whale_signals)
+
+                now_ms = int(time.time() * 1000)
+                for sym in DEFAULT_SYMBOLS:
+                    perp_sym = f"{sym}:USDT"
+                    market_sym = sym.replace("/", "")
+                    t0 = time.monotonic()
+                    try:
+                        klines = ex.fapiPublicGetKlines(
+                            {"symbol": market_sym, "interval": "5m", "limit": 37}
+                        )
+                        ob = ex.fetch_order_book(perp_sym, limit=20)
+                    except Exception:  # noqa: BLE001
+                        with self._futures_exchange_lock:
+                            self._futures_public_exchange = None
+                        continue
+
+                    oi_chg_pct = 0.0
+                    try:
+                        oi_hist = ex.fapiDataGetOpenInterestHist(
+                            {"symbol": market_sym, "period": "5m", "limit": 6}
+                        )
+                        if oi_hist and len(oi_hist) >= 2:
+                            oi_0 = float(oi_hist[0].get("sumOpenInterest") or 0.0)
+                            oi_1 = float(oi_hist[-1].get("sumOpenInterest") or 0.0)
+                            if oi_0 > 0:
+                                oi_chg_pct = ((oi_1 / oi_0) - 1.0) * 100.0
+                    except Exception:  # noqa: BLE001
+                        pass
+
+                    top_ls_delta = 0.0
+                    try:
+                        top_pos = ex.fapiDataGetTopLongShortPositionRatio(
+                            {"symbol": market_sym, "period": "5m", "limit": 6}
+                        )
+                        if top_pos and len(top_pos) >= 2:
+                            r_0 = float(top_pos[0].get("longShortRatio") or 1.0)
+                            r_1 = float(top_pos[-1].get("longShortRatio") or 1.0)
+                            top_ls_delta = r_1 - r_0
+                    except Exception:  # noqa: BLE001
+                        pass
+
+                    latency_ms = (time.monotonic() - t0) * 1000.0
+                    if not klines:
+                        continue
+                    bars = list(klines[:-1]) if now_ms < int(klines[-1][6]) else list(klines)
+                    bars = bars[-36:]
+                    if len(bars) < 6:
+                        continue
+
+                    win15 = bars[-3:]
+                    tot_usd = sum(float(b[7]) for b in win15)
+                    buy_usd = sum(float(b[10]) for b in win15)
+                    tbr = buy_usd / tot_usd if tot_usd > 0 else 0.5
+                    cvd_15m = 2.0 * buy_usd - tot_usd
+                    c_now = float(bars[-1][4])
+                    c_prev = float(bars[max(0, len(bars) - 4)][4])
+                    ret_15m_pct = ((c_now / c_prev) - 1.0) * 100.0 if c_prev > 0 else 0.0
+
+                    vwap_q = sum(float(b[7]) for b in bars)
+                    vwap_b = sum(float(b[5]) for b in bars)
+                    vwap_3h = vwap_q / vwap_b if vwap_b > 0 else c_now
+
+                    vols_15m = [
+                        sum(float(bars[j][7]) for j in range(i - 2, i + 1))
+                        for i in range(2, len(bars))
+                    ]
+                    hist_vols = vols_15m[:-1] if len(vols_15m) > 1 else vols_15m
+                    sorted_v = sorted(hist_vols)
+                    med_vol = sorted_v[len(sorted_v) // 2] if sorted_v else tot_usd
+                    vol_ratio = tot_usd / med_vol if med_vol > 0 else 1.0
+
+                    bids = ob.get("bids") or []
+                    asks = ob.get("asks") or []
+                    bid_usd = sum(float(p) * float(q) for p, q in bids[:20])
+                    ask_usd = sum(float(p) * float(q) for p, q in asks[:20])
+                    tot_ob = bid_usd + ask_usd
+                    raw_obi = (bid_usd - ask_usd) / tot_ob if tot_ob > 0 else 0.0
+                    prev = prev_signals.get(sym)
+                    obi = (0.45 * raw_obi + 0.55 * prev.obi) if prev is not None else raw_obi
+
+                    min_cvd = 2_000_000.0 if sym in ("BTC/USDT", "ETH/USDT") else 400_000.0
+                    vol_pts = (
+                        20
+                        if vol_ratio >= 2.2
+                        else (14 if vol_ratio >= 1.5 else (6 if vol_ratio >= 1.2 else 0))
+                    )
+                    oi_pts = (
+                        25
+                        if oi_chg_pct >= 0.30
+                        else (20 if oi_chg_pct >= 0.15 else (12 if oi_chg_pct >= 0.10 else 0))
+                    )
+
+                    dir_scores: dict[int, int] = {}
+                    for d in (+1, -1):
+                        s_cvd = d * cvd_15m
+                        s_tbr = tbr if d > 0 else (1.0 - tbr)
+                        s_ret = d * ret_15m_pct
+                        s_top = d * top_ls_delta
+                        s_obi = d * obi
+                        cvd_p = (
+                            25
+                            if (s_cvd >= min_cvd and s_tbr >= 0.56)
+                            else (12 if (s_cvd > 0 and s_tbr >= 0.53) else 0)
+                        )
+                        brk_p = 10 if s_ret >= 0.25 else (5 if s_ret >= 0.15 else 0)
+                        above_vwap = (d > 0 and c_now > vwap_3h) or (d < 0 and c_now < vwap_3h)
+                        vwap_p = 5 if above_vwap else 0
+                        top_p = 10 if s_top >= 0.015 else (5 if s_top > 0.0 else 0)
+                        obi_p = 5 if s_obi >= 0.10 else 0
+                        sc = cvd_p + vol_pts + oi_pts + brk_p + vwap_p + top_p + obi_p
+                        if oi_chg_pct < 0.10 or vol_ratio < 1.5 or s_ret < 0.20 or s_tbr < 0.56:
+                            sc = min(sc, 65)
+                        dir_scores[d] = sc
+
+                    bull_score = dir_scores[+1]
+                    bear_score = dir_scores[-1]
+
+                    if bull_score >= bear_score and bull_score >= 60:
+                        tone: Literal["bull", "bear", "neutral"] = "bull"
+                        confidence = int(bull_score)
+                        streak = (
+                            (prev.streak + 1)
+                            if (prev and prev.tone == "bull" and confidence >= 85)
+                            else (1 if confidence >= 85 else 0)
+                        )
+                        label = (
+                            f"🐳 主力确认吸筹({confidence}分)"
+                            if (confidence >= 85 and streak >= 2)
+                            else f"👀 疑似主力({confidence}分·观望)"
+                        )
+                    elif bear_score > bull_score and bear_score >= 60:
+                        tone = "bear"
+                        confidence = int(bear_score)
+                        streak = (
+                            (prev.streak + 1)
+                            if (prev and prev.tone == "bear" and confidence >= 85)
+                            else (1 if confidence >= 85 else 0)
+                        )
+                        label = (
+                            f"🩸 主力确认砸盘({confidence}分)"
+                            if (confidence >= 85 and streak >= 2)
+                            else f"👀 疑似主力({confidence}分·观望)"
+                        )
+                    else:
+                        tone = "neutral"
+                        confidence = int(max(bull_score, bear_score))
+                        streak = 0
+                        label = f"🐟 观望({confidence}分)"
+
+                    detail = (
+                        f"置信度 {confidence}/100 | 15m净主动买(CVD)={cvd_15m / 1000:+.0f}K "
+                        f"(买比{tbr:.0%}) | 量能={vol_ratio:.1f}x | OI变化={oi_chg_pct:+.2f}% | "
+                        f"15m涨跌={ret_15m_pct:+.2f}% | 大户多空变动={top_ls_delta:+.3f} | "
+                        f"持续={streak}/2 | 延时={latency_ms:.0f}ms"
+                    )
+                    updated[sym] = WhaleSignal(
+                        symbol=sym,
+                        obi=obi,
+                        taker_buy_ratio=tbr,
+                        whale_net_usd=cvd_15m,
+                        label=label,
+                        tone=tone,
+                        detail=detail,
+                        sample_ts=time.monotonic(),
+                        latency_ms=round(latency_ms, 1),
+                        streak=streak,
+                        confidence=confidence,
+                        oi_chg_pct=round(oi_chg_pct, 2),
+                        vol_ratio=round(vol_ratio, 2),
+                        ret_15m_pct=round(ret_15m_pct, 2),
+                        top_ls_delta=round(top_ls_delta, 4),
+                    )
+
+                if updated:
+                    with self._lock:
+                        self._whale_signals.update(updated)
+                self._last_whale_ts = time.monotonic()
+            except Exception:  # noqa: BLE001
+                self._last_whale_ts = time.monotonic()
+            finally:
+                self._whale_fetching = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _fetch_public_markets(self) -> list[MarketTicker] | None:
+        """Fetch real-time public tickers via ccxt (no API key required) with fallback."""
+        if not self._enable_public_market_fetch:
+            return None
+
+        now = time.monotonic()
+        if self._cached_markets and (now - self._last_market_fetch_ts) < self._market_cache_ttl_sec:
+            return self._cached_markets
+        if now < self._public_retry_after_ts:
+            return self._cached_markets or None
+
+        candidates = [self._exchange_id] + [
+            ex_id for ex_id in ("binance", "okx", "bybit") if ex_id != self._exchange_id
+        ]
+        if self._public_exchange_id and self._public_exchange is not None:
+            candidates = [self._public_exchange_id] + [
+                ex_id for ex_id in candidates if ex_id != self._public_exchange_id
+            ]
+
+        for ex_id in candidates:
+            try:
+                if self._public_exchange_id == ex_id and self._public_exchange is not None:
+                    ex = self._public_exchange
+                else:
+                    ex = self._build_public_exchange(ex_id)
+
+                tickers_raw = ex.fetch_tickers(DEFAULT_SYMBOLS)
+                markets: list[MarketTicker] = []
+                for sym in DEFAULT_SYMBOLS:
+                    t = tickers_raw.get(sym)
+                    if not t:
+                        continue
+                    last_p = float(t.get("last") or t.get("close") or 0.0)
+                    if last_p <= 0:
+                        continue
+                    chg_pct = round(float(t.get("percentage") or 0.0), 2)
+                    self._prices[sym] = last_p
+                    self._changes_24h[sym] = chg_pct
+                    spark = self._sparklines[sym]
+                    if spark and abs(spark[-1] - last_p) / last_p > 0.12:
+                        spark.clear()
+                        for _ in range(12):
+                            spark.append(round(last_p, 4))
+                    else:
+                        spark.append(round(last_p, 4))
+
+                    markets.append(
+                        MarketTicker(
+                            symbol=sym,
+                            price=round(last_p, 4 if last_p < 10 else 2),
+                            change_24h_pct=chg_pct,
+                            high_24h=round(
+                                float(t.get("high") or last_p), 4 if last_p < 10 else 2
+                            ),
+                            low_24h=round(
+                                float(t.get("low") or last_p), 4 if last_p < 10 else 2
+                            ),
+                            quote_volume_24h=round(float(t.get("quoteVolume") or 0.0), 0),
+                            funding_rate_pct=self._funding_rates_pct.get(sym, 0.01),
+                            sparkline=list(spark),
+                        )
+                    )
+
+                if markets:
+                    self._public_exchange = ex
+                    self._public_exchange_id = ex_id
+                    self._cached_markets = markets
+                    self._last_market_fetch_ts = now
+                    self._market_source = f"{ex_id.upper()} 实时公开行情"
+                    self._seed_history_async(ex_id)
+                    self._refresh_funding_rates_async()
+                    self._refresh_futures_pro_targets_async()
+                    self._refresh_whale_flow_async()
+                    return markets
+            except Exception:  # noqa: BLE001
+                if self._public_exchange_id == ex_id:
+                    self._public_exchange = None
+                    self._public_exchange_id = None
+                continue
+
+        self._public_retry_after_ts = now + 10.0
+        self._market_source = "离线模拟数据（未连接外网行情）"
+        return None
+
+    @staticmethod
+    def _find_market_leader(markets: list[MarketTicker]) -> str:
+        if not markets:
+            return "--"
+        best = max(markets, key=lambda m: m.change_24h_pct)
+        sign = "+" if best.change_24h_pct >= 0 else ""
+        return f"{best.symbol.split('/')[0]} ({sign}{best.change_24h_pct:.2f}%)"
+
+    def _merged_logs(self) -> list[ExecutionLog]:
+        engine_logs = [
+            ExecutionLog(
+                timestamp=r.timestamp,
+                strategy_id=r.strategy_id,
+                strategy_name=r.strategy_name,
+                symbol=r.symbol,
+                side=r.side,
+                price=r.price,
+                signal_price=r.signal_price,
+                qty=r.qty,
+                notional_usdt=r.notional_usdt,
+                fee=r.fee,
+                fee_rate_pct=r.fee_rate_pct,
+                slippage_usdt=r.slippage_usdt,
+                slippage_bps=r.slippage_bps,
+                realized_pnl=r.realized_pnl,
+                order_type=r.order_type,
+                status=r.status,
+            )
+            for r in self._engine.logs
+        ]
+        if self._mode == "live" and self._live_account_logs:
+            combined = engine_logs + list(self._live_account_logs)
+            combined.sort(key=lambda x: x.timestamp, reverse=True)
+            return combined[:50]
+        return engine_logs[:50]
+
+    def _fetch_live_markets_and_balances(
+        self,
+        exchange: ccxt.Exchange,
+    ) -> tuple[list[MarketTicker], list[BalanceItem], float]:
+        markets = self._fetch_public_markets() if self._sandbox else None
+        price_map: dict[str, float] = {}
+
+        if markets is None:
+            tickers_raw = exchange.fetch_tickers(DEFAULT_SYMBOLS)
+            markets = []
+            for sym in DEFAULT_SYMBOLS:
+                t = tickers_raw.get(sym)
+                if not t:
+                    continue
+                last_p = float(t.get("last") or t.get("close") or 0.0)
+                chg_pct = round(float(t.get("percentage") or 0.0), 2)
+                if last_p > 0:
+                    self._prices[sym] = last_p
+                    self._changes_24h[sym] = chg_pct
+                    self._sparklines[sym].append(round(last_p, 4))
+                markets.append(
+                    MarketTicker(
+                        symbol=sym,
+                        price=round(last_p, 4 if last_p < 10 else 2),
+                        change_24h_pct=chg_pct,
+                        high_24h=round(float(t.get("high") or last_p), 4 if last_p < 10 else 2),
+                        low_24h=round(float(t.get("low") or last_p), 4 if last_p < 10 else 2),
+                        quote_volume_24h=round(float(t.get("quoteVolume") or 0.0), 0),
+                        funding_rate_pct=self._funding_rates_pct.get(sym, 0.01),
+                        sparkline=list(self._sparklines[sym]),
+                    )
+                )
+            self._market_source = f"{self._exchange_id.upper()} 实时行情"
+
+        for m in markets:
+            price_map[m.symbol.split("/")[0]] = m.price
+
+        bal_raw = exchange.fetch_balance()
+        totals = bal_raw.get("total", {}) or {}
+        frees = bal_raw.get("free", {}) or {}
+        useds = bal_raw.get("used", {}) or {}
+
+        stablecoins = {"USDT", "USDC", "BUSD", "USD", "FDUSD", "TUSD"}
+        missing_assets = [
+            asset
+            for asset, val in totals.items()
+            if float(val or 0.0) > 1e-8
+            and asset not in stablecoins
+            and asset not in price_map
+        ]
+
+        now = time.monotonic()
+        if missing_assets and (now - self._last_extra_price_ts) > 15.0:
+            pricing_ex = self._public_exchange or exchange
+            extra_syms = [f"{a}/USDT" for a in missing_assets[:30]]
+            try:
+                extra_tickers = pricing_ex.fetch_tickers(extra_syms)
+                for sym, t in extra_tickers.items():
+                    p = float(t.get("last") or t.get("close") or 0.0)
+                    if p > 0:
+                        self._extra_price_cache[sym.split("/")[0]] = p
+            except Exception:  # noqa: BLE001
+                pass
+            self._last_extra_price_ts = now
+
+        price_map.update(self._extra_price_cache)
+
+        balances: list[BalanceItem] = []
+        total_usd = 0.0
+        for asset, tot_val in totals.items():
+            tot = float(tot_val or 0.0)
+            if tot <= 1e-8:
+                continue
+            free_v = float(frees.get(asset, 0.0) or 0.0)
+            used_v = float(useds.get(asset, 0.0) or 0.0)
+            usd_val = tot if asset in stablecoins else tot * price_map.get(asset, 0.0)
+            total_usd += usd_val
+            balances.append(
+                BalanceItem(
+                    asset=asset,
+                    free=round(free_v, 6),
+                    used=round(used_v, 6),
+                    total=round(tot, 6),
+                    usd_value=round(usd_val, 2),
+                    unrealized_pnl=0.0,
+                )
+            )
+
+        if (now - self._last_trades_fetch_ts) > 12.0:
+            self._refresh_live_trades(exchange)
+            self._last_trades_fetch_ts = now
+
+        free_usdt = float(frees.get("USDT", 0.0) or 0.0)
+        if free_usdt > 1.0:
+            self._live_available_capital = round(free_usdt, 2)
+        else:
+            free_stables = sum(float(frees.get(s, 0.0) or 0.0) for s in stablecoins)
+            self._live_available_capital = round(free_stables, 2)
+
+        balances.sort(key=lambda b: b.usd_value, reverse=True)
+        return markets, balances[:12], round(total_usd, 2)
+
+    def _refresh_live_trades(self, exchange: ccxt.Exchange) -> None:
+        logs: list[ExecutionLog] = []
+        total_fee = 0.0
+        for sym in DEFAULT_SYMBOLS[:6]:
+            try:
+                trades = exchange.fetch_my_trades(sym, limit=25)
+            except Exception:  # noqa: BLE001
+                continue
+            for tr in trades:
+                ts_ms = tr.get("timestamp")
+                if ts_ms is not None and int(ts_ms) < self._live_reset_epoch_ms:
+                    continue
+                ts_str = (
+                    datetime.fromtimestamp(ts_ms / 1000.0).astimezone().strftime("%H:%M:%S")
+                    if ts_ms
+                    else _now_iso()
+                )
+                fee_obj = tr.get("fee") or {}
+                fee_cost = float(fee_obj.get("cost") or 0.0)
+                total_fee += fee_cost
+                side_raw = str(tr.get("side") or "buy").upper()
+                side: Literal["BUY", "SELL"] = "SELL" if side_raw == "SELL" else "BUY"
+                tr_price = float(tr.get("price") or 0.0)
+                tr_qty = float(tr.get("amount") or 0.0)
+                tr_notional = float(tr.get("cost") or (tr_price * tr_qty))
+                fee_pct = round((fee_cost / tr_notional) * 100.0, 4) if tr_notional > 0 else 0.0
+                logs.append(
+                    ExecutionLog(
+                        timestamp=ts_str,
+                        strategy_id="exchange-account",
+                        strategy_name=f"{self._exchange_id.upper()} 账户成交",
+                        symbol=sym,
+                        side=side,
+                        price=round(tr_price, 4),
+                        signal_price=round(tr_price, 4),
+                        qty=round(tr_qty, 6),
+                        notional_usdt=round(tr_notional, 2),
+                        fee=round(fee_cost, 6),
+                        fee_rate_pct=fee_pct,
+                        slippage_usdt=0.0,
+                        slippage_bps=0.0,
+                        realized_pnl=None,
+                        order_type=str(tr.get("type") or "MARKET").upper(),
+                        status="FILLED",
+                    )
+                )
+        logs.sort(key=lambda item: item.timestamp, reverse=True)
+        self._live_account_logs = deque(logs[:50], maxlen=50)
+        self._live_account_fees = round(total_fee, 4)
+
+    def _overlay_strategy_positions(
+        self, balances: list[BalanceItem], prices: dict[str, float]
+    ) -> list[BalanceItem]:
+        """Overlay active strategy positions & unrealized PnL onto the asset balances table."""
+        pos_by_asset: dict[str, float] = {}
+        upnl_by_asset: dict[str, float] = {}
+        for s in self._engine.strategies:
+            if s.pro_legs:
+                for sym, (signed_qty, entry_p) in s.pro_legs.items():
+                    coin = sym.split("/")[0]
+                    cur_p = prices.get(sym, entry_p)
+                    pos_by_asset[coin] = pos_by_asset.get(coin, 0.0) + signed_qty
+                    upnl_by_asset[coin] = upnl_by_asset.get(coin, 0.0) + (
+                        signed_qty * (cur_p - entry_p)
+                    )
+            elif s.pos_side != 0 and s.pos_symbol and s.pos_qty > 0:
+                coin = s.pos_symbol.split("/")[0]
+                pos_by_asset[coin] = pos_by_asset.get(coin, 0.0) + s.pos_side * s.pos_qty
+                upnl_by_asset[coin] = upnl_by_asset.get(coin, 0.0) + s.unrealized_pnl
+
+        by_asset = {b.asset: b for b in balances}
+        for coin, signed_qty in pos_by_asset.items():
+            if coin in by_asset:
+                by_asset[coin].strategy_pos = round(signed_qty, 5)
+                by_asset[coin].unrealized_pnl = round(upnl_by_asset.get(coin, 0.0), 2)
+            else:
+                p = prices.get(f"{coin}/USDT", 0.0)
+                balances.append(
+                    BalanceItem(
+                        asset=coin,
+                        free=0.0,
+                        used=0.0,
+                        strategy_pos=round(signed_qty, 5),
+                        total=round(abs(signed_qty), 5),
+                        usd_value=round(abs(signed_qty) * p, 2),
+                        unrealized_pnl=round(upnl_by_asset.get(coin, 0.0), 2),
+                    )
+                )
+        balances.sort(key=lambda b: (abs(b.strategy_pos) > 0, b.usd_value), reverse=True)
+        return balances[:12]
+
+    def _fetch_live_positions(self, exchange: ccxt.Exchange) -> list[PositionItem]:
+        """Fetch real open perpetual futures positions when connected in futures mode."""
+        if self._market_type != "future":
+            return []
+        if not hasattr(exchange, "fetch_positions"):
+            return []
+        items: list[PositionItem] = []
+        try:
+            raw_positions = exchange.fetch_positions()
+        except Exception:  # noqa: BLE001
+            return []
+
+        for p in raw_positions or []:
+            contracts = float(p.get("contracts") or 0.0)
+            if abs(contracts) <= 1e-8:
+                continue
+            side_raw = str(p.get("side") or "").upper()
+            side: Literal["LONG", "SHORT"] = "SHORT" if side_raw == "SHORT" else "LONG"
+            sym = str(p.get("symbol") or "").replace(":USDT", "")
+            items.append(
+                PositionItem(
+                    symbol=sym,
+                    side=side,
+                    contracts=round(abs(contracts), 5),
+                    entry_price=round(float(p.get("entryPrice") or 0.0), 4),
+                    mark_price=round(float(p.get("markPrice") or 0.0), 4),
+                    liquidation_price=round(float(p.get("liquidationPrice") or 0.0), 4),
+                    leverage=int(p.get("leverage") or self._leverage),
+                    unrealized_pnl=round(float(p.get("unrealizedPnl") or 0.0), 2),
+                    margin_usdt=round(
+                        float(p.get("initialMargin") or p.get("collateral") or 0.0), 2
+                    ),
+                )
+            )
+        items.sort(key=lambda x: abs(x.unrealized_pnl), reverse=True)
+        return items
+
+    def _refresh_open_orders(self, exchange: ccxt.Exchange) -> None:
+        """Recover existing open orders from exchange on startup and live polling."""
+        items: list[OpenOrderItem] = []
+        raw_orders: list[dict[str, object]] = []
+        try:
+            raw_orders = exchange.fetch_open_orders()
+        except Exception:  # noqa: BLE001
+            for sym in DEFAULT_SYMBOLS:
+                target_sym = f"{sym}:USDT" if self._market_type == "future" else sym
+                try:
+                    raw_orders.extend(exchange.fetch_open_orders(target_sym))
+                except Exception:  # noqa: BLE001
+                    continue
+
+        for o in raw_orders or []:
+            ts_ms = o.get("timestamp")
+            ts_str = (
+                datetime.fromtimestamp(float(ts_ms) / 1000.0).astimezone().strftime("%H:%M:%S")
+                if ts_ms
+                else _now_iso()
+            )
+            side_raw = str(o.get("side") or "buy").upper()
+            side: Literal["BUY", "SELL"] = "SELL" if side_raw == "SELL" else "BUY"
+            items.append(
+                OpenOrderItem(
+                    order_id=str(o.get("id") or ""),
+                    symbol=str(o.get("symbol") or "").replace(":USDT", ""),
+                    side=side,
+                    order_type=str(o.get("type") or "LIMIT").upper(),
+                    price=round(float(o.get("price") or 0.0), 4),
+                    amount=round(float(o.get("amount") or 0.0), 6),
+                    filled=round(float(o.get("filled") or 0.0), 6),
+                    remaining=round(float(o.get("remaining") or o.get("amount") or 0.0), 6),
+                    status=str(o.get("status") or "open").upper(),
+                    timestamp=ts_str,
+                )
+            )
+        items.sort(key=lambda x: x.timestamp, reverse=True)
+        self._live_open_orders = items[:30]
+        self._last_open_orders_ts = time.monotonic()
+
+    def cancel_open_order(self, order_id: str, symbol: str) -> bool:
+        """Cancel an open order on the connected exchange and refresh open orders."""
+        exchange = self._exchange
+        if exchange is None or self._mode != "live":
+            return False
+        target_sym = (
+            f"{symbol}:USDT"
+            if self._market_type == "future" and ":" not in symbol
+            else symbol
+        )
+        try:
+            exchange.cancel_order(order_id, target_sym)
+            self._refresh_open_orders(exchange)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            self._last_error = f"撤单失败 ({symbol} #{order_id}): {exc}"
+            return False
+
+    def _attach_market_indicators(self, markets: list[MarketTicker]) -> list[MarketTicker]:
+        for m in markets:
+            ind = self._engine.get_market_indicators(m.symbol)
+            m.tech_signal = ind.signal_label
+            m.tech_tone = ind.signal_tone
+            m.tech_detail = ind.detail
+            w = self._whale_signals.get(m.symbol)
+            if w is not None:
+                m.whale_signal = w.label
+                m.whale_tone = w.tone
+                m.whale_detail = w.detail
+        return markets
+
+    def get_snapshot(self) -> DashboardSnapshot:
+        """Return full real-time dashboard snapshot with live market-tracking strategy updates."""
+        exchange = self._exchange
+        if self._resetting:
+            return self._build_demo_snapshot(advance=False)
+        if self._mode == "live" and exchange is not None:
+            try:
+                now = time.monotonic()
+                with self._exchange_io_lock:
+                    markets, balances, total_eq = self._fetch_live_markets_and_balances(exchange)
+                    positions = self._fetch_live_positions(exchange)
+                    if (now - self._last_open_orders_ts) > 6.0:
+                        self._refresh_open_orders(exchange)
+                avail_cap = self.current_available_capital()
+                self._engine.sync_capital_pool(avail_cap)
+                # Drive real-time strategies against live market prices!
+                self._refresh_futures_pro_targets_async()
+                self._refresh_whale_flow_async()
+                self._engine.on_market_tick(
+                    self._prices,
+                    self._changes_24h,
+                    funding_rates_pct=self._funding_rates_pct,
+                    futures_pro_targets=dict(self._futures_pro_targets),
+                    whale_signals=dict(self._whale_signals),
+                    exchange=exchange,
+                    is_sandbox=self._sandbox,
+                )
+                balances = self._overlay_strategy_positions(balances, self._prices)
+                markets = self._attach_market_indicators(markets)
+                self._live_equity_history.append(
+                    EquityPoint(timestamp=_now_iso(), equity=total_eq)
+                )
+                cur_trades = sum(s.trades_count for s in self._engine.strategies)
+                if cur_trades != self._last_saved_trade_count and (
+                    now - self._last_runtime_save_ts
+                ) >= 10.0:
+                    self._save_runtime_state()
+                self._last_error = None
+            except Exception as exc:  # noqa: BLE001
+                self._last_error = f"实时刷新异常（保留最近数据）: {exc}"
+                return self._build_demo_snapshot(advance=False)
+
+            eq_values = [pt.equity for pt in self._live_equity_history]
+            start_eq = eq_values[0] if eq_values else total_eq
+            session_pnl = round(total_eq - start_eq, 2)
+            session_pct = round((session_pnl / start_eq) * 100.0, 2) if start_eq > 0 else 0.0
+            strat_items = [_to_strategy_item(s) for s in self._engine.strategies]
+            total_fees = round(self._live_account_fees + self._engine.total_strategy_fees, 2)
+            alloc_total = round(sum(s.allocated_capital for s in strat_items), 2)
+            rem_cap = round(max(0.0, avail_cap - alloc_total), 2)
+
+            return DashboardSnapshot(
+                connection=self._connection_status(),
+                pnl=PnLSummary(
+                    total_equity=total_eq,
+                    available_capital=avail_cap,
+                    allocated_capital_total=alloc_total,
+                    remaining_capital=rem_cap,
+                    daily_pnl=session_pnl,
+                    daily_pnl_pct=session_pct,
+                    total_return_pct=session_pct,
+                    strategy_pnl=self._engine.total_strategy_pnl,
+                    market_leader=self._find_market_leader(markets),
+                    max_drawdown_pct=self._calc_max_dd(eq_values),
+                    sharpe_ratio=self._calc_sharpe(eq_values),
+                    total_fees=total_fees,
+                ),
+                equity_curve=list(self._live_equity_history),
+                balances=balances,
+                positions=positions,
+                open_orders=list(self._live_open_orders),
+                markets=markets,
+                strategies=strat_items,
+                logs=self._merged_logs(),
+            )
+
+        return self._build_demo_snapshot(advance=True)
+
+    def _build_demo_snapshot(self, advance: bool) -> DashboardSnapshot:
+        live_markets = self._fetch_public_markets()
+        if advance:
+            if live_markets is None:
+                # Offline synthetic price drift when no external internet
+                for sym in DEFAULT_SYMBOLS:
+                    drift = self._rng.uniform(-0.0035, 0.0038)
+                    self._prices[sym] = max(0.01, self._prices[sym] * (1.0 + drift))
+                    chg = ((self._prices[sym] / self._open_24h[sym]) - 1.0) * 100.0
+                    self._changes_24h[sym] = round(chg, 2)
+                    self._sparklines[sym].append(round(self._prices[sym], 4))
+
+            self._engine.on_market_tick(
+                self._prices,
+                self._changes_24h,
+                funding_rates_pct=self._funding_rates_pct,
+                futures_pro_targets=dict(self._futures_pro_targets),
+                whale_signals=dict(self._whale_signals),
+                exchange=None,
+                is_sandbox=False,
+            )
+            cur_trades = sum(s.trades_count for s in self._engine.strategies)
+            if cur_trades != self._last_saved_trade_count and (
+                time.monotonic() - self._last_runtime_save_ts
+            ) >= 10.0:
+                self._save_runtime_state()
+            new_eq = round(max(100.0, self._demo_base_equity + self._engine.total_strategy_pnl), 2)
+            self._equity_history.append(EquityPoint(timestamp=_now_iso(), equity=new_eq))
+
+        eq_values = [pt.equity for pt in self._equity_history]
+        total_eq = eq_values[-1]
+        daily_base = eq_values[max(0, len(eq_values) - 20)]
+        daily_pnl = round(total_eq - daily_base, 2)
+        daily_pct = round((daily_pnl / daily_base) * 100.0, 2) if daily_base > 0 else 0.0
+        total_ret_pct = round(((total_eq / self._initial_equity) - 1.0) * 100.0, 2)
+
+        if live_markets is not None:
+            markets = live_markets
+        else:
+            markets = []
+            for sym in DEFAULT_SYMBOLS:
+                p = self._prices[sym]
+                chg = self._changes_24h[sym]
+                spark = list(self._sparklines[sym])
+                markets.append(
+                    MarketTicker(
+                        symbol=sym,
+                        price=round(p, 4 if p < 10 else 2),
+                        change_24h_pct=round(chg, 2),
+                        high_24h=round(max(spark) * 1.008, 4 if p < 10 else 2),
+                        low_24h=round(min(spark) * 0.992, 4 if p < 10 else 2),
+                        quote_volume_24h=round(self._rng.uniform(8.0e7, 2.4e9), 0),
+                        funding_rate_pct=round(self._rng.uniform(-0.005, 0.018), 4),
+                        sparkline=spark,
+                    )
+                )
+
+        eth_p = self._prices["ETH/USDT"]
+        btc_p = self._prices["BTC/USDT"]
+        usdt_bal = round(total_eq * 0.56, 2)
+        eth_qty = round((total_eq * 0.28) / eth_p, 4)
+        btc_qty = round((total_eq * 0.16) / btc_p, 5)
+
+        balances = [
+            BalanceItem(
+                asset="USDT",
+                free=round(usdt_bal * 0.72, 2),
+                used=round(usdt_bal * 0.28, 2),
+                total=usdt_bal,
+                usd_value=usdt_bal,
+                unrealized_pnl=0.0,
+            ),
+            BalanceItem(
+                asset="ETH",
+                free=round(eth_qty * 0.35, 4),
+                used=round(eth_qty * 0.65, 4),
+                total=eth_qty,
+                usd_value=round(eth_qty * eth_p, 2),
+                unrealized_pnl=0.0,
+            ),
+            BalanceItem(
+                asset="BTC",
+                free=round(btc_qty * 0.5, 5),
+                used=round(btc_qty * 0.5, 5),
+                total=btc_qty,
+                usd_value=round(btc_qty * btc_p, 2),
+                unrealized_pnl=0.0,
+            ),
+        ]
+
+        balances = self._overlay_strategy_positions(balances, self._prices)
+        markets = self._attach_market_indicators(markets)
+        avail_cap = self.current_available_capital()
+        self._engine.sync_capital_pool(avail_cap)
+        strat_items = [_to_strategy_item(s) for s in self._engine.strategies]
+        alloc_total = round(sum(s.allocated_capital for s in strat_items), 2)
+        rem_cap = round(max(0.0, avail_cap - alloc_total), 2)
+
+        return DashboardSnapshot(
+            connection=self._connection_status(),
+            pnl=PnLSummary(
+                total_equity=total_eq,
+                available_capital=avail_cap,
+                allocated_capital_total=alloc_total,
+                remaining_capital=rem_cap,
+                daily_pnl=daily_pnl,
+                daily_pnl_pct=daily_pct,
+                total_return_pct=total_ret_pct,
+                strategy_pnl=self._engine.total_strategy_pnl,
+                market_leader=self._find_market_leader(markets),
+                max_drawdown_pct=self._calc_max_dd(eq_values),
+                sharpe_ratio=self._calc_sharpe(eq_values),
+                total_fees=self._engine.total_strategy_fees,
+            ),
+            equity_curve=list(self._equity_history),
+            balances=balances,
+            markets=markets,
+            strategies=strat_items,
+            logs=self._merged_logs(),
+        )
+
+    @staticmethod
+    def _calc_max_dd(values: list[float]) -> float:
+        if len(values) < 2:
+            return 0.0
+        peak = values[0]
+        max_dd = 0.0
+        for v in values:
+            if v > peak:
+                peak = v
+            if peak > 0:
+                dd = (peak - v) / peak
+                if dd > max_dd:
+                    max_dd = dd
+        return round(max_dd * 100.0, 2)
+
+    @staticmethod
+    def _calc_sharpe(values: list[float]) -> float:
+        if len(values) < 3:
+            return 0.0
+        rets = [
+            (values[i] / values[i - 1]) - 1.0
+            for i in range(1, len(values))
+            if values[i - 1] > 0
+        ]
+        if len(rets) < 2:
+            return 0.0
+        mean_r = sum(rets) / len(rets)
+        var = sum((r - mean_r) ** 2 for r in rets) / (len(rets) - 1)
+        std = math.sqrt(var)
+        if std <= 1e-12:
+            return 0.0
+        return round((mean_r / std) * math.sqrt(365 * 24), 2)

@@ -1,0 +1,114 @@
+"""Unit tests for the zero-lookahead Futures backtest engine and FuturesPro strategy."""
+
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+
+from quant.backtest.futures_engine import (
+    FuturesBacktestConfig,
+    run_futures_portfolio_backtest,
+    verify_zero_lookahead,
+)
+from quant.strategies.futures_pro import (
+    FuturesProConfig,
+    generate_futures_pro_weights,
+    run_futures_pro_backtest,
+)
+
+
+def _synthetic_futures_universe(n_bars: int = 750, seed: int = 123) -> dict[str, pd.DataFrame]:
+    rng = np.random.default_rng(seed)
+    idx = pd.date_range("2026-01-01", periods=n_bars, freq="1h", tz="UTC")
+    out: dict[str, pd.DataFrame] = {}
+    for i, sym in enumerate(["BTC", "ETH", "SOL", "BNB"]):
+        drift = 0.0005 if i % 2 == 0 else -0.0005
+        rets = rng.normal(drift, 0.008, size=n_bars)
+        close = 100.0 * np.exp(np.cumsum(rets))
+        open_p = np.concatenate([[close[0]], close[:-1]])
+        high = np.maximum(open_p, close) * 1.004
+        low = np.minimum(open_p, close) * 0.996
+        out[sym] = pd.DataFrame(
+            {"open": open_p, "high": high, "low": low, "close": close, "volume": 1000.0},
+            index=idx,
+        )
+    return out
+
+
+def test_futures_pro_has_strictly_zero_lookahead_bias() -> None:
+    universe = _synthetic_futures_universe(n_bars=700, seed=7)
+    cfg = FuturesProConfig(
+        slow_horizons=(72, 144),
+        fast_confirm_span=12,
+        mid_confirm_span=48,
+        donchian_window=96,
+        atr_window=24,
+        vol_span=48,
+        use_dd_throttle=True,
+    )
+    assert verify_zero_lookahead(lambda d: generate_futures_pro_weights(d, cfg), universe) is True
+
+
+def test_futures_engine_triggers_intrabar_liquidation() -> None:
+    idx = pd.date_range("2026-01-01", periods=5, freq="1h", tz="UTC")
+    ohlcv = {
+        "BTC": pd.DataFrame(
+            {
+                "open": [100.0, 100.0, 100.0, 100.0, 100.0],
+                "high": [101.0, 101.0, 101.0, 101.0, 101.0],
+                # Bar 2 crashes -15% intrabar -> 10x long loses -150% -> liquidated!
+                "low": [99.0, 99.0, 85.0, 99.0, 99.0],
+                "close": [100.0, 100.0, 98.0, 100.0, 100.0],
+                "volume": [1000.0] * 5,
+            },
+            index=idx,
+        )
+    }
+    weights = pd.DataFrame({"BTC": [10.0, 10.0, 10.0, 10.0, 10.0]}, index=idx)
+    res = run_futures_portfolio_backtest(
+        ohlcv,
+        weights,
+        FuturesBacktestConfig(max_gross_leverage=10.0),
+    )
+    assert res.metrics.liquidated is True
+    assert res.metrics.final_equity == 0.0
+
+
+def test_futures_pro_backtest_runs_cleanly_on_synthetic_trends() -> None:
+    universe = _synthetic_futures_universe(n_bars=700, seed=99)
+    cfg = FuturesProConfig(
+        slow_horizons=(72, 144),
+        fast_confirm_span=12,
+        mid_confirm_span=48,
+        donchian_window=96,
+        atr_window=24,
+        vol_span=48,
+    )
+    res = run_futures_pro_backtest(universe, cfg)
+    assert res.metrics.liquidated is False
+    assert res.metrics.final_equity > 0.0
+    assert res.metrics.avg_gross_leverage <= cfg.max_gross_leverage + 1e-6
+
+
+def test_futures_pro_v5_default_has_strictly_zero_lookahead_bias() -> None:
+    universe = _synthetic_futures_universe(n_bars=750, seed=42)
+    cfg = FuturesProConfig(
+        slow_horizons=(72, 144),
+        fast_confirm_span=12,
+        mid_confirm_span=48,
+        donchian_window=96,
+        atr_window=24,
+        vol_span=48,
+        btc_fast_span=24,
+        btc_slow_span=96,
+        w_tsmom=0.15,
+        w_chandelier=0.15,
+        w_supertrend_6h=0.30,
+        w_supertrend_8h=0.40,
+        use_btc_regime_filter=True,
+    )
+    assert verify_zero_lookahead(lambda d: generate_futures_pro_weights(d, cfg), universe) is True
+    res = run_futures_pro_backtest(universe, cfg)
+    assert res.metrics.liquidated is False
+    assert res.metrics.avg_gross_leverage > 0.1
+    assert res.metrics.avg_gross_leverage <= cfg.max_gross_leverage + 1e-6

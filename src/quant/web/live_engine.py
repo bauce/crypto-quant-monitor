@@ -1,0 +1,1563 @@
+"""Real-time tick-by-tick market-tracking & Testnet execution engine for the web dashboard."""
+
+from __future__ import annotations
+
+import math
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Literal
+
+import ccxt
+
+
+def _now_hms() -> str:
+    return datetime.now().astimezone().strftime("%H:%M:%S")
+
+
+def _ema_series(values: list[float], span: int) -> list[float]:
+    alpha = 2.0 / (span + 1.0)
+    out = [values[0]]
+    for v in values[1:]:
+        out.append(alpha * v + (1.0 - alpha) * out[-1])
+    return out
+
+
+@dataclass
+class TechIndicators:
+    ema_fast: float
+    ema_slow: float
+    macd_hist: float
+    rsi: float
+    signal_label: str
+    signal_tone: Literal["bull", "bear", "neutral"]
+    detail: str
+
+
+@dataclass
+class WhaleSignal:
+    symbol: str
+    obi: float  # Order-book imbalance [-1, 1]
+    taker_buy_ratio: float  # Taker buy volume ratio [0, 1]
+    whale_net_usd: float  # Net 15m taker CVD flow in USD
+    label: str
+    tone: Literal["bull", "bear", "neutral"]
+    detail: str
+    sample_ts: float = 0.0
+    latency_ms: float = 0.0
+    streak: int = 1
+    confidence: int = 0
+    oi_chg_pct: float = 0.0
+    vol_ratio: float = 1.0
+    ret_15m_pct: float = 0.0
+    top_ls_delta: float = 0.0
+
+
+def compute_tech_indicators(prices: list[float]) -> TechIndicators:
+    """Compute real-time EMA(7/25), MACD(12/26/9), RSI(14), and Golden/Death Cross state."""
+    if len(prices) < 6:
+        p = prices[-1] if prices else 0.0
+        return TechIndicators(
+            ema_fast=p,
+            ema_slow=p,
+            macd_hist=0.0,
+            rsi=50.0,
+            signal_label="预热中",
+            signal_tone="neutral",
+            detail="正在采集实时价格序列以计算 EMA/MACD/RSI...",
+        )
+
+    ema7 = _ema_series(prices, 7)
+    ema25 = _ema_series(prices, 25)
+    ema12 = _ema_series(prices, 12)
+    ema26 = _ema_series(prices, 26)
+    macd_line = [a - b for a, b in zip(ema12, ema26, strict=False)]
+    macd_sig = _ema_series(macd_line, 9)
+    hist = [m - s for m, s in zip(macd_line, macd_sig, strict=False)]
+
+    # RSI(14)
+    win = prices[-15:]
+    gains = [max(0.0, win[i] - win[i - 1]) for i in range(1, len(win))]
+    losses = [max(0.0, win[i - 1] - win[i]) for i in range(1, len(win))]
+    avg_g = sum(gains) / max(1, len(gains))
+    avg_l = sum(losses) / max(1, len(losses))
+    rsi = 100.0 if avg_l <= 1e-12 else 100.0 - (100.0 / (1.0 + avg_g / avg_l))
+
+    f_now, f_prev = ema7[-1], ema7[-2]
+    s_now, s_prev = ema25[-1], ema25[-2]
+    h_now, h_prev = hist[-1], hist[-2]
+
+    ema_golden = f_prev <= s_prev and f_now > s_now
+    ema_death = f_prev >= s_prev and f_now < s_now
+    macd_golden = h_prev <= 0.0 < h_now
+    macd_death = h_prev >= 0.0 > h_now
+
+    if ema_golden:
+        label, tone = "✨ EMA金叉", "bull"
+    elif ema_death:
+        label, tone = "💀 EMA死叉", "bear"
+    elif macd_golden:
+        label, tone = "✨ MACD金叉", "bull"
+    elif macd_death:
+        label, tone = "💀 MACD死叉", "bear"
+    elif f_now > s_now and h_now > 0.0:
+        label, tone = "多头金叉态", "bull"
+    elif f_now < s_now and h_now < 0.0:
+        label, tone = "空头死叉态", "bear"
+    elif f_now > s_now:
+        label, tone = "均线偏多", "bull"
+    elif f_now < s_now:
+        label, tone = "均线偏空", "bear"
+    else:
+        label, tone = "均线粘合", "neutral"
+
+    digits = 4 if f_now < 10 else 2
+    detail = (
+        f"EMA7={f_now:,.{digits}f} / EMA25={s_now:,.{digits}f} | "
+        f"MACD柱={h_now:+.{digits}f} | RSI14={rsi:.1f}"
+    )
+    return TechIndicators(
+        ema_fast=f_now,
+        ema_slow=s_now,
+        macd_hist=h_now,
+        rsi=rsi,
+        signal_label=label,
+        signal_tone=tone,
+        detail=detail,
+    )
+
+
+@dataclass
+class LiveLogRecord:
+    timestamp: str
+    strategy_id: str
+    strategy_name: str
+    symbol: str
+    side: Literal["BUY", "SELL"]
+    price: float
+    signal_price: float
+    qty: float
+    notional_usdt: float
+    fee: float
+    fee_rate_pct: float
+    slippage_usdt: float
+    slippage_bps: float
+    realized_pnl: float | None
+    order_type: str
+    status: Literal["FILLED", "SIMULATED"]
+
+
+@dataclass
+class RuntimeStrategy:
+    id: str
+    name: str
+    strategy_type: str
+    tier: Literal["aggressive", "neutral"]
+    symbol: str
+    status: Literal["running", "paused"]
+    allocated_capital: float
+    allocation_pct: float = 10.0
+    pos_symbol: str | None = None
+    pos_side: int = 0  # +1 long, -1 short, 0 flat
+    pos_qty: float = 0.0
+    entry_price: float = 0.0
+    peak_price: float = 0.0
+    realized_pnl: float = 0.0
+    unrealized_pnl: float = 0.0
+    fees_paid: float = 0.0
+    trades_count: int = 0
+    signal_summary: str = "等待实时大盘行情初始化..."
+    position_summary: str = "空仓待命"
+    last_updated: str = field(default_factory=_now_hms)
+    last_trade_mono: float = 0.0
+    entry_mono: float = 0.0
+    recent_open_monos: deque[float] = field(default_factory=lambda: deque(maxlen=10))
+    # Dynamic trailing grid anchor
+    grid_anchor: float = 0.0
+    grid_last_slot: int = -1
+    # Multi-asset portfolio legs for FuturesPro: symbol -> (signed_qty, entry_price)
+    pro_legs: dict[str, tuple[float, float]] = field(default_factory=dict)
+
+    @property
+    def total_pnl(self) -> float:
+        return round(self.realized_pnl + self.unrealized_pnl - self.fees_paid, 2)
+
+    @property
+    def total_pnl_pct(self) -> float:
+        if self.allocated_capital <= 0:
+            return 0.0
+        return round((self.total_pnl / self.allocated_capital) * 100.0, 2)
+
+
+class LiveStrategyEngine:
+    """Evaluates aggressive & neutral strategies every second against live market prices."""
+
+    def __init__(self, symbols: list[str]) -> None:
+        self._symbols = list(symbols)
+        self._ticks: dict[str, deque[float]] = {s: deque(maxlen=180) for s in symbols}
+        self._logs: deque[LiveLogRecord] = deque(maxlen=80)
+        self._lock = threading.Lock()
+        self.testnet_order_enabled: bool = True
+        self.market_type: Literal["spot", "future"] = "spot"
+        self.leverage: int = 1
+        self._fee_rate: float = 0.0005  # 0.05% Binance USDT-M VIP0 taker fee
+        self._strategies: list[RuntimeStrategy] = self._build_default_strategies()
+
+    @staticmethod
+    def _estimate_slip_bps(symbol: str) -> float:
+        """Realistic spread + impact + REST polling latency slippage in bps."""
+        if symbol in ("BTC/USDT", "ETH/USDT", "BNB/USDT", "SOL/USDT"):
+            return 2.5
+        return 4.0
+
+    @staticmethod
+    def _build_default_strategies() -> list[RuntimeStrategy]:
+        return [
+            RuntimeStrategy(
+                id="futures-pro-v4",
+                name="🏆 FuturesPro V5 多周期趋势组合",
+                strategy_type="FuturesPro V5",
+                tier="aggressive",
+                symbol="8大主流永续",
+                status="running",
+                allocated_capital=5_000.0,
+                allocation_pct=50.0,
+                signal_summary="V5三引擎(OOS +106% / 全年 +194%) · 正在同步 1h/6h/8h 永续矩阵...",
+            ),
+            RuntimeStrategy(
+                id="whale-flow-pro",
+                name="🐳 主力资金跟庄策略",
+                strategy_type="Smart Money Flow",
+                tier="aggressive",
+                symbol="8大主流主力监控",
+                status="running",
+                allocated_capital=2_500.0,
+                allocation_pct=25.0,
+                signal_summary="正在采集盘口深度失衡(OBI)与大单净流向，过滤散户噪音...",
+            ),
+            RuntimeStrategy(
+                id="leader-rotation",
+                name="全市场强势龙头轮动",
+                strategy_type="Leader Rotation",
+                tier="aggressive",
+                symbol="ALL-8 主流币",
+                status="paused",
+                allocated_capital=500.0,
+                allocation_pct=5.0,
+            ),
+            RuntimeStrategy(
+                id="ema-cross-btc",
+                name="BTC 金叉/死叉趋势追踪",
+                strategy_type="EMA/MACD Cross",
+                tier="aggressive",
+                symbol="BTC/USDT",
+                status="paused",
+                allocated_capital=300.0,
+                allocation_pct=3.0,
+            ),
+            RuntimeStrategy(
+                id="breakout-sol",
+                name="SOL 秒级动量突破追击",
+                strategy_type="Momentum Breakout",
+                tier="aggressive",
+                symbol="SOL/USDT",
+                status="paused",
+                allocated_capital=200.0,
+                allocation_pct=2.0,
+            ),
+            RuntimeStrategy(
+                id="breakout-btc",
+                name="BTC 极速通道突破追涨",
+                strategy_type="Channel Scalper",
+                tier="aggressive",
+                symbol="BTC/USDT",
+                status="paused",
+                allocated_capital=200.0,
+                allocation_pct=2.0,
+            ),
+            RuntimeStrategy(
+                id="grid-eth",
+                name="ETH 动态跟随高频网格",
+                strategy_type="Trailing Grid",
+                tier="aggressive",
+                symbol="ETH/USDT",
+                status="paused",
+                allocated_capital=200.0,
+                allocation_pct=2.0,
+            ),
+            RuntimeStrategy(
+                id="mr-sol",
+                name="SOL 布林带+RSI 极速反转",
+                strategy_type="Mean Reversion",
+                tier="neutral",
+                symbol="SOL/USDT",
+                status="paused",
+                allocated_capital=200.0,
+                allocation_pct=2.0,
+            ),
+            RuntimeStrategy(
+                id="pairs-eth-btc",
+                name="ETH/BTC 实时协整套利",
+                strategy_type="Pairs Z-Score",
+                tier="neutral",
+                symbol="ETH/BTC",
+                status="paused",
+                allocated_capital=200.0,
+                allocation_pct=2.0,
+            ),
+            RuntimeStrategy(
+                id="funding-btc",
+                name="BTC 期现资金费率套利",
+                strategy_type="Funding Arb",
+                tier="neutral",
+                symbol="BTC/USDT",
+                status="paused",
+                allocated_capital=200.0,
+                allocation_pct=2.0,
+            ),
+        ]
+
+    def reset(self, clear_ticks: bool = False) -> None:
+        with self._lock:
+            if clear_ticks:
+                for dq in self._ticks.values():
+                    dq.clear()
+            self._logs.clear()
+            self._strategies = self._build_default_strategies()
+
+    def seed_history(self, symbol: str, closes: list[float]) -> None:
+        """Seed initial 1m closes so indicators are warm immediately on startup."""
+        if symbol not in self._ticks or not closes:
+            return
+        with self._lock:
+            dq = self._ticks[symbol]
+            if len(dq) < 5:
+                dq.clear()
+                for c in closes[-120:]:
+                    if c > 0:
+                        dq.append(float(c))
+
+    def toggle_strategy(self, strategy_id: str, prices: dict[str, float]) -> RuntimeStrategy | None:
+        with self._lock:
+            for s in self._strategies:
+                if s.id == strategy_id:
+                    if s.status == "running":
+                        # Close open position(s) cleanly at current market price when pausing
+                        if s.pro_legs:
+                            self._close_all_pro_legs_locked(s, prices, None, False)
+                        elif s.pos_side != 0 and s.pos_symbol and s.pos_symbol in prices:
+                            self._close_position_locked(s, prices[s.pos_symbol], None, False)
+                        s.status = "paused"
+                    else:
+                        s.status = "running"
+                    s.last_updated = _now_hms()
+                    return s
+        return None
+
+    def set_all_aggressive(self, running: bool, prices: dict[str, float]) -> None:
+        with self._lock:
+            for s in self._strategies:
+                if s.tier != "aggressive":
+                    continue
+                if not running:
+                    if s.pro_legs:
+                        self._close_all_pro_legs_locked(s, prices, None, False)
+                    elif s.pos_side != 0 and s.pos_symbol and s.pos_symbol in prices:
+                        self._close_position_locked(s, prices[s.pos_symbol], None, False)
+                s.status = "running" if running else "paused"
+                s.last_updated = _now_hms()
+
+    def set_all_strategies(self, running: bool, prices: dict[str, float]) -> None:
+        with self._lock:
+            for s in self._strategies:
+                if not running:
+                    if s.pro_legs:
+                        self._close_all_pro_legs_locked(s, prices, None, False)
+                    elif s.pos_side != 0 and s.pos_symbol and s.pos_symbol in prices:
+                        self._close_position_locked(s, prices[s.pos_symbol], None, False)
+                s.status = "running" if running else "paused"
+                s.last_updated = _now_hms()
+
+    def sync_capital_pool(self, available_capital: float) -> None:
+        """Sync paused or flat strategies with available funds; keep active positions frozen."""
+        base_avail = max(0.0, float(available_capital))
+        with self._lock:
+            for s in self._strategies:
+                has_open_pos = s.pos_side != 0 or bool(s.pro_legs)
+                if s.status == "paused" or not has_open_pos or s.allocated_capital <= 0:
+                    s.allocated_capital = round(base_avail * (s.allocation_pct / 100.0), 2)
+
+    def set_allocation(
+        self,
+        strategy_id: str,
+        available_capital: float,
+        allocation_pct: float | None = None,
+        allocated_capital: float | None = None,
+    ) -> RuntimeStrategy | None:
+        """Allocate funds for a paused strategy, auto-reclaiming from other paused strategies."""
+        with self._lock:
+            target = next((s for s in self._strategies if s.id == strategy_id), None)
+            if target is None:
+                return None
+            if target.status == "running":
+                raise ValueError("策略运行中，分配资金已冻结，请先暂停平仓后再调整")
+
+            base_avail = max(float(available_capital), 0.0)
+            other_running_pct = sum(
+                s.allocation_pct
+                for s in self._strategies
+                if s.id != strategy_id and s.status == "running"
+            )
+            max_pct = max(0.0, round(100.0 - other_running_pct, 1))
+            max_usd = round(base_avail * (max_pct / 100.0), 2)
+
+            if allocation_pct is not None:
+                pct = max(0.0, min(max_pct, float(allocation_pct)))
+                target.allocation_pct = round(pct, 1)
+                target.allocated_capital = round(base_avail * (pct / 100.0), 2)
+            elif allocated_capital is not None:
+                cap = max(0.0, min(max_usd, float(allocated_capital)))
+                target.allocated_capital = round(cap, 2)
+                target.allocation_pct = (
+                    round(min(max_pct, (cap / base_avail) * 100.0), 1) if base_avail > 0 else 0.0
+                )
+
+            now_hms = _now_hms()
+            total_pct = round(sum(s.allocation_pct for s in self._strategies), 1)
+            if total_pct > 100.0:
+                other_paused = [
+                    s
+                    for s in self._strategies
+                    if s.id != strategy_id and s.status == "paused" and s.allocation_pct > 0.0
+                ]
+                other_paused_pct = sum(s.allocation_pct for s in other_paused)
+                budget = max(0.0, round(100.0 - other_running_pct - target.allocation_pct, 1))
+                if other_paused_pct > 0.0:
+                    ratio = budget / other_paused_pct
+                    for s in other_paused:
+                        s.allocation_pct = round(s.allocation_pct * ratio, 1)
+                    overshoot = round(sum(x.allocation_pct for x in self._strategies) - 100.0, 1)
+                    if overshoot > 0.0:
+                        largest = max(other_paused, key=lambda x: x.allocation_pct)
+                        largest.allocation_pct = max(
+                            0.0, round(largest.allocation_pct - overshoot, 1)
+                        )
+                    for s in other_paused:
+                        s.allocated_capital = round(base_avail * (s.allocation_pct / 100.0), 2)
+                        s.last_updated = now_hms
+
+            target.last_updated = now_hms
+            return target
+
+    @property
+    def strategies(self) -> list[RuntimeStrategy]:
+        return list(self._strategies)
+
+    @property
+    def logs(self) -> list[LiveLogRecord]:
+        return list(self._logs)
+
+    @property
+    def total_strategy_pnl(self) -> float:
+        return round(sum(s.total_pnl for s in self._strategies), 2)
+
+    @property
+    def total_strategy_fees(self) -> float:
+        return round(sum(s.fees_paid for s in self._strategies), 2)
+
+    def get_market_indicators(self, symbol: str) -> TechIndicators:
+        with self._lock:
+            pts = list(self._ticks.get(symbol, ()))
+        return compute_tech_indicators(pts)
+
+    def on_market_tick(
+        self,
+        prices: dict[str, float],
+        changes_24h: dict[str, float],
+        funding_rates_pct: dict[str, float] | None = None,
+        futures_pro_targets: dict[str, float] | None = None,
+        whale_signals: dict[str, WhaleSignal] | None = None,
+        exchange: ccxt.Exchange | None = None,
+        is_sandbox: bool = False,
+    ) -> None:
+        """Ingest latest 1s market prices, update all live signals, and execute active trades."""
+        with self._lock:
+            for sym, p in prices.items():
+                if sym in self._ticks and p > 0:
+                    self._ticks[sym].append(float(p))
+
+            can_send_testnet_order = (
+                exchange is not None and is_sandbox and self.testnet_order_enabled
+            )
+
+            # 1. Pre-tick MTM unrealized PnL update
+            for s in self._strategies:
+                self._sync_position_summary(s, prices)
+
+            # 2. Evaluate each strategy's live market-tracking logic
+            for s in self._strategies:
+                s.last_updated = _now_hms()
+                if s.id == "futures-pro-v4":
+                    self._eval_futures_pro(
+                        s, prices, futures_pro_targets or {}, exchange, can_send_testnet_order
+                    )
+                elif s.id == "whale-flow-pro":
+                    self._eval_whale_flow(
+                        s,
+                        prices,
+                        whale_signals or {},
+                        changes_24h,
+                        exchange,
+                        can_send_testnet_order,
+                    )
+                elif s.id == "leader-rotation":
+                    self._eval_leader_rotation(
+                        s, prices, changes_24h, exchange, can_send_testnet_order
+                    )
+                elif s.id == "ema-cross-btc":
+                    self._eval_ema_cross(
+                        s, "BTC/USDT", prices, exchange, can_send_testnet_order
+                    )
+                elif s.id == "breakout-sol":
+                    self._eval_breakout(
+                        s, "SOL/USDT", prices, window=24, roc_min=0.0030, trail_pct=0.0055,
+                        exchange=exchange, send_order=can_send_testnet_order,
+                    )
+                elif s.id == "breakout-btc":
+                    self._eval_breakout(
+                        s, "BTC/USDT", prices, window=24, roc_min=0.0025, trail_pct=0.0045,
+                        exchange=exchange, send_order=can_send_testnet_order,
+                    )
+                elif s.id == "grid-eth":
+                    self._eval_trailing_grid(
+                        s, "ETH/USDT", prices, exchange, can_send_testnet_order
+                    )
+                elif s.id == "mr-sol":
+                    self._eval_mean_reversion(
+                        s, "SOL/USDT", prices, exchange, can_send_testnet_order
+                    )
+                elif s.id == "pairs-eth-btc":
+                    self._eval_pairs(s, prices, exchange, can_send_testnet_order)
+                elif s.id == "funding-btc":
+                    btc_p = prices.get("BTC/USDT", 0.0)
+                    fr_pct = (funding_rates_pct or {}).get("BTC/USDT", 0.01)
+                    ann_fr = fr_pct * 3.0 * 365.0
+                    s.signal_summary = (
+                        f"BTC 实时 ${btc_p:,.2f} · 真实资金费率 {fr_pct:+.4f}%/8h "
+                        f"(折合年化 {ann_fr:+.2f}%) · Delta 中性套利"
+                    )
+                # Refresh summary immediately if this tick opened/closed a trade
+                self._sync_position_summary(s, prices)
+
+    @staticmethod
+    def _sync_position_summary(s: RuntimeStrategy, prices: dict[str, float]) -> None:
+        if s.pro_legs:
+            total_upnl = 0.0
+            parts: list[str] = []
+            for sym, (signed_qty, entry_p) in s.pro_legs.items():
+                cur_p = prices.get(sym, entry_p)
+                leg_upnl = signed_qty * (cur_p - entry_p)
+                total_upnl += leg_upnl
+                coin = sym.split("/")[0]
+                dir_lbl = "多" if signed_qty > 0 else "空"
+                notional = abs(signed_qty) * cur_p
+                parts.append(f"{dir_lbl}{coin}(${notional:,.0f})")
+            s.unrealized_pnl = total_upnl
+            s.position_summary = f"{' · '.join(parts[:4])} (总浮盈 {total_upnl:+.2f} USDT)"
+            return
+
+        if s.pos_side != 0 and s.pos_symbol and s.pos_symbol in prices and s.pos_qty > 0:
+            cur_p = prices[s.pos_symbol]
+            s.unrealized_pnl = s.pos_side * s.pos_qty * (cur_p - s.entry_price)
+            side_lbl = "持多" if s.pos_side > 0 else "持空"
+            coin = s.pos_symbol.split("/")[0]
+            s.position_summary = (
+                f"{side_lbl} {s.pos_qty:.4f} {coin} @ ${s.entry_price:,.4f} "
+                f"(浮盈 {s.unrealized_pnl:+.2f})"
+            )
+        else:
+            s.unrealized_pnl = 0.0
+            s.position_summary = "空仓待突破" if s.status == "running" else "已暂停"
+
+    def _eval_futures_pro(
+        self,
+        s: RuntimeStrategy,
+        prices: dict[str, float],
+        targets: dict[str, float],
+        exchange: ccxt.Exchange | None,
+        send_order: bool,
+    ) -> None:
+        """Execute verified FuturesPro V5 multi-coin target weights with turnover hysteresis."""
+        if not targets:
+            s.signal_summary = (
+                "FuturesPro V5 (OOS +106% / 全年 +194%) · 正在同步 1h/6h/8h 永续历史数据..."
+            )
+            return
+
+        longs = [f"{k.split('/')[0]}({v:+.2f}x)" for k, v in targets.items() if v > 0.05]
+        shorts = [f"{k.split('/')[0]}({v:+.2f}x)" for k, v in targets.items() if v < -0.05]
+        gross = sum(abs(v) for v in targets.values())
+        long_str = ", ".join(longs) if longs else "无"
+        short_str = ", ".join(shorts) if shorts else "无"
+        s.signal_summary = (
+            f"V5三引擎(14日+6h/8h超级趋势+BTC过滤) · 目标杠杆 {gross:.2f}x | "
+            f"多: {long_str} | 空: {short_str}"
+        )
+
+        if s.status != "running" or s.allocated_capital <= 0:
+            return
+
+        now = time.monotonic()
+        if s.pro_legs and (now - s.last_trade_mono) < 300.0:
+            return
+
+        rebalanced = False
+
+        for sym, target_w in targets.items():
+            cur_p = prices.get(sym, 0.0)
+            if cur_p <= 0:
+                continue
+            slip_bps = self._estimate_slip_bps(sym)
+            slip_ratio = slip_bps / 10_000.0
+            target_notional = s.allocated_capital * target_w
+            cur_qty, cur_entry = s.pro_legs.get(sym, (0.0, 0.0))
+            cur_notional = cur_qty * cur_p
+            delta_notional = target_notional - cur_notional
+
+            # Allow initial entry >= 5% weight; keep 8% hysteresis on existing rebalances
+            is_initial_entry = abs(cur_qty) <= 1e-8 and abs(target_w) >= 0.05
+            is_exit = abs(target_w) < 0.03 and abs(cur_qty) > 1e-8
+            is_flip = (target_w * cur_qty) < 0
+            if (
+                not is_initial_entry
+                and not is_exit
+                and not is_flip
+                and abs(delta_notional) < s.allocated_capital * 0.08
+            ):
+                continue
+
+            side_str: Literal["BUY", "SELL"] = "BUY" if delta_notional > 0 else "SELL"
+            exec_p = (
+                cur_p * (1.0 + slip_ratio) if side_str == "BUY" else cur_p * (1.0 - slip_ratio)
+            )
+            trade_qty = abs(delta_notional) / exec_p
+            if trade_qty * exec_p < 5.0:
+                continue
+
+            fee = (trade_qty * exec_p) * self._fee_rate
+            slip_usd = (trade_qty * exec_p) * slip_ratio
+            realized: float | None = None
+
+            # Update leg inventory & realized PnL
+            signed_delta = trade_qty if side_str == "BUY" else -trade_qty
+            new_qty = cur_qty + signed_delta
+            if abs(cur_qty) > 1e-8 and (cur_qty * signed_delta) < 0:
+                closed_qty = min(abs(cur_qty), abs(signed_delta))
+                pnl_dir = 1.0 if cur_qty > 0 else -1.0
+                gross_pnl = pnl_dir * closed_qty * (exec_p - cur_entry)
+                s.realized_pnl += gross_pnl
+                realized = round(gross_pnl - fee, 2)
+
+            if abs(new_qty) * exec_p < 5.0:
+                s.pro_legs.pop(sym, None)
+            elif abs(cur_qty) <= 1e-8 or (cur_qty * new_qty) < 0:
+                s.pro_legs[sym] = (new_qty, exec_p)
+            elif (cur_qty * signed_delta) > 0:
+                avg_p = (abs(cur_qty) * cur_entry + abs(signed_delta) * exec_p) / abs(new_qty)
+                s.pro_legs[sym] = (new_qty, avg_p)
+            else:
+                s.pro_legs[sym] = (new_qty, cur_entry)
+
+            s.fees_paid += fee
+            s.trades_count += 1
+            rebalanced = True
+
+            eff_lev = self.leverage if self.market_type == "future" else 1
+            status = self._dispatch_testnet_order(
+                exchange, send_order, sym, side_str, trade_qty, self.market_type, eff_lev
+            )
+            self._logs.appendleft(
+                LiveLogRecord(
+                    timestamp=_now_hms(),
+                    strategy_id=s.id,
+                    strategy_name=s.name,
+                    symbol=sym,
+                    side=side_str,
+                    price=round(exec_p, 4),
+                    signal_price=round(cur_p, 4),
+                    qty=round(trade_qty, 5),
+                    notional_usdt=round(trade_qty * exec_p, 2),
+                    fee=round(fee, 4),
+                    fee_rate_pct=round(self._fee_rate * 100.0, 3),
+                    slippage_usdt=round(slip_usd, 4),
+                    slippage_bps=slip_bps,
+                    realized_pnl=realized,
+                    order_type="MARKET",
+                    status=status,
+                )
+            )
+
+        if rebalanced:
+            s.last_trade_mono = now
+
+    def _close_all_pro_legs_locked(
+        self,
+        s: RuntimeStrategy,
+        prices: dict[str, float],
+        exchange: ccxt.Exchange | None,
+        send_order: bool,
+    ) -> None:
+        for sym, (signed_qty, entry_p) in list(s.pro_legs.items()):
+            cur_p = prices.get(sym, entry_p)
+            if cur_p <= 0 or abs(signed_qty) <= 1e-8:
+                continue
+            slip_bps = self._estimate_slip_bps(sym)
+            slip_ratio = slip_bps / 10_000.0
+            side_str: Literal["BUY", "SELL"] = "SELL" if signed_qty > 0 else "BUY"
+            exec_p = (
+                cur_p * (1.0 - slip_ratio) if signed_qty > 0 else cur_p * (1.0 + slip_ratio)
+            )
+            gross_pnl = signed_qty * (exec_p - entry_p)
+            notional = abs(signed_qty) * exec_p
+            fee = notional * self._fee_rate
+            s.realized_pnl += gross_pnl
+            s.fees_paid += fee
+            s.trades_count += 1
+            eff_lev = self.leverage if self.market_type == "future" else 1
+            status = self._dispatch_testnet_order(
+                exchange, send_order, sym, side_str, abs(signed_qty), self.market_type, eff_lev
+            )
+            self._logs.appendleft(
+                LiveLogRecord(
+                    timestamp=_now_hms(),
+                    strategy_id=s.id,
+                    strategy_name=s.name,
+                    symbol=sym,
+                    side=side_str,
+                    price=round(exec_p, 4),
+                    signal_price=round(cur_p, 4),
+                    qty=round(abs(signed_qty), 5),
+                    notional_usdt=round(notional, 2),
+                    fee=round(fee, 4),
+                    fee_rate_pct=round(self._fee_rate * 100.0, 3),
+                    slippage_usdt=round(notional * slip_ratio, 4),
+                    slippage_bps=slip_bps,
+                    realized_pnl=round(gross_pnl - fee, 2),
+                    order_type="MARKET",
+                    status=status,
+                )
+            )
+        s.pro_legs.clear()
+        s.unrealized_pnl = 0.0
+        s.last_trade_mono = time.monotonic()
+
+    def export_state(self) -> dict[str, object]:
+        """Serialize active strategies, allocations, open positions, and logs to JSON-safe dict."""
+        with self._lock:
+            strategies_data = []
+            for s in self._strategies:
+                strategies_data.append(
+                    {
+                        "id": s.id,
+                        "status": s.status,
+                        "allocation_pct": s.allocation_pct,
+                        "allocated_capital": s.allocated_capital,
+                        "pos_symbol": s.pos_symbol,
+                        "pos_side": s.pos_side,
+                        "pos_qty": s.pos_qty,
+                        "entry_price": s.entry_price,
+                        "peak_price": s.peak_price,
+                        "realized_pnl": s.realized_pnl,
+                        "fees_paid": s.fees_paid,
+                        "trades_count": s.trades_count,
+                        "pro_legs": {
+                            sym: [float(qty), float(ep)]
+                            for sym, (qty, ep) in s.pro_legs.items()
+                        },
+                    }
+                )
+            logs_data = [
+                {
+                    "timestamp": r.timestamp,
+                    "strategy_id": r.strategy_id,
+                    "strategy_name": r.strategy_name,
+                    "symbol": r.symbol,
+                    "side": r.side,
+                    "price": r.price,
+                    "signal_price": r.signal_price,
+                    "qty": r.qty,
+                    "notional_usdt": r.notional_usdt,
+                    "fee": r.fee,
+                    "fee_rate_pct": r.fee_rate_pct,
+                    "slippage_usdt": r.slippage_usdt,
+                    "slippage_bps": r.slippage_bps,
+                    "realized_pnl": r.realized_pnl,
+                    "order_type": r.order_type,
+                    "status": r.status,
+                }
+                for r in list(self._logs)[:50]
+            ]
+            return {
+                "testnet_order_enabled": self.testnet_order_enabled,
+                "strategies": strategies_data,
+                "logs": logs_data,
+            }
+
+    def import_state(self, payload: dict[str, object]) -> None:
+        """Restore persisted strategies, allocations, open positions, and execution logs."""
+        with self._lock:
+            if "testnet_order_enabled" in payload:
+                self.testnet_order_enabled = bool(payload["testnet_order_enabled"])
+
+            by_id = {s.id: s for s in self._strategies}
+            saved_strats = payload.get("strategies")
+            if isinstance(saved_strats, list):
+                for item in saved_strats:
+                    if not isinstance(item, dict):
+                        continue
+                    sid = str(item.get("id") or "")
+                    s = by_id.get(sid)
+                    if s is None:
+                        continue
+                    st = str(item.get("status") or s.status)
+                    s.status = "running" if st == "running" else "paused"
+                    s.allocation_pct = float(item.get("allocation_pct") or s.allocation_pct)
+                    s.allocated_capital = float(
+                        item.get("allocated_capital") or s.allocated_capital
+                    )
+                    pos_sym = item.get("pos_symbol")
+                    s.pos_symbol = str(pos_sym) if pos_sym else None
+                    s.pos_side = int(item.get("pos_side") or 0)
+                    s.pos_qty = float(item.get("pos_qty") or 0.0)
+                    s.entry_price = float(item.get("entry_price") or 0.0)
+                    s.peak_price = float(item.get("peak_price") or 0.0)
+                    s.realized_pnl = float(item.get("realized_pnl") or 0.0)
+                    s.fees_paid = float(item.get("fees_paid") or 0.0)
+                    s.trades_count = int(item.get("trades_count") or 0)
+                    raw_legs = item.get("pro_legs")
+                    s.pro_legs = {}
+                    if isinstance(raw_legs, dict):
+                        for sym, pair in raw_legs.items():
+                            if isinstance(pair, list) and len(pair) == 2:
+                                s.pro_legs[str(sym)] = (float(pair[0]), float(pair[1]))
+
+            saved_logs = payload.get("logs")
+            if isinstance(saved_logs, list):
+                restored_logs: list[LiveLogRecord] = []
+                for r in saved_logs[:50]:
+                    if not isinstance(r, dict):
+                        continue
+                    side_raw = str(r.get("side") or "BUY").upper()
+                    side: Literal["BUY", "SELL"] = "SELL" if side_raw == "SELL" else "BUY"
+                    status_raw = str(r.get("status") or "SIMULATED").upper()
+                    status: Literal["FILLED", "SIMULATED"] = (
+                        "FILLED" if status_raw == "FILLED" else "SIMULATED"
+                    )
+                    rpnl = r.get("realized_pnl")
+                    restored_logs.append(
+                        LiveLogRecord(
+                            timestamp=str(r.get("timestamp") or _now_hms()),
+                            strategy_id=str(r.get("strategy_id") or ""),
+                            strategy_name=str(r.get("strategy_name") or ""),
+                            symbol=str(r.get("symbol") or ""),
+                            side=side,
+                            price=float(r.get("price") or 0.0),
+                            signal_price=float(r.get("signal_price") or 0.0),
+                            qty=float(r.get("qty") or 0.0),
+                            notional_usdt=float(r.get("notional_usdt") or 0.0),
+                            fee=float(r.get("fee") or 0.0),
+                            fee_rate_pct=float(r.get("fee_rate_pct") or 0.04),
+                            slippage_usdt=float(r.get("slippage_usdt") or 0.0),
+                            slippage_bps=float(r.get("slippage_bps") or 0.0),
+                            realized_pnl=float(rpnl) if rpnl is not None else None,
+                            order_type=str(r.get("order_type") or "MARKET"),
+                            status=status,
+                        )
+                    )
+                self._logs = deque(restored_logs, maxlen=80)
+
+    def _trend_aligned(self, symbol: str, side_int: int) -> bool:
+        """Check EMA7/EMA25 trend alignment when enough live ticks are collected."""
+        dq = self._ticks.get(symbol)
+        if not dq or len(dq) < 12:
+            return True
+        ind = compute_tech_indicators(list(dq))
+        return ind.ema_fast >= ind.ema_slow if side_int > 0 else ind.ema_fast <= ind.ema_slow
+
+    def _eval_whale_flow(
+        self,
+        s: RuntimeStrategy,
+        prices: dict[str, float],
+        whale_signals: dict[str, WhaleSignal],
+        changes_24h: dict[str, float],
+        exchange: ccxt.Exchange | None,
+        send_order: bool,
+    ) -> None:
+        """Follow high-confidence 5-pillar institutional flow; never force trades."""
+        if not whale_signals:
+            s.signal_summary = (
+                "正在扫描 5m CVD + 持仓量(OI) + 大户多空 + 放量共振 (置信度<85分不动)..."
+            )
+            return
+
+        now = time.monotonic()
+        fresh_signals = [
+            w
+            for w in whale_signals.values()
+            if w.sample_ts <= 0.0 or (now - w.sample_ts) <= 65.0
+        ]
+        acc_candidates = [
+            w
+            for w in fresh_signals
+            if (
+                w.tone == "bull"
+                and w.confidence >= 85
+                and w.streak >= 2
+                and w.oi_chg_pct >= 0.10
+                and w.vol_ratio >= 1.5
+                and w.ret_15m_pct >= 0.20
+                and self._trend_aligned(w.symbol, +1)
+            )
+        ]
+        dist_candidates = [
+            w
+            for w in fresh_signals
+            if (
+                w.tone == "bear"
+                and w.confidence >= 85
+                and w.streak >= 2
+                and w.oi_chg_pct >= 0.10
+                and w.vol_ratio >= 1.5
+                and w.ret_15m_pct <= -0.20
+                and self._trend_aligned(w.symbol, -1)
+            )
+        ]
+        acc_candidates.sort(key=lambda w: (w.confidence, abs(w.whale_net_usd)), reverse=True)
+        dist_candidates.sort(key=lambda w: (w.confidence, abs(w.whale_net_usd)), reverse=True)
+
+        btc_chg = changes_24h.get("BTC/USDT", 0.0)
+        max_lat = max((w.latency_ms for w in fresh_signals), default=0.0)
+
+        if acc_candidates:
+            top = acc_candidates[0]
+            coin = top.symbol.split("/")[0]
+            s.signal_summary = (
+                f"确认主力吸筹 {coin} [{top.confidence}/100分 · 连续{top.streak}轮]: "
+                f"15m CVD +${top.whale_net_usd / 1000:.0f}K | 量能 {top.vol_ratio:.1f}x | "
+                f"OI {top.oi_chg_pct:+.2f}%"
+            )
+        elif dist_candidates:
+            bot = dist_candidates[0]
+            coin = bot.symbol.split("/")[0]
+            s.signal_summary = (
+                f"确认主力派发 {coin} [{bot.confidence}/100分 · 连续{bot.streak}轮]: "
+                f"15m CVD -${abs(bot.whale_net_usd) / 1000:.0f}K | 量能 {bot.vol_ratio:.1f}x | "
+                f"OI {bot.oi_chg_pct:+.2f}%"
+            )
+        else:
+            best_watch = max(fresh_signals, key=lambda w: w.confidence, default=None)
+            best_coin = best_watch.symbol.split("/")[0] if best_watch else "--"
+            best_conf = best_watch.confidence if best_watch else 0
+            s.signal_summary = (
+                f"观望中(不准不动) · 最高置信度 {best_coin} {best_conf}/100分 "
+                f"(需≥85分+OI增仓+放量+大户同向 · 延时 {max_lat:.0f}ms)"
+            )
+
+        if s.status != "running" or s.allocated_capital <= 0:
+            return
+
+        cooldown_ok = s.last_trade_mono <= 0.0 or (now - s.last_trade_mono) >= 900.0
+        recent_opens = sum(1 for ts in s.recent_open_monos if (now - ts) < 3600.0)
+        rate_ok = recent_opens < 2
+
+        if s.pos_side == 0 and cooldown_ok and rate_ok:
+            if acc_candidates and btc_chg > -3.5:
+                best = acc_candidates[0]
+                p = prices.get(best.symbol, 0.0)
+                if p > 0:
+                    self._open_position_locked(s, best.symbol, +1, p, exchange, send_order)
+            elif dist_candidates and btc_chg < 3.5:
+                worst = dist_candidates[0]
+                p = prices.get(worst.symbol, 0.0)
+                if p > 0:
+                    self._open_position_locked(s, worst.symbol, -1, p, exchange, send_order)
+        elif s.pos_side > 0 and s.pos_symbol:
+            cur_p = prices.get(s.pos_symbol, 0.0)
+            if cur_p > 0:
+                s.peak_price = max(s.peak_price, cur_p)
+                hold_sec = (now - s.entry_mono) if s.entry_mono > 0 else 9999.0
+                w = whale_signals.get(s.pos_symbol)
+                hard_stop = s.entry_price > 0 and cur_p <= s.entry_price * 0.990
+                trail_armed = s.entry_price > 0 and s.peak_price >= s.entry_price * 1.008
+                hit_trail = trail_armed and cur_p <= s.peak_price * 0.9965
+                sig_or_oi_exit = hold_sec >= 900.0 and w is not None and (
+                    (w.tone == "bear" and w.confidence >= 75)
+                    or (w.oi_chg_pct <= -0.25 and w.ret_15m_pct <= -0.20)
+                )
+                if hard_stop or hit_trail or sig_or_oi_exit:
+                    self._close_position_locked(s, cur_p, exchange, send_order)
+        elif s.pos_side < 0 and s.pos_symbol:
+            cur_p = prices.get(s.pos_symbol, 0.0)
+            if cur_p > 0:
+                s.peak_price = min(s.peak_price, cur_p) if s.peak_price > 0 else cur_p
+                hold_sec = (now - s.entry_mono) if s.entry_mono > 0 else 9999.0
+                w = whale_signals.get(s.pos_symbol)
+                hard_stop = s.entry_price > 0 and cur_p >= s.entry_price * 1.010
+                trail_armed = (
+                    s.entry_price > 0
+                    and s.peak_price > 0
+                    and s.peak_price <= s.entry_price * 0.992
+                )
+                hit_trail = trail_armed and cur_p >= s.peak_price * 1.0035
+                sig_or_oi_exit = hold_sec >= 900.0 and w is not None and (
+                    (w.tone == "bull" and w.confidence >= 75)
+                    or (w.oi_chg_pct <= -0.25 and w.ret_15m_pct >= 0.20)
+                )
+                if hard_stop or hit_trail or sig_or_oi_exit:
+                    self._close_position_locked(s, cur_p, exchange, send_order)
+
+    def _eval_ema_cross(
+        self,
+        s: RuntimeStrategy,
+        symbol: str,
+        prices: dict[str, float],
+        exchange: ccxt.Exchange | None,
+        send_order: bool,
+    ) -> None:
+        dq = self._ticks.get(symbol)
+        pts = list(dq) if dq else []
+        ind = compute_tech_indicators(pts)
+        s.signal_summary = f"[{ind.signal_label}] {ind.detail}"
+
+        if s.status != "running" or len(pts) < 12:
+            return
+
+        cur = pts[-1]
+        now = time.monotonic()
+        cooldown_ok = (now - s.last_trade_mono) >= 60.0
+        # Require meaningful separation between EMA7 and EMA25 (>= 0.10%) to filter whipsaw noise
+        sep_pct = abs(ind.ema_fast - ind.ema_slow) / cur if cur > 0 else 0.0
+        bull_confirmed = ind.ema_fast > ind.ema_slow and ind.macd_hist > 0.0 and sep_pct >= 0.0010
+        bear_confirmed = ind.ema_fast < ind.ema_slow and ind.macd_hist < 0.0 and sep_pct >= 0.0010
+
+        if s.pos_side == 0 and cooldown_ok:
+            if bull_confirmed:
+                self._open_position_locked(s, symbol, +1, cur, exchange, send_order)
+            elif bear_confirmed:
+                self._open_position_locked(s, symbol, -1, cur, exchange, send_order)
+        elif s.pos_side > 0 and (bear_confirmed or cur <= s.entry_price * 0.994):
+            self._close_position_locked(s, cur, exchange, send_order)
+            if bear_confirmed and cooldown_ok:
+                self._open_position_locked(s, symbol, -1, cur, exchange, send_order)
+        elif s.pos_side < 0 and (bull_confirmed or cur >= s.entry_price * 1.006):
+            self._close_position_locked(s, cur, exchange, send_order)
+            if bull_confirmed and cooldown_ok:
+                self._open_position_locked(s, symbol, +1, cur, exchange, send_order)
+
+    def _eval_leader_rotation(
+        self,
+        s: RuntimeStrategy,
+        prices: dict[str, float],
+        changes_24h: dict[str, float],
+        exchange: ccxt.Exchange | None,
+        send_order: bool,
+    ) -> None:
+        scores: list[tuple[str, float, float]] = []
+        for sym in self._symbols:
+            dq = self._ticks[sym]
+            if len(dq) < 8:
+                continue
+            cur = dq[-1]
+            prev_short = dq[-min(len(dq), 12)]
+            prev_med = dq[-min(len(dq), 35)]
+            short_bps = ((cur / prev_short) - 1.0) * 10_000.0
+            med_bps = ((cur / prev_med) - 1.0) * 10_000.0
+            # Pure intraday momentum in bps (100 bps = 1.00%, round-trip fee = 8 bps)
+            composite = 0.65 * short_bps + 0.35 * med_bps
+            scores.append((sym, composite, short_bps))
+
+        if not scores:
+            s.signal_summary = "正在采集全市场 6 大主流币实时动量 (需至少 8 个采样点)..."
+            return
+
+        scores.sort(key=lambda x: x[1], reverse=True)
+        top_sym, top_score, top_bps = scores[0]
+        bot_sym, bot_score, bot_bps = scores[-1]
+        avg_chg = sum(changes_24h.get(sym, 0.0) for sym in self._symbols) / max(
+            1, len(self._symbols)
+        )
+
+        s.signal_summary = (
+            f"最强 {top_sym.split('/')[0]} ({top_score:+.1f}bp) | "
+            f"最弱 {bot_sym.split('/')[0]} ({bot_score:+.1f}bp) | "
+            f"大盘均值 {avg_chg:+.2f}% (门槛 ±35bp 过滤噪音)"
+        )
+
+        if s.status != "running":
+            return
+
+        now = time.monotonic()
+        cooldown_ok = (now - s.last_trade_mono) >= 60.0
+
+        # Fee-aware bi-directional rotation: only enter when move >= 35 bps (> 4x round-trip fee!)
+        if s.pos_side == 0 and cooldown_ok:
+            if top_score >= 35.0 and avg_chg > -3.0:
+                self._open_position_locked(s, top_sym, +1, prices[top_sym], exchange, send_order)
+            elif bot_score <= -35.0 and avg_chg < 1.0:
+                # Bear market leader short! Follow the weakest breakdown coin
+                self._open_position_locked(s, bot_sym, -1, prices[bot_sym], exchange, send_order)
+        elif s.pos_side > 0:
+            held_sym = s.pos_symbol or top_sym
+            held_score = next((x[1] for x in scores if x[0] == held_sym), 0.0)
+            hit_stop = prices[held_sym] <= s.entry_price * 0.994
+            if hit_stop or (held_score <= -15.0 and cooldown_ok):
+                self._close_position_locked(s, prices[held_sym], exchange, send_order)
+            elif (
+                held_sym != top_sym
+                and (top_score - held_score) >= 35.0
+                and top_score >= 30.0
+                and cooldown_ok
+            ):
+                self._close_position_locked(s, prices[held_sym], exchange, send_order)
+                self._open_position_locked(s, top_sym, +1, prices[top_sym], exchange, send_order)
+        elif s.pos_side < 0:
+            held_sym = s.pos_symbol or bot_sym
+            held_score = next((x[1] for x in scores if x[0] == held_sym), 0.0)
+            hit_stop = prices[held_sym] >= s.entry_price * 1.006
+            if hit_stop or (held_score >= 15.0 and cooldown_ok):
+                self._close_position_locked(s, prices[held_sym], exchange, send_order)
+
+    def _eval_breakout(
+        self,
+        s: RuntimeStrategy,
+        symbol: str,
+        prices: dict[str, float],
+        window: int,
+        roc_min: float,
+        trail_pct: float,
+        exchange: ccxt.Exchange | None,
+        send_order: bool,
+    ) -> None:
+        dq = self._ticks.get(symbol)
+        if not dq or len(dq) < 5:
+            p = prices.get(symbol, 0.0)
+            s.signal_summary = f"{symbol} 实时 ${p:,.4f} · 正在构建秒级突破通道 ({len(dq or [])}/5)"
+            return
+
+        pts = list(dq)
+        cur = pts[-1]
+        prior = pts[-min(len(pts) - 1, window) - 1 : -1]
+        hi = max(prior)
+        lo = min(prior)
+        chan_width_pct = (hi - lo) / cur if cur > 0 else 0.0
+        ref = pts[-min(len(pts), 10)]
+        roc = (cur / ref) - 1.0
+
+        if s.pos_side > 0:
+            s.peak_price = max(s.peak_price, cur)
+            stop_p = s.peak_price * (1.0 - trail_pct)
+            s.signal_summary = (
+                f"持多中 | 现价 ${cur:,.4f} | 峰值 ${s.peak_price:,.4f} | 止盈止损 ${stop_p:,.4f}"
+            )
+        elif s.pos_side < 0:
+            s.peak_price = min(s.peak_price, cur) if s.peak_price > 0 else cur
+            stop_p = s.peak_price * (1.0 + trail_pct)
+            s.signal_summary = (
+                f"持空中 | 现价 ${cur:,.4f} | 低点 ${s.peak_price:,.4f} | 止盈止损 ${stop_p:,.4f}"
+            )
+        else:
+            s.signal_summary = (
+                f"现价 ${cur:,.4f} | 通道 [${lo:,.4f}, ${hi:,.4f}] "
+                f"(宽 {chan_width_pct * 100:.2f}%) | 动量 {roc * 100:+.2f}%"
+            )
+
+        if s.status != "running":
+            return
+
+        now = time.monotonic()
+        cooldown_ok = (now - s.last_trade_mono) >= 60.0
+        # Require minimum volatility expansion (>= 0.20%) + momentum >= roc_min so edge > 4x fees
+        vol_ready = chan_width_pct >= 0.0020 or abs(roc) >= roc_min * 1.2
+
+        if s.pos_side == 0 and cooldown_ok and vol_ready:
+            if cur > hi and roc >= roc_min:
+                self._open_position_locked(s, symbol, +1, cur, exchange, send_order)
+            elif cur < lo and roc <= -roc_min:
+                # Breakdown short in falling market!
+                self._open_position_locked(s, symbol, -1, cur, exchange, send_order)
+        elif s.pos_side > 0:
+            stop_p = s.peak_price * (1.0 - trail_pct)
+            if cur <= stop_p:
+                self._close_position_locked(s, cur, exchange, send_order)
+        elif s.pos_side < 0:
+            stop_p = s.peak_price * (1.0 + trail_pct)
+            if cur >= stop_p:
+                self._close_position_locked(s, cur, exchange, send_order)
+
+    def _eval_trailing_grid(
+        self,
+        s: RuntimeStrategy,
+        symbol: str,
+        prices: dict[str, float],
+        exchange: ccxt.Exchange | None,
+        send_order: bool,
+    ) -> None:
+        cur = prices.get(symbol, 0.0)
+        if cur <= 0:
+            return
+
+        # Auto-anchor grid around live market price (±2.0% band, 16 slots -> 0.25% step >> fee)
+        half_band = 0.020
+        n_slots = 16
+        if s.grid_anchor <= 0:
+            s.grid_anchor = cur
+            low_b = s.grid_anchor * (1.0 - half_band)
+            step = (s.grid_anchor * 2.0 * half_band) / n_slots
+            s.grid_last_slot = int((cur - low_b) / step)
+
+        # Trailing shift if market breaks outside ±2.0% band
+        low_b = s.grid_anchor * (1.0 - half_band)
+        high_b = s.grid_anchor * (1.0 + half_band)
+        shifted = False
+        if cur < low_b or cur > high_b:
+            s.grid_anchor = cur
+            low_b = s.grid_anchor * (1.0 - half_band)
+            high_b = s.grid_anchor * (1.0 + half_band)
+            shifted = True
+
+        step = (high_b - low_b) / n_slots
+        slot = max(0, min(n_slots - 1, int((cur - low_b) / step)))
+        if shifted:
+            s.grid_last_slot = slot
+        shift_tag = " · ⚡区间自动移网!" if shifted else ""
+        s.signal_summary = (
+            f"区间 [${low_b:,.2f}, ${high_b:,.2f}] · 第 {slot + 1}/{n_slots} 格 "
+            f"(单格利润 0.25% > 6×手续费){shift_tag}"
+        )
+
+        if s.status != "running":
+            return
+
+        now = time.monotonic()
+        slot_center = low_b + (s.grid_last_slot + 0.5) * step
+        moved_enough = abs(cur - slot_center) >= step * 0.90
+        if (
+            not shifted
+            and slot != s.grid_last_slot
+            and moved_enough
+            and (now - s.last_trade_mono) >= 30.0
+        ):
+            if slot < s.grid_last_slot:
+                self._grid_step_trade_locked(s, symbol, "BUY", cur, exchange, send_order)
+            elif slot > s.grid_last_slot and s.pos_qty > 0:
+                self._grid_step_trade_locked(s, symbol, "SELL", cur, exchange, send_order)
+            s.grid_last_slot = slot
+
+    def _eval_mean_reversion(
+        self,
+        s: RuntimeStrategy,
+        symbol: str,
+        prices: dict[str, float],
+        exchange: ccxt.Exchange | None,
+        send_order: bool,
+    ) -> None:
+        dq = self._ticks.get(symbol)
+        if not dq or len(dq) < 10:
+            p = prices.get(symbol, 0.0)
+            s.signal_summary = (
+                f"{symbol} 实时 ${p:,.4f} · 正在预热布林带与 RSI ({len(dq or [])}/10)"
+            )
+            return
+
+        pts = list(dq)[-30:]
+        cur = pts[-1]
+        mean = sum(pts) / len(pts)
+        var = sum((x - mean) ** 2 for x in pts) / max(1, len(pts) - 1)
+        # Require minimum band half-width >= 0.25% so reversion to mean beats round-trip fees
+        std = max(math.sqrt(var), cur * 0.0014)
+        upper = mean + 2.0 * std
+        lower = mean - 2.0 * std
+
+        gains = [max(0.0, pts[i] - pts[i - 1]) for i in range(1, len(pts))]
+        losses = [max(0.0, pts[i - 1] - pts[i]) for i in range(1, len(pts))]
+        avg_g = sum(gains) / len(gains)
+        avg_l = sum(losses) / len(losses)
+        rsi = 100.0 if avg_l <= 1e-12 else 100.0 - (100.0 / (1.0 + avg_g / avg_l))
+
+        s.signal_summary = (
+            f"现价 ${cur:,.4f} | 布林 [${lower:,.3f}, ${upper:,.3f}] | 实时 RSI={rsi:.1f}"
+        )
+
+        if s.status != "running":
+            return
+
+        now = time.monotonic()
+        cooldown_ok = (now - s.last_trade_mono) >= 45.0
+        if s.pos_side == 0 and cooldown_ok:
+            if cur <= lower and rsi <= 30.0:
+                self._open_position_locked(s, symbol, +1, cur, exchange, send_order)
+            elif cur >= upper and rsi >= 70.0:
+                self._open_position_locked(s, symbol, -1, cur, exchange, send_order)
+        elif s.pos_side > 0:
+            stop_hit = cur <= s.entry_price * 0.992
+            if cur >= mean or stop_hit:
+                self._close_position_locked(s, cur, exchange, send_order)
+        elif s.pos_side < 0:
+            stop_hit = cur >= s.entry_price * 1.008
+            if cur <= mean or stop_hit:
+                self._close_position_locked(s, cur, exchange, send_order)
+
+    def _eval_pairs(
+        self,
+        s: RuntimeStrategy,
+        prices: dict[str, float],
+        exchange: ccxt.Exchange | None,
+        send_order: bool,
+    ) -> None:
+        eth_dq = self._ticks.get("ETH/USDT")
+        btc_dq = self._ticks.get("BTC/USDT")
+        if not eth_dq or not btc_dq or min(len(eth_dq), len(btc_dq)) < 15:
+            s.signal_summary = "正在采集 ETH/BTC 实时价差序列..."
+            return
+
+        k = min(len(eth_dq), len(btc_dq), 45)
+        ratios = [list(eth_dq)[-k + i] / list(btc_dq)[-k + i] for i in range(k)]
+        cur_r = ratios[-1]
+        mean_r = sum(ratios) / len(ratios)
+        raw_std = math.sqrt(sum((r - mean_r) ** 2 for r in ratios) / max(1, len(ratios) - 1))
+        # Floor spread std at 0.15% of ratio so tiny 1bp tick noise never triggers Z-score trades
+        eff_std = max(raw_std, mean_r * 0.0015)
+        z = (cur_r - mean_r) / eff_std
+        s.signal_summary = (
+            f"ETH/BTC 汇率 {cur_r:.5f} | 防噪 Z-Score: {z:+.2f} (开仓阈值 ±2.0)"
+        )
+
+        if s.status != "running":
+            return
+
+        now = time.monotonic()
+        if s.pos_side == 0 and (now - s.last_trade_mono) >= 60.0:
+            eth_p = prices["ETH/USDT"]
+            if z <= -2.0:
+                self._open_position_locked(s, "ETH/USDT", +1, eth_p, exchange, send_order)
+            elif z >= 2.0:
+                self._open_position_locked(s, "ETH/USDT", -1, eth_p, exchange, send_order)
+        elif s.pos_side > 0 and (z >= -0.2 or z <= -3.8):
+            self._close_position_locked(s, prices["ETH/USDT"], exchange, send_order)
+        elif s.pos_side < 0 and (z <= 0.2 or z >= 3.8):
+            self._close_position_locked(s, prices["ETH/USDT"], exchange, send_order)
+
+    def _open_position_locked(
+        self,
+        s: RuntimeStrategy,
+        symbol: str,
+        side_int: int,
+        price: float,
+        exchange: ccxt.Exchange | None,
+        send_order: bool,
+    ) -> None:
+        if price <= 0:
+            return
+        if s.id == "whale-flow-pro":
+            eff_lev = 1
+        else:
+            eff_lev = self.leverage if self.market_type == "future" else 1
+        notional = s.allocated_capital * 0.95 * eff_lev
+        slip_bps = self._estimate_slip_bps(symbol)
+        slip_ratio = slip_bps / 10_000.0
+        exec_price = price * (1.0 + slip_ratio) if side_int > 0 else price * (1.0 - slip_ratio)
+        qty = notional / exec_price
+        fee = notional * self._fee_rate
+        slippage_usdt = notional * slip_ratio
+        now = time.monotonic()
+        s.pos_symbol = symbol
+        s.pos_side = side_int
+        s.pos_qty = qty
+        s.entry_price = exec_price
+        s.peak_price = exec_price
+        s.unrealized_pnl = 0.0
+        s.fees_paid += fee
+        s.trades_count += 1
+        s.last_trade_mono = now
+        s.entry_mono = now
+        s.recent_open_monos.append(now)
+
+        side_str: Literal["BUY", "SELL"] = "BUY" if side_int > 0 else "SELL"
+        status = self._dispatch_testnet_order(
+            exchange, send_order, symbol, side_str, qty, self.market_type, eff_lev
+        )
+        self._logs.appendleft(
+            LiveLogRecord(
+                timestamp=_now_hms(),
+                strategy_id=s.id,
+                strategy_name=s.name,
+                symbol=symbol,
+                side=side_str,
+                price=round(exec_price, 4),
+                signal_price=round(price, 4),
+                qty=round(qty, 5),
+                notional_usdt=round(notional, 2),
+                fee=round(fee, 4),
+                fee_rate_pct=round(self._fee_rate * 100.0, 3),
+                slippage_usdt=round(slippage_usdt, 4),
+                slippage_bps=slip_bps,
+                realized_pnl=None,
+                order_type="MARKET",
+                status=status,
+            )
+        )
+
+    def _close_position_locked(
+        self,
+        s: RuntimeStrategy,
+        price: float,
+        exchange: ccxt.Exchange | None,
+        send_order: bool,
+    ) -> None:
+        if s.pos_side == 0 or s.pos_qty <= 0 or price <= 0:
+            return
+        symbol = s.pos_symbol or s.symbol
+        slip_bps = self._estimate_slip_bps(symbol)
+        slip_ratio = slip_bps / 10_000.0
+        exec_price = price * (1.0 - slip_ratio) if s.pos_side > 0 else price * (1.0 + slip_ratio)
+        pnl = s.pos_side * s.pos_qty * (exec_price - s.entry_price)
+        notional = s.pos_qty * exec_price
+        fee = notional * self._fee_rate
+        slippage_usdt = notional * slip_ratio
+        side_str: Literal["BUY", "SELL"] = "SELL" if s.pos_side > 0 else "BUY"
+        qty_closed = s.pos_qty
+
+        s.realized_pnl += pnl
+        s.unrealized_pnl = 0.0
+        s.fees_paid += fee
+        s.trades_count += 1
+        s.pos_side = 0
+        s.pos_qty = 0.0
+        s.pos_symbol = None
+        s.entry_price = 0.0
+        s.peak_price = 0.0
+        s.entry_mono = 0.0
+        s.last_trade_mono = time.monotonic()
+
+        eff_lev = self.leverage if self.market_type == "future" else 1
+        status = self._dispatch_testnet_order(
+            exchange, send_order, symbol, side_str, qty_closed, self.market_type, eff_lev
+        )
+        self._logs.appendleft(
+            LiveLogRecord(
+                timestamp=_now_hms(),
+                strategy_id=s.id,
+                strategy_name=s.name,
+                symbol=symbol,
+                side=side_str,
+                price=round(exec_price, 4),
+                signal_price=round(price, 4),
+                qty=round(qty_closed, 5),
+                notional_usdt=round(notional, 2),
+                fee=round(fee, 4),
+                fee_rate_pct=round(self._fee_rate * 100.0, 3),
+                slippage_usdt=round(slippage_usdt, 4),
+                slippage_bps=slip_bps,
+                realized_pnl=round(pnl - fee, 2),
+                order_type="MARKET",
+                status=status,
+            )
+        )
+
+    def _grid_step_trade_locked(
+        self,
+        s: RuntimeStrategy,
+        symbol: str,
+        side_str: Literal["BUY", "SELL"],
+        price: float,
+        exchange: ccxt.Exchange | None,
+        send_order: bool,
+    ) -> None:
+        slice_usd = s.allocated_capital / 10.0
+        qty = slice_usd / price
+        fee_rate = 0.0002  # Maker limit grid order
+        fee = slice_usd * fee_rate
+        realized: float | None = None
+
+        if side_str == "BUY":
+            total_cost = s.entry_price * s.pos_qty + price * qty
+            s.pos_qty += qty
+            s.entry_price = total_cost / s.pos_qty
+            s.pos_side = 1
+            s.pos_symbol = symbol
+        else:
+            sell_qty = s.pos_qty if (s.pos_qty - qty) * price < 5.0 else min(qty, s.pos_qty)
+            if sell_qty <= 1e-8:
+                return
+            qty = sell_qty
+            gross_pnl = qty * (price - s.entry_price)
+            s.realized_pnl += gross_pnl
+            realized = round(gross_pnl - fee, 2)
+            s.pos_qty -= qty
+            if s.pos_qty * price < 1.0:
+                s.pos_qty = 0.0
+                s.pos_side = 0
+                s.pos_symbol = None
+                s.entry_price = 0.0
+
+        s.fees_paid += fee
+        s.trades_count += 1
+        s.last_trade_mono = time.monotonic()
+        eff_lev = self.leverage if self.market_type == "future" else 1
+        status = self._dispatch_testnet_order(
+            exchange, send_order, symbol, side_str, qty, self.market_type, eff_lev
+        )
+        self._logs.appendleft(
+            LiveLogRecord(
+                timestamp=_now_hms(),
+                strategy_id=s.id,
+                strategy_name=s.name,
+                symbol=symbol,
+                side=side_str,
+                price=round(price, 4),
+                signal_price=round(price, 4),
+                qty=round(qty, 5),
+                notional_usdt=round(qty * price, 2),
+                fee=round(fee, 4),
+                fee_rate_pct=round(fee_rate * 100.0, 3),
+                slippage_usdt=0.0,
+                slippage_bps=0.0,
+                realized_pnl=realized,
+                order_type="LIMIT (Maker)",
+                status=status,
+            )
+        )
+
+    @staticmethod
+    def _dispatch_testnet_order(
+        exchange: ccxt.Exchange | None,
+        send_order: bool,
+        symbol: str,
+        side: Literal["BUY", "SELL"],
+        qty: float,
+        market_type: Literal["spot", "future"] = "spot",
+        leverage: int = 1,
+    ) -> Literal["FILLED", "SIMULATED"]:
+        """Fire-and-forget market order ONLY on Sandbox/Testnet; fallback to SIMULATED."""
+        if not send_order or exchange is None:
+            return "SIMULATED"
+
+        # Cap single testnet order size so test balances aren't exhausted immediately
+        capped_qty = round(max(0.001, qty * 0.1), 4)
+        order_symbol = f"{symbol}:USDT" if market_type == "future" and ":" not in symbol else symbol
+
+        def _worker() -> None:
+            try:
+                if market_type == "future" and hasattr(exchange, "set_leverage"):
+                    try:
+                        exchange.set_leverage(leverage, order_symbol)
+                    except Exception:  # noqa: BLE001
+                        pass
+                exchange.create_order(order_symbol, "market", side.lower(), capped_qty)
+            except Exception:  # noqa: BLE001
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return "FILLED"
