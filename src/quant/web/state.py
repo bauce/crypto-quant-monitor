@@ -1124,17 +1124,43 @@ class DashboardState:
         self._db.close()
 
     def stop_background_loop(self) -> None:
-        """Gracefully stop 7x24 worker, WebSocket streams, SQLite store, and flush state."""
-        self._stop_user_ws()
-        if self._ws_feed is not None:
-            self._ws_feed.stop()
+        """Gracefully stop the 7x24 worker and WebSocket streams, then flush state.
+
+        Order matters: signal the worker to stop trading first, then tear down the
+        network streams (each bounded by its own join timeout), and finally persist
+        state + close the DB. State flush and DB close always run, even if stream
+        teardown raises, so a graceful shutdown (SIGTERM) never loses the runtime
+        state that strategies/positions need to recover on restart.
+        """
+        # 1. Stop the trading worker first.
         self._worker_stop_event.set()
+
+        # 2. Tear down network streams (bounded; daemon threads also die on exit).
+        try:
+            self._stop_user_ws()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if self._ws_feed is not None:
+                self._ws_feed.stop()
+        except Exception:  # noqa: BLE001
+            pass
+
+        # 3. Wait for the worker to finish its current step (bounded).
         t = self._worker_thread
         if t is not None and t.is_alive():
-            t.join(timeout=3.0)
+            t.join(timeout=5.0)
         self._worker_thread = None
-        self._save_runtime_state()
-        self._db.close()
+
+        # 4. Always persist state and close the DB.
+        try:
+            self._save_runtime_state()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self._db.close()
+        except Exception:  # noqa: BLE001
+            pass
 
     def _connection_status(self) -> ConnectionStatus:
         rep = self._last_reconcile_report

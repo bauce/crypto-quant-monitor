@@ -869,6 +869,28 @@ def test_background_worker_runs_7x24_via_lifespan_without_snapshot_polls() -> No
     assert state.is_background_worker_running() is False
 
 
+def test_stop_background_loop_survives_ws_teardown_error() -> None:
+    state = DashboardState(
+        seed=1,
+        enable_public_market_fetch=False,
+        database_url="sqlite://",
+        auto_load_saved=False,
+        enable_background_worker=True,
+        worker_interval_sec=0.05,
+    )
+    state.start_background_loop()
+    assert state.is_background_worker_running() is True
+
+    class _BoomFeed:
+        def stop(self) -> None:
+            raise RuntimeError("ws teardown failed")
+
+    state._ws_feed = _BoomFeed()  # type: ignore[assignment]
+    # Graceful shutdown must not raise and must still stop the worker + flush state.
+    state.stop_background_loop()
+    assert state.is_background_worker_running() is False
+
+
 def test_maker_post_only_order_fills_and_falls_back_to_market_on_timeout() -> None:
     class _MakerExchange:
         def __init__(self, *, reject_gtx: bool = False, keep_open: bool = False) -> None:
