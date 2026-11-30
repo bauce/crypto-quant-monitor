@@ -1,18 +1,21 @@
 """Regime-aware multi-factor fusion strategy (Fusion V1).
 
-Combines four strictly causal factor scores into per-coin target leverage weights:
+Combines three strictly causal factor scores into per-coin target leverage weights:
 
-1. **Trend** (long/short): multi-horizon momentum z-score + EMA agreement.
+1. **Trend** (long/short): the FuturesPro Supertrend/TSMOM/Chandelier signal
+   (``generate_futures_pro_score``) — the proven trend engine — by default; an
+   EMA+momentum score is available as a fallback (``trend_source``).
 2. **Mean reversion** (long/short): short-window z-score, fading extreme spikes.
 3. **Forecast drift** (long/short): Kalman velocity normalized by volatility — a
    one-step-ahead conditional drift "prediction" / direction confidence.
-4. **Smart-money confirmation**: volume-confirmed Donchian breakout, used to
-   *attenuate* (not open) positions that oppose the dominant flow.
 
-The factor blend is sized by inverse volatility, dynamically re-weighted by each
-factor's recent rolling Sharpe (causal), capped per-coin and gross, and finally
-passed through a turnover-buffer rebalancer. Output is directly consumable by
-``run_futures_portfolio_backtest``.
+Plus a **smart-money confirmation** (volume-confirmed Donchian breakout) used to
+*attenuate* (not open) positions that oppose the dominant flow.
+
+The factor blend is sized by inverse volatility, capped per-coin and gross, and
+passed through a turnover-buffer rebalancer. Dynamic rolling-Sharpe re-weighting
+and the OHLCV-proxy macro regime overlay default OFF (they overfit / hurt OOS on
+real data). Output is directly consumable by ``run_futures_portfolio_backtest``.
 """
 
 from __future__ import annotations
@@ -122,7 +125,7 @@ def _forecast_score(closes: pd.DataFrame, cfg: FusionConfig) -> pd.DataFrame:
     vol = _causal_vol(rets, span=cfg.vol_span).clip(lower=1e-4)
     out = pd.DataFrame(0.0, index=closes.index, columns=closes.columns)
     for col in closes.columns:
-        logp = np.log(closes[col].replace(0.0, np.nan)).ffill().bfill().to_numpy(dtype=float)
+        logp = np.log(closes[col].replace(0.0, np.nan)).ffill().to_numpy(dtype=float)
         _, vel = kalman_filter(logp, q=cfg.kalman_q, r=cfg.kalman_r)
         vel_s = pd.Series(vel, index=closes.index)
         out[col] = np.tanh(vel_s / vol[col] * cfg.forecast_scale)
@@ -250,6 +253,17 @@ def generate_fusion_weights(
         cfg.vol_span,
         cfg.whale_breakout_span,
     )
+    if cfg.trend_source == "futures_pro":
+        # The FuturesPro trend score needs its own warmup (longest slow horizon,
+        # Donchian window and Supertrend warmup bars); without this the fusion
+        # would trade reversal+forecast only (no trend) during those bars.
+        warmup = max(
+            warmup,
+            max(cfg.futures_pro.slow_horizons),
+            cfg.futures_pro.mid_confirm_span,
+            cfg.futures_pro.donchian_window,
+            cfg.futures_pro.st_warmup_bars,
+        )
     raw_w.iloc[:warmup] = 0.0
 
     # Turnover-buffer rebalancing (strictly causal, absolute-hour cadence).
