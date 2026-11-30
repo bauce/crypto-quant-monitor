@@ -3204,6 +3204,112 @@ class LiveStrategyEngine:
         return net
 
     @staticmethod
+    def _fetch_open_orders_merged(
+        exchange: ccxt.Exchange,
+        order_symbol: str | None = None,
+        exchange_lock: threading.Lock | None = None,
+        include_conditional: bool = True,
+    ) -> list[tuple[dict[str, object], bool]]:
+        """Fetch both regular and Binance Algo/conditional open orders, deduped by id."""
+        if not hasattr(exchange, "fetch_open_orders"):
+            return []
+        ctx = exchange_lock if exchange_lock is not None else nullcontext()
+        merged: list[tuple[dict[str, object], bool]] = []
+        seen_ids: set[str] = set()
+        non_type_errors: list[Exception] = []
+        cond_ok = False
+        reg_ok = False
+
+        if include_conditional:
+            try:
+                with ctx:
+                    cond_orders = (
+                        exchange.fetch_open_orders(order_symbol, None, None, {"stop": True}) or []
+                    )
+                cond_ok = True
+                for o in cond_orders:
+                    oid = str(o.get("id") or "")
+                    if oid:
+                        if oid in seen_ids:
+                            continue
+                        seen_ids.add(oid)
+                    merged.append((o, True))
+            except TypeError:
+                pass
+            except Exception as exc:  # noqa: BLE001
+                non_type_errors.append(exc)
+
+        try:
+            with ctx:
+                reg_orders = (
+                    (
+                        exchange.fetch_open_orders(order_symbol)
+                        if order_symbol is not None
+                        else exchange.fetch_open_orders()
+                    )
+                    or []
+                )
+            reg_ok = True
+            for o in reg_orders:
+                oid = str(o.get("id") or "")
+                if oid:
+                    if oid in seen_ids:
+                        continue
+                    seen_ids.add(oid)
+                raw_info = o.get("info")
+                is_algo = isinstance(raw_info, dict) and bool(
+                    raw_info.get("algoId") or raw_info.get("algoType")
+                )
+                merged.append((o, is_algo))
+        except Exception as exc:  # noqa: BLE001
+            non_type_errors.append(exc)
+
+        if not cond_ok and not reg_ok and non_type_errors:
+            raise non_type_errors[-1]
+        return merged
+
+    @staticmethod
+    def _cancel_order_compat(
+        exchange: ccxt.Exchange,
+        order_id: str,
+        order_symbol: str,
+        is_conditional: bool = False,
+        exchange_lock: threading.Lock | None = None,
+    ) -> None:
+        """Cancel regular or Binance Algo conditional order with signature/endpoint fallback."""
+        ctx = exchange_lock if exchange_lock is not None else nullcontext()
+        if is_conditional:
+            try:
+                with ctx:
+                    exchange.cancel_order(order_id, order_symbol, {"stop": True})
+                return
+            except TypeError:
+                pass
+            except Exception:  # noqa: BLE001
+                try:
+                    with ctx:
+                        exchange.cancel_order(order_id, order_symbol)
+                    return
+                except Exception:  # noqa: BLE001
+                    raise
+            with ctx:
+                exchange.cancel_order(order_id, order_symbol)
+            return
+
+        try:
+            with ctx:
+                exchange.cancel_order(order_id, order_symbol)
+            return
+        except Exception:  # noqa: BLE001
+            try:
+                with ctx:
+                    exchange.cancel_order(order_id, order_symbol, {"stop": True})
+                return
+            except TypeError:
+                pass
+            raise
+
+    @staticmethod
     def _cancel_symbol_stop_orders(
         exchange: ccxt.Exchange,
         order_symbol: str,
@@ -3221,29 +3327,36 @@ class LiveStrategyEngine:
         """
         if not hasattr(exchange, "fetch_open_orders") or not hasattr(exchange, "cancel_order"):
             return
-        ctx = exchange_lock if exchange_lock is not None else nullcontext()
         try:
-            with ctx:
-                open_orders = exchange.fetch_open_orders(order_symbol) or []
+            open_orders = LiveStrategyEngine._fetch_open_orders_merged(
+                exchange, order_symbol, exchange_lock=exchange_lock, include_conditional=True
+            )
         except Exception as exc:  # noqa: BLE001
             if on_error is not None:
                 on_error(f"止损单枚举失败: {exc}")
             return
-        for o in open_orders:
-            o_type = str(o.get("type") or "").upper()
-            if "STOP" not in o_type or not o.get("id"):
+        for o, is_cond in open_orders:
+            raw_info = o.get("info") if isinstance(o.get("info"), dict) else {}
+            o_type = str(o.get("type") or raw_info.get("orderType") or "").upper()
+            if not o.get("id") or ("STOP" not in o_type and not is_cond):
                 continue
-            cid = str(o.get("clientOrderId") or "")
-            if not cid:
-                raw_info = o.get("info")
-                if isinstance(raw_info, dict):
-                    cid = str(raw_info.get("clientOrderId") or "")
+            cid = str(
+                o.get("clientOrderId")
+                or raw_info.get("clientOrderId")
+                or raw_info.get("clientAlgoId")
+                or ""
+            )
             if client_id_prefix and cid and not cid.startswith(client_id_prefix):
                 continue  # belongs to another strategy -> never touch
             for _attempt in range(2):
                 try:
-                    with ctx:
-                        exchange.cancel_order(str(o["id"]), order_symbol)
+                    LiveStrategyEngine._cancel_order_compat(
+                        exchange,
+                        str(o["id"]),
+                        order_symbol,
+                        is_conditional=is_cond,
+                        exchange_lock=exchange_lock,
+                    )
                     break
                 except Exception as exc:  # noqa: BLE001
                     if _attempt == 1 and on_error is not None:
@@ -3309,6 +3422,14 @@ class LiveStrategyEngine:
                 )
             return "placed"
         except Exception as exc:  # noqa: BLE001
+            if "-4045" in str(exc):
+                LiveStrategyEngine._cancel_symbol_stop_orders(
+                    exchange,
+                    order_symbol,
+                    exchange_lock=exchange_lock,
+                    client_id_prefix="",
+                    on_error=None,
+                )
             try:
                 with ctx:
                     exchange.create_order(

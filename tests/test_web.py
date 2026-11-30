@@ -3003,3 +3003,169 @@ def test_connect_real_account_flatten_flag_is_read_only_refused(
     )
     assert "实盘为只读" in resp.notice
     assert state._exchange.orders == []
+
+
+def test_binance_algo_stop_orders_fetched_and_canceled_with_stop_param() -> None:
+    class _AlgoOnlyStopExchange:
+        def __init__(self) -> None:
+            self.algo_orders: list[dict[str, object]] = [
+                {
+                    "id": "algo-1",
+                    "symbol": "BTC/USDT:USDT",
+                    "side": "sell",
+                    "type": "stop_market",
+                    "triggerPrice": 82000.0,
+                    "price": None,
+                    "amount": 0.1,
+                    "status": "open",
+                    "clientOrderId": "qfl-other-123",
+                    "info": {
+                        "algoId": 1,
+                        "clientAlgoId": "qfl-other-123",
+                        "orderType": "STOP_MARKET",
+                        "triggerPrice": "82000.0",
+                    },
+                },
+                {
+                    "id": "algo-2",
+                    "symbol": "ETH/USDT:USDT",
+                    "side": "buy",
+                    "type": "stop_market",
+                    "triggerPrice": 3200.0,
+                    "price": None,
+                    "amount": 1.0,
+                    "status": "open",
+                    "clientOrderId": "",
+                    "info": {
+                        "algoId": 2,
+                        "orderType": "STOP_MARKET",
+                        "triggerPrice": "3200.0",
+                    },
+                },
+            ]
+            self.canceled: list[tuple[str, str, object]] = []
+
+        def fetch_open_orders(
+            self,
+            sym: str | None = None,
+            since: int | None = None,
+            limit: int | None = None,
+            params: dict[str, object] | None = None,
+        ) -> list[dict[str, object]]:
+            if not params or not params.get("stop"):
+                return []  # Regular openOrders endpoint does NOT return Binance Algo stop orders!
+            if sym is None:
+                return list(self.algo_orders)
+            return [o for o in self.algo_orders if o["symbol"] == sym]
+
+        def cancel_order(
+            self,
+            oid: str,
+            sym: str,
+            params: dict[str, object] | None = None,
+        ) -> dict[str, object]:
+            if not params or not params.get("stop"):
+                raise RuntimeError('binance {"code":-2011,"msg":"Unknown order sent."}')
+            self.canceled.append((oid, sym, params))
+            self.algo_orders = [o for o in self.algo_orders if o["id"] != oid]
+            return {"id": oid, "status": "canceled"}
+
+    ex = _AlgoOnlyStopExchange()
+    state = _demo_state()
+    state._mode = "live"
+    state._market_type = "future"
+    state._sandbox = True
+    state._exchange = ex  # type: ignore[assignment]
+
+    # _refresh_open_orders sees algo orders & parses triggerPrice cleanly
+    state._refresh_open_orders(ex)  # type: ignore[arg-type]
+    assert len(state._live_open_orders) == 2
+    assert {o.price for o in state._live_open_orders} == {82000.0, 3200.0}
+
+    # scan_orphan_stop_orders sees both orphan conditional orders & cleanup cancels with stop=True
+    scan = state.scan_orphan_stop_orders()
+    assert scan["ok"] is True
+    assert len(scan["orphans"]) == 2  # type: ignore[arg-type]
+    res = state.cleanup_orphan_stop_orders([{"order_id": "algo-1", "symbol": "BTC/USDT"}])
+    assert res["ok"] is True
+    assert res["canceled"] == 1
+    assert ("algo-1", "BTC/USDT:USDT", {"stop": True}) in ex.canceled
+
+    # _cancel_symbol_stop_orders cancels remaining algo-2 via stop=True
+    LiveStrategyEngine._cancel_symbol_stop_orders(ex, "ETH/USDT:USDT")  # type: ignore[arg-type]
+    assert ("algo-2", "ETH/USDT:USDT", {"stop": True}) in ex.canceled
+    assert ex.algo_orders == []
+
+
+def test_place_hard_stop_sweeps_and_recovers_on_4045_limit() -> None:
+    class _Limit4045Exchange:
+        def __init__(self) -> None:
+            self.algo_orders: list[dict[str, object]] = [
+                {
+                    "id": f"old-{i}",
+                    "symbol": "SOL/USDT:USDT",
+                    "type": "stop_market",
+                    "clientOrderId": "qfl-legacy-1",
+                    "info": {"algoId": i, "clientAlgoId": "qfl-legacy-1"},
+                }
+                for i in range(10)
+            ]
+            self.canceled_ids: list[str] = []
+            self.created: list[tuple[str, str, float]] = []
+
+        def price_to_precision(self, sym: str, price: float) -> str:
+            return f"{price:.2f}"
+
+        def fetch_open_orders(
+            self,
+            sym: str | None = None,
+            since: int | None = None,
+            limit: int | None = None,
+            params: dict[str, object] | None = None,
+        ) -> list[dict[str, object]]:
+            if not params or not params.get("stop"):
+                return []
+            return [o for o in self.algo_orders if sym is None or o["symbol"] == sym]
+
+        def cancel_order(
+            self,
+            oid: str,
+            sym: str,
+            params: dict[str, object] | None = None,
+        ) -> dict[str, object]:
+            if not params or not params.get("stop"):
+                raise RuntimeError("Unknown order")
+            self.canceled_ids.append(oid)
+            self.algo_orders = [o for o in self.algo_orders if o["id"] != oid]
+            return {"id": oid, "status": "canceled"}
+
+        def create_order(
+            self,
+            sym: str,
+            order_type: str,
+            side: str,
+            amount: float,
+            price: float | None = None,
+            params: dict[str, object] | None = None,
+        ) -> dict[str, object]:
+            if len(self.algo_orders) >= 10:
+                raise RuntimeError('binance {"code":-4045,"msg":"Reach max stop order limit."}')
+            self.created.append((sym, side, amount))
+            return {"id": "sl-new", "status": "open"}
+
+    ex = _Limit4045Exchange()
+    errs: list[str] = []
+    res = LiveStrategyEngine._place_hard_stop_order(
+        ex,  # type: ignore[arg-type]
+        "SOL/USDT:USDT",
+        "buy",
+        5.0,
+        150.0,
+        0.10,
+        stop_order_tag="qfl-fp5",
+        on_error=errs.append,
+    )
+    assert res == "placed"
+    assert errs == []
+    assert len(ex.canceled_ids) == 10
+    assert ex.created == [("SOL/USDT:USDT", "sell", 5.0)]

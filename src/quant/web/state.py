@@ -874,8 +874,15 @@ class DashboardState:
                         if self._market_type == "future" and ":" not in o.symbol
                         else o.symbol
                     )
+                    is_cond = (
+                        o.order_type in ALGO_ORDER_TYPES
+                        or "STOP" in o.order_type
+                        or "TAKE_PROFIT" in o.order_type
+                    )
                     try:
-                        exchange.cancel_order(o.order_id, target_sym)
+                        LiveStrategyEngine._cancel_order_compat(
+                            exchange, o.order_id, target_sym, is_conditional=is_cond
+                        )
                         canceled_orders += 1
                     except Exception as exc:  # noqa: BLE001
                         close_errors.append(f"撤单 {o.symbol}#{o.order_id}: {exc}")
@@ -2240,29 +2247,58 @@ class DashboardState:
         """Recover existing open orders from exchange on startup and live polling."""
         items: list[OpenOrderItem] = []
         raw_orders: list[dict[str, object]] = []
+        inc_cond = self._market_type == "future"
         try:
-            raw_orders = exchange.fetch_open_orders()
+            merged = LiveStrategyEngine._fetch_open_orders_merged(
+                exchange, None, include_conditional=inc_cond
+            )
+            raw_orders = [o for o, _ in merged]
         except Exception:  # noqa: BLE001
+            seen_ids: set[str] = set()
             for sym in DEFAULT_SYMBOLS:
                 target_sym = f"{sym}:USDT" if self._market_type == "future" else sym
                 try:
-                    raw_orders.extend(exchange.fetch_open_orders(target_sym))
+                    merged_sym = LiveStrategyEngine._fetch_open_orders_merged(
+                        exchange, target_sym, include_conditional=inc_cond
+                    )
+                    for o, _ in merged_sym:
+                        oid = str(o.get("id") or "")
+                        if oid and oid in seen_ids:
+                            continue
+                        if oid:
+                            seen_ids.add(oid)
+                        raw_orders.append(o)
                 except Exception:  # noqa: BLE001
                     continue
 
         for o in raw_orders or []:
+            info = o.get("info") if isinstance(o.get("info"), dict) else {}
             ts_ms = o.get("timestamp")
             ts_int = int(float(ts_ms)) if ts_ms else now_epoch_ms()
             ts_str = format_md_hms(ts_int)
             side_raw = str(o.get("side") or "buy").upper()
             side: Literal["BUY", "SELL"] = "SELL" if side_raw == "SELL" else "BUY"
+            raw_p = (
+                o.get("price")
+                or o.get("triggerPrice")
+                or o.get("stopPrice")
+                or info.get("triggerPrice")
+                or info.get("stopPrice")
+                or 0.0
+            )
+            try:
+                disp_price = round(float(raw_p), 4)
+            except (TypeError, ValueError):
+                disp_price = 0.0
             items.append(
                 OpenOrderItem(
                     order_id=str(o.get("id") or ""),
                     symbol=str(o.get("symbol") or "").replace(":USDT", ""),
                     side=side,
-                    order_type=str(o.get("type") or "LIMIT").upper(),
-                    price=round(float(o.get("price") or 0.0), 4),
+                    order_type=str(
+                        o.get("type") or info.get("orderType") or "LIMIT"
+                    ).upper(),
+                    price=disp_price,
                     amount=round(float(o.get("amount") or 0.0), 6),
                     filled=round(float(o.get("filled") or 0.0), 6),
                     remaining=round(float(o.get("remaining") or o.get("amount") or 0.0), 6),
@@ -2294,8 +2330,19 @@ class DashboardState:
             if self._market_type == "future" and ":" not in symbol
             else symbol
         )
+        known = next((x for x in self._live_open_orders if x.order_id == order_id), None)
+        is_cond = bool(
+            known
+            and (
+                known.order_type in ALGO_ORDER_TYPES
+                or "STOP" in known.order_type
+                or "TAKE_PROFIT" in known.order_type
+            )
+        )
         try:
-            exchange.cancel_order(order_id, target_sym)
+            LiveStrategyEngine._cancel_order_compat(
+                exchange, order_id, target_sym, is_conditional=is_cond
+            )
             self._refresh_open_orders(exchange)
             self._invalidate_snapshot_cache()
             return True
@@ -2325,20 +2372,37 @@ class DashboardState:
         return keep
 
     def _fetch_all_open_orders(self, exchange: ccxt.Exchange) -> list[dict[str, object]]:
+        inc_cond = self._market_type == "future"
         try:
-            with self._exchange_io_lock:
-                raw = exchange.fetch_open_orders()
-                return list(raw or [])
+            merged = LiveStrategyEngine._fetch_open_orders_merged(
+                exchange,
+                None,
+                exchange_lock=self._exchange_io_lock,
+                include_conditional=inc_cond,
+            )
+            return [o for o, _ in merged]
         except Exception:  # noqa: BLE001
             pass
         raw_orders: list[dict[str, object]] = []
-        with self._exchange_io_lock:
-            for sym in DEFAULT_SYMBOLS:
-                target = f"{sym}:USDT" if self._market_type == "future" else sym
-                try:
-                    raw_orders.extend(exchange.fetch_open_orders(target) or [])
-                except Exception:  # noqa: BLE001
-                    continue
+        seen_ids: set[str] = set()
+        for sym in DEFAULT_SYMBOLS:
+            target = f"{sym}:USDT" if self._market_type == "future" else sym
+            try:
+                merged_sym = LiveStrategyEngine._fetch_open_orders_merged(
+                    exchange,
+                    target,
+                    exchange_lock=self._exchange_io_lock,
+                    include_conditional=inc_cond,
+                )
+                for o, _ in merged_sym:
+                    oid = str(o.get("id") or "")
+                    if oid and oid in seen_ids:
+                        continue
+                    if oid:
+                        seen_ids.add(oid)
+                    raw_orders.append(o)
+            except Exception:  # noqa: BLE001
+                continue
         return raw_orders
 
     def scan_orphan_stop_orders(self) -> dict[str, object]:
@@ -2355,14 +2419,15 @@ class DashboardState:
         keep = self._protected_stop_tags()
         orphans: list[dict[str, object]] = []
         for o in raw_orders:
-            otype = str(o.get("type") or "").upper()
+            info = o.get("info") if isinstance(o.get("info"), dict) else {}
+            otype = str(o.get("type") or info.get("orderType") or "").upper()
             if otype not in ALGO_ORDER_TYPES:
                 continue
-            info = o.get("info") if isinstance(o.get("info"), dict) else {}
             cid = str(
                 o.get("clientOrderId")
                 or info.get("clientOrderId")
                 or info.get("origClientOrderId")
+                or info.get("clientAlgoId")
                 or ""
             )
             base = self._base_symbol(str(o.get("symbol") or ""))
@@ -2376,7 +2441,13 @@ class DashboardState:
                 if not cid.startswith(STOP_ORDER_ID_PREFIX)
                 else "对应仓位已平/不存在（残留保护单）"
             )
-            stop_price = info.get("stopPrice") or o.get("price") or 0.0
+            stop_price = (
+                o.get("triggerPrice")
+                or info.get("triggerPrice")
+                or info.get("stopPrice")
+                or o.get("price")
+                or 0.0
+            )
             try:
                 stop_price_f = round(float(stop_price), 6)
             except (TypeError, ValueError):
@@ -2434,7 +2505,9 @@ class DashboardState:
                     f"{sym}:USDT" if self._market_type == "future" and ":" not in sym else sym
                 )
                 try:
-                    exchange.cancel_order(oid, target)
+                    LiveStrategyEngine._cancel_order_compat(
+                        exchange, oid, target, is_conditional=True
+                    )
                     canceled += 1
                 except Exception as exc:  # noqa: BLE001
                     errors.append(f"撤销失败 {sym} #{oid}: {exc}")
