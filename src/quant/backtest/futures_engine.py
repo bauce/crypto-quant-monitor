@@ -2,12 +2,25 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
 from pydantic import BaseModel, Field
+
+
+class FuturesSymbolConstraints(BaseModel):
+    """Per-symbol Binance USDT-M listing constraints applied to EXECUTED weights."""
+
+    min_notional: float = Field(
+        default=5.0, ge=0.0, description="MIN_NOTIONAL: orders below are rejected"
+    )
+    step_size: float | None = Field(
+        default=None, gt=0.0, description="LOT_SIZE step in BASE quantity (None = continuous)"
+    )
+    max_leverage: float = Field(default=20.0, gt=0.0, le=125.0)
 
 
 class FuturesBacktestConfig(BaseModel):
@@ -60,6 +73,7 @@ class FuturesMetrics(BaseModel):
     total_fee_drag: float = 0.0
     total_slippage_drag: float = 0.0
     total_funding_pnl: float = 0.0
+    total_stop_exits: int = 0
     liquidated: bool
     final_equity: float
 
@@ -72,10 +86,34 @@ class FuturesBacktestResult:
     metrics: FuturesMetrics
 
 
+def _constrained_weight(
+    target: float,
+    equity: float,
+    price: float,
+    c: FuturesSymbolConstraints,
+) -> float:
+    """Round/reject a target weight as the exchange would: lev cap, lot step, min notional."""
+    if not np.isfinite(price) or price <= 0.0 or equity <= 0.0:
+        return target
+    w = min(max(target, -c.max_leverage), c.max_leverage)
+    if w == 0.0:
+        return 0.0
+    qty = abs(w) * equity / price
+    if c.step_size is not None:
+        qty = math.floor(qty / c.step_size + 1e-9) * c.step_size
+    notional = qty * price
+    if notional < c.min_notional:
+        return 0.0
+    return math.copysign(notional / equity, target)
+
+
 def run_futures_portfolio_backtest(
     ohlcv_map: dict[str, pd.DataFrame],
     target_weights: pd.DataFrame,
     config: FuturesBacktestConfig | None = None,
+    funding_map: dict[str, pd.Series] | None = None,
+    stop_levels: dict[str, pd.DataFrame] | None = None,
+    constraints: dict[str, FuturesSymbolConstraints] | None = None,
 ) -> FuturesBacktestResult:
     """Run a strictly causal multi-asset futures backtest with intrabar liquidation checks.
 
@@ -83,6 +121,19 @@ def run_futures_portfolio_backtest(
     - `target_weights.iloc[t]` is decided using ONLY data available up to bar `t` close.
     - It is executed at bar `t` close (paying `taker_fee + slippage` on turnover) and
       earns the return over `(t -> t + 1)`.
+
+    Exchange-fidelity options (all optional; omitting them reproduces the classic model):
+    - `funding_map`: per-symbol realized 8h funding rate series (decimal, index = UTC
+      fundingTime). Applied at settlement bars for EACH symbol, overriding the
+      trend-correlation proxy / constant rate.
+    - `stop_levels`: per-symbol DataFrame with `long` / `short` columns giving the
+      protective stop price in force DURING each bar (computed from data up to the
+      previous bar). A long leg exits when the bar low touches its stop, a short when
+      the bar high touches its stop; the fill pays adverse slippage and the turnover
+      charge covers exit + re-entry (stop-and-reenter churn, like the live engine).
+    - `constraints`: per-symbol listing constraints (leverage cap, LOT_SIZE step,
+      MIN_NOTIONAL) applied to executed weights, so dust orders are rejected and
+      quantities are rounded exactly as the exchange would.
     """
     cfg = config or FuturesBacktestConfig()
     symbols = [s for s in target_weights.columns if s in ohlcv_map]
@@ -109,6 +160,7 @@ def run_futures_portfolio_backtest(
     highs = high_df.to_numpy(dtype=float)
     lows = low_df.to_numpy(dtype=float)
     n = len(idx)
+    n_sym = len(symbols)
 
     major_coins = {"BTC", "ETH", "BNB", "SOL"}
     base_slip = np.array(
@@ -134,6 +186,30 @@ def run_futures_portfolio_backtest(
     )
     delay_slip = cfg.execution_delay_bps / 10_000.0
 
+    # Realized per-symbol funding aligned to bar-open timestamps (settlement instants).
+    real_fund = None
+    if funding_map:
+        fr = pd.DataFrame({s: funding_map[s] for s in symbols if s in funding_map})
+        if not fr.empty:
+            fr = fr.reindex(idx).ffill(limit=12).reindex(columns=symbols)
+            real_fund = fr.fillna(cfg.funding_rate_8h).to_numpy(dtype=float)
+
+    stop_long = stop_short = None
+    if stop_levels:
+        stop_long = np.full((n, n_sym), np.nan)
+        stop_short = np.full((n, n_sym), np.nan)
+        for j, s in enumerate(symbols):
+            sdf = stop_levels.get(s)
+            if sdf is None or sdf.empty:
+                continue
+            if "long" in sdf.columns:
+                stop_long[:, j] = sdf["long"].reindex(idx).to_numpy(dtype=float)
+            if "short" in sdf.columns:
+                stop_short[:, j] = sdf["short"].reindex(idx).to_numpy(dtype=float)
+
+    cvec = [constraints.get(s) if constraints else None for s in symbols]
+    has_constraints = any(c is not None for c in cvec)
+
     equities = np.empty(n, dtype=float)
     equities[0] = cfg.initial_capital
     funding_every = max(1, cfg.bars_per_day // 3)  # Bars per 8-hour funding window
@@ -151,10 +227,24 @@ def run_futures_portfolio_backtest(
     total_fee_drag = 0.0
     total_slippage_drag = 0.0
     total_funding_pnl = 0.0
+    total_stop_exits = 0
     liquidated = False
 
-    # Initial entry cost at t=0 if non-zero
-    init_dw = np.abs(w[0])
+    # Executed weight state: what the account actually holds after each bar close.
+    w_exec = np.zeros((n, n_sym), dtype=float)
+
+    # Initial entry at t=0 (exchange-constrained), if non-zero
+    tgt0 = w[0]
+    if has_constraints and equities[0] > 0.0:
+        tgt0 = np.array(
+            [
+                _constrained_weight(v, equities[0], closes[0][j], c) if c is not None else v
+                for j, (v, c) in enumerate(zip(tgt0, cvec, strict=True))
+            ],
+            dtype=float,
+        )
+    w_exec[0] = tgt0
+    init_dw = np.abs(tgt0)
     init_to = float(np.sum(init_dw))
     if init_to > 0:
         init_slip_vec = base_slip * (1.0 + cfg.vol_slippage_k * (vol_mult[0] - 1.0)) + delay_slip
@@ -172,17 +262,18 @@ def run_futures_portfolio_backtest(
             equities[t] = 0.0
             continue
 
-        prev_w = w[t - 1]
+        prev_w = w_exec[t - 1]
         prev_c = closes[t - 1]
         valid = prev_c > 0
+        safe_c = np.where(valid, prev_c, 1.0)
 
         # 1. Worst-case intrabar adverse excursion for realistic liquidation check
         long_w = np.maximum(prev_w, 0.0)
         short_w = np.minimum(prev_w, 0.0)
         worst_ret = 0.0
         if np.any(valid):
-            low_ret = np.where(valid, (lows[t] / np.where(valid, prev_c, 1.0)) - 1.0, 0.0)
-            high_ret = np.where(valid, (highs[t] / np.where(valid, prev_c, 1.0)) - 1.0, 0.0)
+            low_ret = np.where(valid, (lows[t] / safe_c) - 1.0, 0.0)
+            high_ret = np.where(valid, (highs[t] / safe_c) - 1.0, 0.0)
             worst_ret = float(np.sum(long_w * low_ret + short_w * high_ret))
 
         prev_gross = float(np.sum(np.abs(prev_w)))
@@ -193,29 +284,69 @@ def run_futures_portfolio_backtest(
             continue
 
         # 2. Close-to-close realized bar return
-        bar_rets = np.where(valid, (closes[t] / np.where(valid, prev_c, 1.0)) - 1.0, 0.0)
-        port_ret = float(np.sum(prev_w * bar_rets))
+        bar_rets = np.where(valid, (closes[t] / safe_c) - 1.0, 0.0)
+        eff_slip = base_slip * (1.0 + cfg.vol_slippage_k * (vol_mult[t] - 1.0)) + delay_slip
 
-        # 2b. Weights actually held at bar end: target weights drifted by relative
-        # performance. Rebalance costs must be charged on the drift-to-target gap,
-        # not on the target-to-target gap (that would rebalance for free every bar).
+        # 2a. Intrabar protective-stop touch: exits fill at the stop level with
+        # adverse slippage instead of at the bar close.
+        rets_leg = bar_rets
+        trig = np.zeros(n_sym, dtype=bool)
+        if stop_long is not None:
+            hit_l = (
+                (prev_w > 0)
+                & valid
+                & np.isfinite(stop_long[t])
+                & (lows[t] <= stop_long[t])
+            )
+            hit_s = (
+                (prev_w < 0)
+                & valid
+                & np.isfinite(stop_short[t])
+                & (highs[t] >= stop_short[t])
+            )
+            trig = hit_l | hit_s
+            if trig.any():
+                fills = np.where(
+                    hit_l,
+                    stop_long[t] * (1.0 - eff_slip),
+                    stop_short[t] * (1.0 + eff_slip),
+                )
+                rets_leg = np.where(trig, fills / safe_c - 1.0, bar_rets)
+                total_stop_exits += int(np.count_nonzero(trig))
+
+        port_ret = float(np.sum(prev_w * rets_leg))
+
+        # 2b. Held weights at bar end: executed weights drifted by relative
+        # performance (stopped legs sit as cash, which the same formula captures).
         denom = max(1e-9, 1.0 + port_ret)
-        drifted = prev_w * (1.0 + bar_rets) / denom
+        drifted = prev_w * (1.0 + rets_leg) / denom
 
-        # 3. 8-hour perpetual funding settlement (dynamic crowding or constant rate)
+        # 3. 8-hour perpetual funding settlement (realized per-symbol > dynamic proxy)
         funding_ret = 0.0
         if fund_mask[t]:
-            if cfg.dynamic_funding:
+            if real_fund is not None:
+                funding_ret = float(-np.sum(prev_w * real_fund[t]))
+            elif cfg.dynamic_funding:
                 funding_ret = float(-np.sum(prev_w * dyn_fund[t - 1]))
             else:
                 net_exposure = float(np.sum(prev_w))
                 funding_ret = -net_exposure * cfg.funding_rate_8h
             total_funding_pnl += funding_ret
 
-        # 4. Rebalance turnover cost (fee + vol-scaled tiered slippage + execution delay)
-        dw = np.abs(w[t] - drifted)
+        # 4. Rebalance at close to the (exchange-constrained) target weight.
+        eq_mid = equities[t - 1] * (1.0 + port_ret + funding_ret)
+        tgt = w[t]
+        if has_constraints and eq_mid > 0.0:
+            tgt = np.array(
+                [
+                    _constrained_weight(v, eq_mid, closes[t][j], c) if c is not None else v
+                    for j, (v, c) in enumerate(zip(tgt, cvec, strict=True))
+                ],
+                dtype=float,
+            )
+        # A stop-out pays full exit turnover plus re-entry back to target.
+        dw = np.where(trig, np.abs(drifted) + np.abs(tgt), np.abs(tgt - drifted))
         turnover = float(np.sum(dw))
-        eff_slip = base_slip * (1.0 + cfg.vol_slippage_k * (vol_mult[t] - 1.0)) + delay_slip
         fee_ret = turnover * cfg.taker_fee
         slip_ret = float(np.sum(dw * eff_slip))
         cost_ret = fee_ret + slip_ret
@@ -224,15 +355,16 @@ def run_futures_portfolio_backtest(
         total_slippage_drag += slip_ret
         total_cost_drag += cost_ret
 
-        eq_next = equities[t - 1] * (1.0 + port_ret + funding_ret - cost_ret)
+        eq_next = eq_mid * (1.0 - cost_ret)
         if eq_next <= 0.0:
             liquidated = True
             equities[t] = 0.0
         else:
             equities[t] = eq_next
+            w_exec[t] = tgt
 
     equity_curve = pd.Series(equities, index=idx, name="futures_equity")
-    weights_capped = pd.DataFrame(w, index=idx, columns=symbols)
+    weights_capped = pd.DataFrame(w_exec, index=idx, columns=symbols)
 
     # Resample to daily UTC close equity for true daily return stats
     daily_eq = equity_curve.resample("1D").last().dropna()
@@ -264,7 +396,7 @@ def run_futures_portfolio_backtest(
     max_dd = float(abs(dd.min())) if not dd.empty else 0.0
     ann_ret = (1.0 + geom_daily) ** 365.0 - 1.0 if geom_daily > -1.0 else -1.0
     calmar = ann_ret / max_dd if max_dd > 1e-12 else 0.0
-    avg_gross = float(np.mean(np.sum(np.abs(w), axis=1)))
+    avg_gross = float(np.mean(np.sum(np.abs(w_exec), axis=1)))
 
     metrics = FuturesMetrics(
         days=round(days, 1),
@@ -284,6 +416,7 @@ def run_futures_portfolio_backtest(
         total_fee_drag=total_fee_drag,
         total_slippage_drag=total_slippage_drag,
         total_funding_pnl=total_funding_pnl,
+        total_stop_exits=total_stop_exits,
         liquidated=liquidated,
         final_equity=final_eq,
     )

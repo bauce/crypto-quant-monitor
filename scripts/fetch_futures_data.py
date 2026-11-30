@@ -1,7 +1,13 @@
-"""Fetch real historical Binance USDT-M Perpetual Futures OHLCV data to data/raw/."""
+"""Fetch real historical Binance USDT-M Perpetual Futures data to data/raw/.
+
+Includes: 1h/15m OHLCV, per-symbol realized 8h funding-rate history, and per-symbol
+listing constraints (LOT_SIZE step, MIN_NOTIONAL, tier-1 max leverage) for faithful
+backtest execution modeling.
+"""
 
 from __future__ import annotations
 
+import json
 import time
 from pathlib import Path
 
@@ -101,6 +107,79 @@ def fetch_symbol_ohlcv(
     return df
 
 
+def fetch_funding_history(
+    ex: ccxt.Exchange,
+    symbol: str,
+    since_iso: str,
+) -> pd.DataFrame:
+    """Fetch realized 8h funding-rate history (incremental parquet cache, UTC index)."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    safe = symbol.replace("/", "_").replace(":", "_")
+    cache = DATA_DIR / f"binance_{safe}_funding.parquet"
+
+    spot_sym = symbol.split(":")[0].replace("/", "")
+    cached: pd.DataFrame | None = None
+    start_ms = ex.parse8601(since_iso)
+    if cache.exists():
+        cached = pd.read_parquet(cache)
+        cached.index = pd.to_datetime(cached.index, utc=True)
+        cached = cached.sort_index()
+        start_ms = max(start_ms, int(cached.index[-1].timestamp() * 1000) + 1)
+
+    rows: list[dict] = []
+    cursor = start_ms
+    while True:
+        batch = ex.fapiPublicGetFundingRate(
+            {"symbol": spot_sym, "startTime": cursor, "limit": 1000}
+        )
+        if not batch:
+            break
+        rows.extend(batch)
+        nxt = int(batch[-1]["fundingTime"]) + 1
+        if nxt <= cursor:
+            break
+        cursor = nxt
+        time.sleep(0.15)
+
+    frames = [cached] if cached is not None else []
+    if rows:
+        df_new = pd.DataFrame(rows)
+        df_new["fundingTime"] = pd.to_datetime(df_new["fundingTime"], unit="ms", utc=True)
+        df_new = df_new.set_index("fundingTime")[["fundingRate"]].astype(float)
+        df_new.columns = ["rate"]
+        frames.append(df_new)
+    if not frames:
+        raise ValueError(f"No funding history for {symbol}")
+    df = pd.concat(frames)
+    df = df[~df.index.duplicated(keep="last")].sort_index()
+    df.to_parquet(cache)
+    print(f"[FUNDING] {symbol}: {len(df)} settlements ({df.index[0]} -> {df.index[-1]})")
+    return df
+
+
+def fetch_constraints(ex: ccxt.Exchange) -> dict[str, dict[str, float]]:
+    """Dump per-base-coin listing constraints: LOT_SIZE step, MIN_NOTIONAL, max leverage."""
+    info = ex.fapiPublicGetExchangeInfo()
+    premium = {p["symbol"]: p for p in ex.fapiPublicGetPremiumIndex()}
+    out: dict[str, dict[str, float]] = {}
+    for entry in info["symbols"]:
+        sym = entry["symbol"]
+        base = entry["baseAsset"]
+        min_notional = 5.0
+        step = None
+        for f in entry.get("filters", []):
+            if f["filterType"] == "MIN_NOTIONAL":
+                min_notional = float(f.get("notional") or f.get("minNotional") or 5.0)
+            elif f["filterType"] == "LOT_SIZE":
+                step = float(f["stepSize"])
+        lev = float(premium.get(sym, {}).get("maxLeverage", 20.0))
+        out[base] = {"min_notional": min_notional, "step_size": step or 0.0, "max_leverage": lev}
+    path = DATA_DIR / "binance_usdtm_constraints.json"
+    path.write_text(json.dumps(out, indent=1))
+    print(f"[CONSTRAINTS] {len(out)} symbols -> {path}")
+    return out
+
+
 def main() -> None:
     ex = ccxt.binance(
         {
@@ -126,6 +205,17 @@ def main() -> None:
             )
         except Exception as exc:  # noqa: BLE001
             print(f"[ERROR] {sym} 15m: {exc}")
+
+    # 3. Realized funding-rate history + listing constraints for backtest fidelity
+    for sym in SYMBOLS:
+        try:
+            fetch_funding_history(ex, sym, since_iso="2025-11-28T00:00:00Z")
+        except Exception as exc:  # noqa: BLE001
+            print(f"[ERROR] {sym} funding: {exc}")
+    try:
+        fetch_constraints(ex)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[ERROR] constraints: {exc}")
 
 
 if __name__ == "__main__":

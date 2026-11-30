@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 from quant.backtest.futures_engine import (
     FuturesBacktestConfig,
     FuturesBacktestResult,
+    FuturesSymbolConstraints,
     run_futures_portfolio_backtest,
 )
 
@@ -401,10 +402,28 @@ def run_futures_pro_backtest(
     ohlcv_map: dict[str, pd.DataFrame],
     strategy_cfg: FuturesProConfig | None = None,
     backtest_cfg: FuturesBacktestConfig | None = None,
+    *,
+    funding_map: dict[str, pd.Series] | None = None,
+    constraints: dict[str, FuturesSymbolConstraints] | None = None,
+    use_intrabar_stops: bool = True,
 ) -> FuturesBacktestResult:
-    """Run full causal Futures Pro backtest with realistic fees, funding, and liquidation checks."""
+    """Full causal Futures Pro backtest with realistic fees, funding, liquidation,
+    intrabar Chandelier stop fills, realized per-symbol funding and exchange listing
+    constraints (all fidelity layers optional; `use_intrabar_stops` is on by default).
+    """
     weights = generate_futures_pro_weights(ohlcv_map, strategy_cfg)
-    return run_futures_portfolio_backtest(ohlcv_map, weights, backtest_cfg)
+    stops = None
+    if use_intrabar_stops:
+        cfg = strategy_cfg or FuturesProConfig()
+        _, stops = _chandelier_direction_with_stops(ohlcv_map, cfg)
+    return run_futures_portfolio_backtest(
+        ohlcv_map,
+        weights,
+        backtest_cfg,
+        funding_map=funding_map,
+        stop_levels=stops,
+        constraints=constraints,
+    )
 
 
 def _supertrend_direction(
@@ -470,6 +489,19 @@ def _chandelier_direction(
     cfg: FuturesProConfig,
 ) -> pd.DataFrame:
     """Raw Chandelier Donchian position (+1/-1/0) without inverse-vol sizing."""
+    direction, _ = _chandelier_direction_with_stops(ohlcv_map, cfg)
+    return direction
+
+
+def _chandelier_direction_with_stops(
+    ohlcv_map: dict[str, pd.DataFrame],
+    cfg: FuturesProConfig,
+) -> tuple[pd.DataFrame, dict[str, pd.DataFrame]]:
+    """Chandelier position matrix PLUS the protective ATR-trail stop in force during
+    each bar. The level for bar `t` uses only data up to bar `t-1` (trailing extreme
+    and ATR before the current bar is observed), so the backtest engine can fill an
+    intrabar touch at the stop price without look-ahead.
+    """
     closes = pd.DataFrame({k: v["close"] for k, v in ohlcv_map.items()}).sort_index().ffill()
     highs = pd.DataFrame({k: v["high"] for k, v in ohlcv_map.items()}).sort_index().ffill()
     lows = pd.DataFrame({k: v["low"] for k, v in ohlcv_map.items()}).sort_index().ffill()
@@ -488,6 +520,8 @@ def _chandelier_direction(
 
     n_rows, n_cols = c_mat.shape
     out = np.zeros((n_rows, n_cols), dtype=float)
+    stop_l = np.full((n_rows, n_cols), np.nan)
+    stop_s = np.full((n_rows, n_cols), np.nan)
     pos = np.zeros(n_cols, dtype=float)
     ext = np.zeros(n_cols, dtype=float)
 
@@ -496,6 +530,12 @@ def _chandelier_direction(
         for j in range(n_cols):
             p = c_mat[t, j]
             a = atr_mat[t, j]
+            a_prev = atr_mat[t - 1, j]
+            # Protective stop for THIS bar, from state through the previous bar.
+            if pos[j] > 0.0 and np.isfinite(a_prev):
+                stop_l[t, j] = ext[j] - cfg.atr_mult * a_prev
+            elif pos[j] < 0.0 and np.isfinite(a_prev):
+                stop_s[t, j] = ext[j] + cfg.atr_mult * a_prev
             if np.isnan(p) or np.isnan(a):
                 continue
             if pos[j] == 0.0:
@@ -517,7 +557,15 @@ def _chandelier_direction(
                     ext[j] = 0.0
         out[t] = pos
 
-    return pd.DataFrame(out, index=closes.index, columns=closes.columns)
+    direction = pd.DataFrame(out, index=closes.index, columns=closes.columns)
+    stops = {
+        col: pd.DataFrame(
+            {"long": stop_l[:, j], "short": stop_s[:, j]},
+            index=closes.index,
+        )
+        for j, col in enumerate(closes.columns)
+    }
+    return direction, stops
 
 
 def generate_futures_pro_score(

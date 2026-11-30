@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -9,6 +10,7 @@ import pandas as pd
 
 from quant.backtest.futures_engine import (
     FuturesBacktestConfig,
+    FuturesSymbolConstraints,
     run_futures_portfolio_backtest,
     verify_extension_invariance,
     verify_zero_lookahead,
@@ -57,6 +59,86 @@ def _load_aligned(coins: list[str], timeframe: str) -> dict[str, pd.DataFrame]:
     s0 = max(df.index[0] for df in raw.values())
     e0 = min(df.index[-1] for df in raw.values())
     return {c: df[(df.index >= s0) & (df.index <= e0)].copy() for c, df in raw.items()}
+
+
+def _load_funding(coins: list[str]) -> dict[str, pd.Series]:
+    """Realized 8h funding series per coin; index floored to the hour to match bars."""
+    out: dict[str, pd.Series] = {}
+    for c in coins:
+        path = DATA_DIR / f"binance_{c}_USDT_USDT_funding.parquet"
+        if not path.exists():
+            continue
+        s = pd.read_parquet(path)["rate"].sort_index()
+        s.index = pd.to_datetime(s.index, utc=True).floor("h")
+        out[c] = s.groupby(level=0).mean()
+    return out
+
+
+def _load_constraints(coins: list[str]) -> dict[str, FuturesSymbolConstraints]:
+    path = DATA_DIR / "binance_usdtm_constraints.json"
+    if not path.exists():
+        return {}
+    raw = json.loads(path.read_text())
+    out: dict[str, FuturesSymbolConstraints] = {}
+    for c in coins:
+        entry = raw.get(c)
+        if not entry:
+            continue
+        step = float(entry.get("step_size") or 0.0)
+        out[c] = FuturesSymbolConstraints(
+            min_notional=float(entry.get("min_notional") or 5.0),
+            step_size=step if step > 0 else None,
+            max_leverage=float(entry.get("max_leverage") or 20.0),
+        )
+    return out
+
+
+def audit_fidelity_ablation(u18: dict[str, pd.DataFrame]) -> None:
+    print("\n=== 1b. ENGINE FIDELITY ABLATION (real funding / intrabar stops / constraints) ===")
+    funding = _load_funding(COINS_18)
+    constraints = _load_constraints(COINS_18)
+    if not funding or not constraints:
+        print(
+            "  Skipped: run `python scripts/fetch_futures_data.py` to fetch funding + constraints."
+        )
+        return
+    if len(funding) < len(COINS_18):
+        print(f"  [WARN] funding cached for only {len(funding)}/{len(COINS_18)} coins")
+
+    cfg_cons = FuturesProConfig()
+    bt_real_taker = FuturesBacktestConfig(
+        initial_capital=10_000.0,
+        taker_fee=0.0005,
+        slippage=0.0003,
+        alt_slippage_mult=1.6,
+        vol_slippage_k=0.5,
+        execution_delay_bps=1.0,
+        funding_rate_8h=0.0001,
+        dynamic_funding=True,
+    )
+    rates = pd.concat(funding.values())
+    print(
+        f"  Realized 8h funding over sample: mean={rates.mean():+.4%}, "
+        f"p5={rates.quantile(0.05):+.4%}, p95={rates.quantile(0.95):+.4%} "
+        f"(constant proxy used before: +0.0100%)"
+    )
+
+    variants = [
+        ("Baseline (proxy funding, no stops, no constraints)", dict(
+            use_intrabar_stops=False)),
+        ("+ Realized funding", dict(funding_map=funding, use_intrabar_stops=False)),
+        ("+ Realized funding + intrabar Chandelier stops", dict(funding_map=funding)),
+        ("+ Realized funding + stops + listing constraints", dict(
+            funding_map=funding, constraints=constraints)),
+    ]
+    for label, kwargs in variants:
+        res = run_futures_pro_backtest(u18, cfg_cons, bt_real_taker, **kwargs)
+        m = res.metrics
+        print(
+            f"  {label:<52} | Ret {m.total_return:+6.1%}, Sh {m.sharpe_ratio:.2f}, "
+            f"DD {m.max_drawdown:.1%}, Liq {m.liquidated}, TO {m.total_turnover:.1f}x, "
+            f"Fund {m.total_funding_pnl:+.2%}, Stops {m.total_stop_exits}"
+        )
 
 
 def _walk_forward_5fold(
@@ -384,6 +466,7 @@ def main() -> None:
         )
     u4_15m = _load_aligned(COINS_4_15M, "15m")
     audit_futures_pro(u18)
+    audit_fidelity_ablation(u18)
     audit_leader_rotation(u18, u4_15m)
     audit_whale_flow_proxy(u4_15m)
 
