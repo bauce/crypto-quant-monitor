@@ -655,11 +655,12 @@ function renderStrategyCards() {
             </span>
           </div>
           <div class="btn-group">
-            <button class="btn btn-outline btn-sm" onclick="toggleStrategy('${s.id}')">
+            <button class="btn btn-outline btn-sm" data-op onclick="toggleStrategy('${s.id}')">
               ${running ? "暂停平仓" : "启动追击"}
             </button>
             <button
               class="btn btn-ghost btn-sm"
+              data-op
               title="${s.notify_enabled ? "该策略成交会推送通知，点击关闭" : "该策略成交推送已关闭，点击开启"}"
               onclick="toggleStrategyNotify('${s.id}')"
             >${s.notify_enabled ? "🔔" : "🔕"}</button>
@@ -677,6 +678,7 @@ function renderStrategyCards() {
             type="range"
             id="alloc-slider-${s.id}"
             class="alloc-slider"
+            data-op
             min="0"
             max="100"
             step="1"
@@ -692,6 +694,7 @@ function renderStrategyCards() {
             type="number"
             id="alloc-amt-${s.id}"
             class="alloc-input mono"
+            data-op
             min="0"
             max="${maxUsd}"
             step="100"
@@ -1065,6 +1068,13 @@ function switchSettingsTab(tab) {
   if (tab === "db") loadDatabaseSettings();
 }
 
+const _OP_BUTTON_IDS = [
+  "btn-start-all", "btn-start-agg", "btn-stop-all", "btn-reset-all",
+  "btn-connect", "btn-disconnect", "btn-reconcile", "btn-testnet-order",
+  "btn-save-risk", "btn-reset-risk", "btn-test-webhook", "btn-restart-server",
+  "btn-save-db",
+];
+
 function _showSettingsPanel() {
   const panel = document.getElementById("settings-panel");
   panel.classList.remove("hidden");
@@ -1079,23 +1089,62 @@ function _hideSettingsPanel() {
   document.getElementById("btn-toggle-settings").textContent = "⚙️ 设置";
 }
 
-async function _openSettingsGated() {
-  if (!window._authEnabled || _authVerified) {
-    _showSettingsPanel();
-    return;
+function _isLocked() {
+  return window._authEnabled && !_authVerified;
+}
+
+function _applyAuthState() {
+  const locked = _isLocked();
+  document.body.classList.toggle("readonly", locked);
+  const authBtn = document.getElementById("btn-auth");
+  if (authBtn) {
+    if (!window._authEnabled) {
+      authBtn.textContent = "🔓 未启用密码";
+      authBtn.disabled = true;
+    } else if (locked) {
+      authBtn.textContent = "🔒 登录";
+      authBtn.disabled = false;
+    } else {
+      authBtn.textContent = "登出";
+      authBtn.disabled = false;
+    }
   }
+  const settingsBtn = document.getElementById("btn-toggle-settings");
+  if (settingsBtn) settingsBtn.classList.toggle("hidden", locked);
+  for (const id of _OP_BUTTON_IDS) {
+    const b = document.getElementById(id);
+    if (b) b.disabled = locked;
+  }
+  if (locked) _hideSettingsPanel();
+}
+
+async function _login() {
   let pw = await _openAuthModal();
   while (pw !== null && pw !== "") {
     const hdr = "Basic " + btoa("admin:" + pw);
     if (await _verifyAuthHeader(hdr)) {
       _dashAuthHeader = hdr;
       _authVerified = true;
-      _showSettingsPanel();
+      _applyAuthState();
       return;
     }
     pw = await _openAuthModal(true); // wrong password -> re-prompt with error
   }
-  // cancelled -> stay closed
+}
+
+function _logout() {
+  _dashAuthHeader = "";
+  _authVerified = false;
+  _applyAuthState();
+}
+
+async function _openSettingsGated() {
+  if (!_isLocked()) {
+    _showSettingsPanel();
+    return;
+  }
+  await _login();
+  if (_authVerified) _showSettingsPanel();
 }
 
 async function _loadAuthStatus() {
@@ -1106,7 +1155,16 @@ async function _loadAuthStatus() {
   } catch (_e) {
     window._authEnabled = false;
   }
+  _applyAuthState();
 }
+
+document.getElementById("btn-auth").addEventListener("click", () => {
+  if (_authVerified) {
+    _logout();
+  } else {
+    _login();
+  }
+});
 
 document.getElementById("btn-toggle-settings").addEventListener("click", () => {
   const panel = document.getElementById("settings-panel");

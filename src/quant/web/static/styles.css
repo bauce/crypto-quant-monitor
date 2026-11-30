@@ -1137,3 +1137,12 @@ th {
   color: #f87171;
   font-size: 13px;
 }
+
+/* --- read-only (not logged in) mode -------------------------------------- */
+body.readonly [data-op] {
+  pointer-events: none;
+  opacity: 0.45;
+}
+body.readonly #settings-panel {
+  display: none;
+}
