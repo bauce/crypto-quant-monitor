@@ -27,6 +27,34 @@ def _today_ymd() -> str:
 
 WebhookType = Literal["auto", "feishu", "dingtalk", "wecom", "telegram", "generic"]
 
+# Sentinel embedded in masked secrets echoed back by GET APIs. If a save request
+# still contains it, the field is treated as "unchanged" and the stored secret
+# is kept instead of being overwritten with the masked placeholder.
+SECRET_MASK = "***"
+
+
+def mask_webhook_url(url: str) -> str:
+    """Mask secret-bearing webhook URLs for API responses (tokens/keys never leave server)."""
+    clean = (url or "").strip()
+    if not clean:
+        return ""
+    if SECRET_MASK in clean:
+        return clean
+    # Bare Telegram bot token (e.g. "123456:ABC...")
+    if WebhookNotifier._TG_TOKEN_RE.match(clean):
+        return f"https://api.telegram.org/bot{SECRET_MASK}/sendMessage"
+    try:
+        parsed = urllib.parse.urlsplit(clean)
+    except ValueError:
+        return SECRET_MASK
+    host = parsed.hostname or ""
+    if not parsed.scheme or not host:
+        # Not a parseable URL: assume it is itself a secret
+        return SECRET_MASK
+    if "api.telegram.org" in host.lower():
+        return f"{parsed.scheme}://{host}/bot{SECRET_MASK}/sendMessage"
+    return f"{parsed.scheme}://{host}/{SECRET_MASK}"
+
 
 class RiskConfig(BaseModel):
     enabled: bool = True
@@ -49,6 +77,8 @@ class RiskStatus(BaseModel):
     daily_loss_pct: float = 0.0
     total_dd_pct: float = 0.0
     config: RiskConfig = Field(default_factory=RiskConfig)
+    # Safe-to-expose credential hints (secrets themselves are masked in config)
+    webhook_url_configured: bool = False
 
 
 class AccountRiskGuard:
@@ -80,6 +110,8 @@ class AccountRiskGuard:
             return self._build_status_locked()
 
     def _build_status_locked(self) -> RiskStatus:
+        safe_cfg = self._config.model_copy()
+        safe_cfg.webhook_url = mask_webhook_url(safe_cfg.webhook_url)
         return RiskStatus(
             tripped=self._tripped,
             trip_reason=self._trip_reason,
@@ -88,7 +120,8 @@ class AccountRiskGuard:
             peak_equity=round(self._peak_equity, 2),
             daily_loss_pct=round(self._last_daily_loss_pct, 2),
             total_dd_pct=round(self._last_total_dd_pct, 2),
-            config=self._config.model_copy(),
+            config=safe_cfg,
+            webhook_url_configured=bool(self._config.webhook_url.strip()),
         )
 
     def evaluate(
@@ -100,7 +133,17 @@ class AccountRiskGuard:
         newly_tripped = False
         with self._lock:
             if eq <= 0.0:
-                return self._build_status_locked(), False
+                # 穿仓/净值归零是最极端的触发条件，必须熔断而非跳过
+                if self._config.enabled and not self._tripped:
+                    self._tripped = True
+                    self._tripped_at = _now_hms()
+                    self._trip_reason = "账户净值已归零或穿仓（equity <= 0），熔断触发"
+                    if self._daily_start_equity > 0.0:
+                        self._last_daily_loss_pct = 100.0
+                    if self._peak_equity > 0.0:
+                        self._last_total_dd_pct = 100.0
+                    newly_tripped = True
+                return self._build_status_locked(), newly_tripped
 
             if self._daily_date != day or self._daily_start_equity <= 0.0:
                 self._daily_date = day
@@ -144,7 +187,11 @@ class AccountRiskGuard:
 
     def update_config(self, cfg: RiskConfig) -> RiskStatus:
         with self._lock:
-            self._config = cfg.model_copy()
+            new_cfg = cfg.model_copy()
+            # 前端会原样回传 GET 接口里的掩码占位；此时保留真实凭证
+            if SECRET_MASK in new_cfg.webhook_url:
+                new_cfg.webhook_url = self._config.webhook_url
+            self._config = new_cfg
             if not self._config.enabled and self._tripped:
                 self._tripped = False
                 self._trip_reason = ""
@@ -204,6 +251,17 @@ class WebhookNotifier:
         self._proxy = proxy.strip() if proxy and proxy.strip() else None
         self._lock = threading.Lock()
         self._last_sent: dict[str, float] = {}
+        self._sending: set[str] = set()
+        self._last_error: str = ""
+
+    @property
+    def last_error(self) -> str:
+        with self._lock:
+            return self._last_error
+
+    def _record_error(self, message: str) -> None:
+        with self._lock:
+            self._last_error = message
 
     def set_proxy(self, proxy: str | None) -> None:
         with self._lock:
@@ -393,13 +451,17 @@ class WebhookNotifier:
             and not config.telegram_chat_id.strip()
             and "chat_id=" not in norm_url
         ):
+            # 静默丢弃会让用户以为通知已配置成功，记录可见错误
+            self._record_error(
+                "Telegram 通知被跳过：缺少 Chat ID（请先给机器人发 /start 并填写 Chat ID）"
+            )
             return False
         now = time.monotonic()
         with self._lock:
             last = self._last_sent.get(event_key, 0.0)
-            if (now - last) < min_interval_sec:
+            if (now - last) < min_interval_sec or event_key in self._sending:
                 return False
-            self._last_sent[event_key] = now
+            self._sending.add(event_key)
 
         payload = self.build_payload(
             title=title,
@@ -409,9 +471,20 @@ class WebhookNotifier:
             webhook_type=kind,
             chat_id=config.telegram_chat_id,
         )
+
+        def _deliver() -> None:
+            ok, detail = self.send_sync(norm_url, payload, kind)
+            with self._lock:
+                self._sending.discard(event_key)
+                if ok:
+                    # 仅在发送成功后记录节流时间，失败时不占用节流窗口
+                    self._last_sent[event_key] = time.monotonic()
+                    self._last_error = ""
+                else:
+                    self._last_error = f"Webhook 推送失败({kind}): {detail}"
+
         threading.Thread(
-            target=self.send_sync,
-            args=(norm_url, payload, kind),
+            target=_deliver,
             name="quant-webhook",
             daemon=True,
         ).start()

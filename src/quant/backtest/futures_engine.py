@@ -136,7 +136,15 @@ def run_futures_portfolio_backtest(
 
     equities = np.empty(n, dtype=float)
     equities[0] = cfg.initial_capital
-    funding_every = max(1, cfg.bars_per_day // 3)  # Every 8 hours
+    funding_every = max(1, cfg.bars_per_day // 3)  # Bars per 8-hour funding window
+
+    # Prefer the exchange's UTC funding clock (00/08/16) over an index-count cadence,
+    # so settlements do not drift when the sample starts mid-day.
+    fund_interval_hours = 24.0 * funding_every / cfg.bars_per_day
+    if isinstance(idx, pd.DatetimeIndex) and abs(fund_interval_hours - 8.0) < 1e-9:
+        fund_mask = np.asarray(idx.hour % 8 == 0, dtype=bool)
+    else:
+        fund_mask = (np.arange(n) % funding_every == 0)
 
     total_turnover = 0.0
     total_cost_drag = 0.0
@@ -188,9 +196,15 @@ def run_futures_portfolio_backtest(
         bar_rets = np.where(valid, (closes[t] / np.where(valid, prev_c, 1.0)) - 1.0, 0.0)
         port_ret = float(np.sum(prev_w * bar_rets))
 
+        # 2b. Weights actually held at bar end: target weights drifted by relative
+        # performance. Rebalance costs must be charged on the drift-to-target gap,
+        # not on the target-to-target gap (that would rebalance for free every bar).
+        denom = max(1e-9, 1.0 + port_ret)
+        drifted = prev_w * (1.0 + bar_rets) / denom
+
         # 3. 8-hour perpetual funding settlement (dynamic crowding or constant rate)
         funding_ret = 0.0
-        if t % funding_every == 0:
+        if fund_mask[t]:
             if cfg.dynamic_funding:
                 funding_ret = float(-np.sum(prev_w * dyn_fund[t - 1]))
             else:
@@ -199,7 +213,7 @@ def run_futures_portfolio_backtest(
             total_funding_pnl += funding_ret
 
         # 4. Rebalance turnover cost (fee + vol-scaled tiered slippage + execution delay)
-        dw = np.abs(w[t] - prev_w)
+        dw = np.abs(w[t] - drifted)
         turnover = float(np.sum(dw))
         eff_slip = base_slip * (1.0 + cfg.vol_slippage_k * (vol_mult[t] - 1.0)) + delay_slip
         fee_ret = turnover * cfg.taker_fee
@@ -312,4 +326,35 @@ def verify_zero_lookahead(
         rtol=1e-10,
         atol=1e-10,
     )
+    return True
+
+
+def verify_extension_invariance(
+    signal_fn: Callable[[dict[str, pd.DataFrame]], pd.DataFrame],
+    ohlcv_map: dict[str, pd.DataFrame],
+    cut_fracs: tuple[float, ...] = (0.5, 0.75, 0.9),
+) -> bool:
+    """Verify signals are invariant to appending future bars (no end-anchored state).
+
+    Catches window truncations / rolling recomputations anchored to the END of the
+    dataset, which make historical signals repaint as new data arrives and silently
+    zero out path-dependent factors early in a long backtest. `verify_zero_lookahead`
+    cannot catch these because it mutates future values without changing length.
+    """
+    w_full = signal_fn(ohlcv_map)
+    n = len(w_full)
+    for frac in cut_fracs:
+        cut = max(10, int(n * frac))
+        if cut >= n - 2:
+            continue
+        cut_ts = w_full.index[cut]
+        trunc_map = {sym: df[df.index <= cut_ts] for sym, df in ohlcv_map.items()}
+        w_trunc = signal_fn(trunc_map)
+        pd.testing.assert_frame_equal(
+            w_full.iloc[: cut + 1],
+            w_trunc,
+            check_exact=False,
+            rtol=1e-9,
+            atol=1e-12,
+        )
     return True

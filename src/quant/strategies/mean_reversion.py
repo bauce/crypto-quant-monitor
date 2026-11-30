@@ -33,7 +33,14 @@ class MeanReversionResult:
 
 
 def compute_rsi(closes: pd.Series, window: int = 14) -> pd.Series:
-    """Strictly causal Wilder-style RSI."""
+    """Strictly causal Wilder-style RSI with explicit zero-denominator handling.
+
+    Branches (instead of letting avg_loss==0 become NaN and silently fall back to 50):
+    - avg_loss == 0 and avg_gain > 0  -> pure uptrend -> RSI 100.0
+    - avg_gain == 0 and avg_loss > 0  -> pure downtrend -> RSI 0.0
+    - avg_gain == 0 and avg_loss == 0 -> flat series -> neutral 50.0
+    Warmup rows (min_periods not yet reached, NaN averages) also map to neutral 50.
+    """
     delta = closes.diff()
     gain = delta.clip(lower=0.0)
     loss = -delta.clip(upper=0.0)
@@ -41,6 +48,9 @@ def compute_rsi(closes: pd.Series, window: int = 14) -> pd.Series:
     avg_loss = loss.ewm(alpha=1.0 / window, min_periods=window, adjust=False).mean()
     rs = avg_gain / avg_loss.replace(0.0, np.nan)
     rsi = 100.0 - (100.0 / (1.0 + rs))
+    rsi = rsi.mask((avg_loss == 0.0) & (avg_gain > 0.0), 100.0)
+    rsi = rsi.mask((avg_gain == 0.0) & (avg_loss > 0.0), 0.0)
+    rsi = rsi.mask((avg_gain == 0.0) & (avg_loss == 0.0), 50.0)
     return rsi.fillna(50.0)
 
 

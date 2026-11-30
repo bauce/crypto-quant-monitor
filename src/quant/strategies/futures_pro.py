@@ -105,11 +105,6 @@ class FuturesProConfig(BaseModel):
         default=0.08, ge=0.0, description="Weight-change threshold to rebalance a sleeve."
     )
     st_warmup_bars: int = Field(default=300, ge=24, description="Supertrend warmup bars.")
-    st_max_buckets: int = Field(
-        default=96,
-        ge=24,
-        description="Max multi-hour buckets fed to the Supertrend loop (bounds history).",
-    )
 
     # --- BTC macro regime filter -----------------------------------------
     use_btc_regime_filter: bool = Field(
@@ -438,8 +433,6 @@ def _supertrend_direction(
             }
         )
         agg = agg[agg["cnt"] == hours].set_index("end_ts")
-        if len(agg) > cfg.st_max_buckets:
-            agg = agg.iloc[-cfg.st_max_buckets:]
         hi = agg["high"].to_numpy(dtype=float)
         lo = agg["low"].to_numpy(dtype=float)
         cl = agg["close"].to_numpy(dtype=float)

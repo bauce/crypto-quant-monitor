@@ -80,6 +80,14 @@ def run_breakout_backtest(
         lo_lv = lo_arr[t]
         mom = roc_arr[t]
         if np.isnan(up_lv) or np.isnan(lo_lv) or np.isnan(mom):
+            # Force a full flat reset on missing indicator bars: emitting 0 while
+            # keeping the internal pos/peak state would leak the pre-gap position
+            # into the first post-gap bar. The equity loop charges the nonzero ->
+            # zero transition (trade + fee), keeping accounting consistent.
+            pos = 0
+            peak_price = 0.0
+            trough_price = 0.0
+            positions[t] = 0
             continue
 
         if pos == 0:

@@ -40,6 +40,7 @@ class BinanceWebSocketFeed:
 
         self._lock = threading.Lock()
         self._ticks: dict[str, WsTickerData] = {}
+        self._symbol_updated_mono: dict[str, float] = {}
         self._funding_rates_pct: dict[str, float] = {}
         self._mark_prices: dict[str, float] = {}
         self._connected: bool = False
@@ -76,18 +77,44 @@ class BinanceWebSocketFeed:
         with self._lock:
             return self._connected
 
-    def is_fresh(self, max_age_sec: float = 5.0) -> bool:
+    def is_fresh(
+        self, max_age_sec: float = 5.0, symbol: str | None = None
+    ) -> bool:
+        """Per-symbol freshness: a symbol's ticker must itself be recent.
+
+        With symbol set, returns whether THAT symbol's last ticker push is within
+        max_age_sec. Without symbol, the feed is fresh only when enough INDIVIDUAL
+        symbols are fresh (a few live coins no longer mask stale/dead coins)."""
         now = time.monotonic()
         with self._lock:
+            if symbol is not None:
+                last = self._symbol_updated_mono.get(symbol, 0.0)
+                return last > 0.0 and (now - last) <= max_age_sec
             if not self._connected or self._last_msg_mono <= 0.0:
                 return False
             if (now - self._last_msg_mono) > max_age_sec:
                 return False
-            return len(self._ticks) >= min(4, len(self._symbols))
+            fresh_syms = sum(
+                1
+                for updated in self._symbol_updated_mono.values()
+                if (now - updated) <= max_age_sec
+            )
+            return fresh_syms >= min(4, len(self._symbols))
 
-    def get_latest_tickers(self) -> dict[str, WsTickerData]:
+    def get_latest_tickers(
+        self, max_age_sec: float | None = 5.0
+    ) -> dict[str, WsTickerData]:
+        """Return tickers; by default only per-symbol-fresh ones (stale coins are
+        excluded so they cannot drive trading/display decisions)."""
+        now = time.monotonic()
         with self._lock:
-            return dict(self._ticks)
+            if max_age_sec is None:
+                return dict(self._ticks)
+            return {
+                s: t
+                for s, t in self._ticks.items()
+                if (now - self._symbol_updated_mono.get(s, 0.0)) <= max_age_sec
+            }
 
     def get_latest_funding_rates(self) -> dict[str, float]:
         with self._lock:
@@ -141,6 +168,8 @@ class BinanceWebSocketFeed:
         )
         with self._lock:
             self._ticks[sym] = tick
+            # Per-symbol freshness: only real @ticker pushes mark the coin fresh.
+            self._symbol_updated_mono[sym] = now
             self._last_msg_mono = now
             self._msg_count += 1
         return True
@@ -218,6 +247,7 @@ class BinanceUserDataStream:
 
     _MAINNET_WS = "wss://fstream.binance.com/ws/"
     _TESTNET_WS = "wss://stream.binancefuture.com/ws/"
+    _DEMO_WS = "wss://fstream.binancefuture.com/ws/"
 
     def __init__(
         self,
@@ -239,6 +269,34 @@ class BinanceUserDataStream:
         self._listen_key: str = ""
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+
+    @classmethod
+    def resolve_ws_base(cls, exchange: object, sandbox: bool = True) -> str:
+        """Derive the user-data WS host from the REST client's own endpoints.
+
+        Guarantees the listenKey environment (mainnet / testnet / demo-trading)
+        and the WS connection environment always match, instead of a hardcoded
+        testnet URL. Falls back to the legacy sandbox flag when the ccxt client
+        exposes no usable urls."""
+        api_hosts: list[str] = []
+        try:
+            urls = getattr(exchange, "urls", None)
+            api = urls.get("api") if isinstance(urls, dict) else None
+            if isinstance(api, dict):
+                for key, val in api.items():
+                    key_l = str(key).lower()
+                    if "fapi" in key_l or "futures" in key_l:
+                        api_hosts.append(str(val).lower())
+        except Exception:  # noqa: BLE001
+            api_hosts = []
+        blob = " ".join(api_hosts)
+        if "demo-fapi.binance.com" in blob:
+            return cls._DEMO_WS
+        if "fapi.binance.com" in blob:
+            return cls._MAINNET_WS
+        if "binancefuture.com" in blob or "testnet" in blob:
+            return cls._TESTNET_WS
+        return cls._TESTNET_WS if sandbox else cls._MAINNET_WS
 
     @staticmethod
     def _normalize_symbol(raw_sym: str) -> str:
@@ -360,9 +418,11 @@ class BinanceUserDataStream:
     async def _run_loop(self) -> None:
         backoff = 2.0
         timeout = aiohttp.ClientTimeout(total=15.0)
-        base = self._TESTNET_WS if self._sandbox else self._MAINNET_WS
         async with aiohttp.ClientSession(timeout=timeout) as session:
             while not self._stop_event.is_set():
+                # Re-resolve every attempt: the exchange client may have been
+                # (re)built for a different environment since the last one.
+                base = self.resolve_ws_base(self._exchange, self._sandbox)
                 try:
                     listen_key = self._obtain_listen_key()
                     if not listen_key:

@@ -34,6 +34,38 @@ from quant.web.storage import HistoryRange, StrategyAttribution
 
 STATIC_DIR = Path(__file__).parent / "static"
 
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def _password_enabled() -> bool:
+    return bool(os.getenv("DASHBOARD_PASSWORD", "").strip())
+
+
+def _check_password(candidate: str) -> bool:
+    """Constant-time password compare (utf-8 encoded so non-ASCII never raises)."""
+    expected_pw = os.getenv("DASHBOARD_PASSWORD", "").strip()
+    if not expected_pw:
+        return True
+    return secrets.compare_digest(
+        (candidate or "").encode("utf-8"), expected_pw.encode("utf-8")
+    )
+
+
+def _public_bind_warning() -> str:
+    """Warn (and expose via /api/status) when a likely public bind has no password."""
+    if _password_enabled():
+        return ""
+    host = (os.getenv("HOST", "") or "").strip()
+    # run_web.py: explicit non-loopback HOST, or PORT set without HOST (defaults 0.0.0.0,
+    # e.g. the Dockerfile deployment). We cannot see uvicorn CLI args from here, so this
+    # is best-effort per README guidance: warn loudly instead of hard-refusing startup.
+    if (host and host not in _LOOPBACK_HOSTS) or (not host and os.getenv("PORT")):
+        return (
+            "安全警告: 服务疑似监听公网地址且未设置 DASHBOARD_PASSWORD，"
+            "任何人可访问交易面板。请设置环境变量 DASHBOARD_PASSWORD 后重启。"
+        )
+    return ""
+
 
 def _is_basic_auth_valid(auth_header: str) -> bool:
     expected_pw = os.getenv("DASHBOARD_PASSWORD", "").strip()
@@ -44,16 +76,53 @@ def _is_basic_auth_valid(auth_header: str) -> bool:
         try:
             decoded = base64.b64decode(auth_header[6:].strip()).decode("utf-8")
             user, _, pw = decoded.partition(":")
-            return secrets.compare_digest(user, expected_user) and secrets.compare_digest(
-                pw, expected_pw
-            )
+            return secrets.compare_digest(
+                user.encode("utf-8"), expected_user.encode("utf-8")
+            ) and secrets.compare_digest(pw.encode("utf-8"), expected_pw.encode("utf-8"))
         except Exception:  # noqa: BLE001
             return False
     return False
 
 
+def _ws_auth_result(websocket: WebSocket) -> tuple[bool, str | None]:
+    """Authorize a WS handshake; returns (ok, subprotocol_to_echo).
+
+    Browsers cannot set Authorization on WebSocket handshakes unless Basic-auth
+    is cached, so additionally accept the password via `?token=` query param or a
+    `Sec-WebSocket-Protocol` entry (`quant-token-<password>` /
+    `quant-b64-<base64(user:pw)>`), echoing the chosen entry back on accept.
+    """
+    if not _password_enabled():
+        return True, None
+    if _is_basic_auth_valid(websocket.headers.get("Authorization", "")):
+        return True, None
+    token = websocket.query_params.get("token", "")
+    if token and _check_password(token):
+        return True, None
+    for proto in websocket.headers.get("sec-websocket-protocol", "").split(","):
+        p = proto.strip()
+        if not p:
+            continue
+        if p.startswith("quant-token-"):
+            if _check_password(p[len("quant-token-"):]):
+                return True, p
+        elif p.startswith("quant-b64-"):
+            try:
+                decoded = base64.b64decode(p[len("quant-b64-"):]).decode("utf-8")
+                _, _, pw = decoded.partition(":")
+                if _check_password(pw):
+                    return True, p
+            except Exception:  # noqa: BLE001
+                continue
+    return False, None
+
+
 def create_app(state: DashboardState | None = None) -> FastAPI:
     dashboard_state = state or DashboardState()
+
+    startup_warning = _public_bind_warning()
+    if startup_warning:
+        print(f"\n{'=' * 72}\n⚠️  {startup_warning}\n{'=' * 72}\n", file=sys.stderr, flush=True)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -87,6 +156,15 @@ def create_app(state: DashboardState | None = None) -> FastAPI:
     def health() -> dict[str, str]:
         return {"status": "ok"}
 
+    @app.get("/api/status")
+    def api_status() -> dict[str, object]:
+        warning = _public_bind_warning()
+        return {
+            "status": "ok",
+            "auth_enabled": _password_enabled(),
+            "warning": warning,
+        }
+
     @app.get("/", include_in_schema=False)
     def index() -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html")
@@ -112,10 +190,11 @@ def create_app(state: DashboardState | None = None) -> FastAPI:
 
     @app.websocket("/ws/snapshot")
     async def ws_snapshot(websocket: WebSocket) -> None:
-        if not _is_basic_auth_valid(websocket.headers.get("Authorization", "")):
+        ok, subprotocol = _ws_auth_result(websocket)
+        if not ok:
             await websocket.close(code=1008)
             return
-        await websocket.accept()
+        await websocket.accept(subprotocol=subprotocol)
         try:
             while True:
                 snap = dashboard_state.get_snapshot()

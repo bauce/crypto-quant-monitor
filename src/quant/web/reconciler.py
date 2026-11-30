@@ -7,6 +7,7 @@ from typing import Protocol
 
 from pydantic import BaseModel
 
+from quant.web.live_engine import DUST_NOTIONAL_USD
 from quant.web.timeutil import format_hms
 
 
@@ -41,6 +42,8 @@ class ReconcileReport(BaseModel):
     status: str  # OK | DRIFT | REPAIRED | IDLE
     mismatches: int = 0
     drifts: list[PositionDrift] = []
+    # Sub-threshold residual positions explicitly annotated DUST and skipped
+    dust_symbols: list[str] = []
     repaired_actions: list[str] = []
     confirmed_missing_symbols: list[str] = []
     summary: str = "等待对账"
@@ -96,6 +99,7 @@ class PositionReconciler:
         all_syms = sorted(set(expected_map.keys()) | set(actual_map.keys()))
 
         drifts: list[PositionDrift] = []
+        dust_notes: list[str] = []
         missing_now: set[str] = set()
 
         for sym in all_syms:
@@ -109,7 +113,14 @@ class PositionReconciler:
             diff_usd = abs(act_q - exp_q) * ref_p
 
             if abs(exp_q) <= 1e-6 and abs(act_q) > 1e-6:
-                if abs(act_q) * ref_p >= 10.0:
+                if abs(act_q) * ref_p < DUST_NOTIONAL_USD:
+                    # Sub-dust residue: explicitly annotate & skip (never炸单,
+                    # never silently invisible). Threshold shared with live engine.
+                    dust_notes.append(
+                        f"DUST {sym}: 交易所残仓 {act_q:+.6f} 币 (~${abs(act_q) * ref_p:.2f}"
+                        f" < ${DUST_NOTIONAL_USD:.0f} 粉尘阈值, 跳过)"
+                    )
+                else:
                     drifts.append(
                         PositionDrift(
                             symbol=sym,
@@ -124,7 +135,12 @@ class PositionReconciler:
                         )
                     )
             elif abs(exp_q) > 1e-6 and abs(act_q) <= 1e-6:
-                if abs(exp_q) * ref_p >= 10.0:
+                if abs(exp_q) * ref_p < DUST_NOTIONAL_USD:
+                    dust_notes.append(
+                        f"DUST {sym}: 策略预期残仓 {exp_q:+.6f} 币 "
+                        f"(~${abs(exp_q) * ref_p:.2f} < ${DUST_NOTIONAL_USD:.0f} 粉尘阈值, 跳过)"
+                    )
+                else:
                     missing_now.add(sym)
                     drifts.append(
                         PositionDrift(
@@ -174,10 +190,13 @@ class PositionReconciler:
             if not drifts
             else "; ".join(d.detail for d in drifts[:3])
         )
+        if dust_notes:
+            summary = f"{summary} | " + "; ".join(dust_notes[:3])
         return ReconcileReport(
             status=status,
             mismatches=len(drifts),
             drifts=drifts,
+            dust_symbols=dust_notes,
             repaired_actions=[],
             confirmed_missing_symbols=confirmed_missing,
             summary=summary,

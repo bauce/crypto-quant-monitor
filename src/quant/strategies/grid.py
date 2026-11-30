@@ -57,6 +57,12 @@ def run_grid_backtest(ohlcv: pd.DataFrame, config: GridConfig) -> GridBacktestRe
     - On each subsequent bar, intrabar `low` triggers resting buys (empty slots with
       `low <= levels[i]`), and intrabar `high` triggers resting sells (held slots with
       `high >= levels[i + 1]`).
+    - Path assumption (conservative): a bar only provides OHLC, so the intrabar price path
+      is unknown. Processing buys-by-low before sells-by-high implicitly assumes the price
+      hit the low first and then the high, which fabricates a buy->sell round trip inside
+      one wide-oscillation bar. To stay conservative, a slot's inventory is tagged with
+      the bar index where it was opened, and the sell loop skips slots opened on the
+      current bar: reversals may only fill from the NEXT bar onward.
     """
     if ohlcv.empty:
         raise ValueError("ohlcv DataFrame must not be empty")
@@ -67,6 +73,9 @@ def run_grid_backtest(ohlcv: pd.DataFrame, config: GridConfig) -> GridBacktestRe
 
     # Track base-asset quantity held in each grid slot (0.0 means slot is waiting to buy)
     slot_qty = np.zeros(n_slots, dtype=float)
+    # Bar index at which each slot's current inventory was opened (-1 = flat). Used to
+    # forbid same-bar buy->sell round trips (see path-assumption note in docstring).
+    slot_open_bar = np.full(n_slots, -1, dtype=np.int64)
     cash = float(config.initial_capital)
     total_fees = 0.0
     trade_records: list[dict[str, object]] = []
@@ -82,6 +91,7 @@ def run_grid_backtest(ohlcv: pd.DataFrame, config: GridConfig) -> GridBacktestRe
             fee = cost_with_fee - notional
             qty = notional / p0
             slot_qty[i] = qty
+            slot_open_bar[i] = 0
             cash -= cost_with_fee
             total_fees += fee
             trade_records.append(
@@ -121,6 +131,7 @@ def run_grid_backtest(ohlcv: pd.DataFrame, config: GridConfig) -> GridBacktestRe
                     fee = spend - notional
                     qty = notional / levels[i]
                     slot_qty[i] = qty
+                    slot_open_bar[i] = bar_idx
                     cash -= spend
                     total_fees += fee
                     trade_records.append(
@@ -134,14 +145,16 @@ def run_grid_backtest(ohlcv: pd.DataFrame, config: GridConfig) -> GridBacktestRe
                         }
                     )
 
-            # 2. Process resting sell orders triggered by bar high
+            # 2. Process resting sell orders triggered by bar high. Slots opened on THIS
+            #    bar are skipped: reversing them intrabar would assume a low->high path.
             for i in range(n_slots):
-                if slot_qty[i] > 0.0 and high >= levels[i + 1]:
+                if slot_qty[i] > 0.0 and high >= levels[i + 1] and slot_open_bar[i] != bar_idx:
                     qty = slot_qty[i]
                     gross_proceeds = qty * levels[i + 1]
                     fee = gross_proceeds * config.maker_fee
                     cash += gross_proceeds - fee
                     slot_qty[i] = 0.0
+                    slot_open_bar[i] = -1
                     total_fees += fee
                     trade_records.append(
                         {

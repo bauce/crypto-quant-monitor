@@ -21,6 +21,7 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import quote_plus
 
 from pydantic import BaseModel
 from sqlalchemy import (
@@ -116,7 +117,8 @@ def build_database_url(
     else:
         raise ValueError(f"Unsupported database dialect: {dialect}")
 
-    cred = f"{user}:{password}@" if user else ""
+    # 用户名/密码可能包含 @ : / 等保留字符，必须 URL 编码后再拼接
+    cred = f"{quote_plus(user)}:{quote_plus(password)}@" if user else ""
     host_part = host or "127.0.0.1"
     port_part = int(port) if port else (5432 if dialect == "postgresql" else 3306)
     return f"{dialect}+{driver}://{cred}{host_part}:{port_part}/{database or 'quant'}"

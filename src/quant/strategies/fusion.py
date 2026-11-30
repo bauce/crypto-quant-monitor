@@ -128,10 +128,15 @@ def _forecast_score(closes: pd.DataFrame, cfg: FusionConfig) -> pd.DataFrame:
     vol = _causal_vol(rets, span=cfg.vol_span).clip(lower=1e-4)
     out = pd.DataFrame(0.0, index=closes.index, columns=closes.columns)
     for col in closes.columns:
-        logp = np.log(closes[col].replace(0.0, np.nan)).ffill().to_numpy(dtype=float)
-        _, vel = kalman_filter(logp, q=cfg.kalman_q, r=cfg.kalman_r)
-        vel_s = pd.Series(vel, index=closes.index)
-        out[col] = np.tanh(vel_s / vol[col] * cfg.forecast_scale)
+        logp = np.log(closes[col].replace(0.0, np.nan)).ffill()
+        # Feed the filter only valid observations; leading NaNs (late-listed coins)
+        # would otherwise poison the Kalman state for the whole series.
+        valid = logp.notna().to_numpy()
+        if not valid.any():
+            continue
+        _, vel = kalman_filter(logp.to_numpy(dtype=float)[valid], q=cfg.kalman_q, r=cfg.kalman_r)
+        vel_s = pd.Series(vel, index=logp.index[valid]).reindex(closes.index)
+        out[col] = np.tanh(vel_s / vol[col] * cfg.forecast_scale).fillna(0.0)
     return out
 
 

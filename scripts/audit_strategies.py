@@ -10,6 +10,7 @@ import pandas as pd
 from quant.backtest.futures_engine import (
     FuturesBacktestConfig,
     run_futures_portfolio_backtest,
+    verify_extension_invariance,
     verify_zero_lookahead,
 )
 from quant.strategies.futures_pro import (
@@ -175,17 +176,10 @@ def audit_futures_pro(u18: dict[str, pd.DataFrame]) -> None:
             f"P10={rw.quantile(0.10):+.1%}, Worst={rw.min():+.1%}"
         )
 
-    diffs: list[float] = []
-    for offset in range(1, 25):
-        sub_full = {c: u18[c].iloc[:-offset] for c in u18}
-        sub_2000 = {c: u18[c].iloc[:-offset].tail(2000) for c in u18}
-        w_full = generate_futures_pro_weights(sub_full, cfg_cons).iloc[-1]
-        w_2000 = generate_futures_pro_weights(sub_2000, cfg_cons).iloc[-1]
-        diffs.append(float((w_full - w_2000).abs().sum()))
-    print(
-        f"  Sliding-window tail(2000) vs full 24h L1 drift: "
-        f"mean={np.mean(diffs):.6f}x, max={np.max(diffs):.6f}x"
+    assert verify_extension_invariance(
+        lambda d: generate_futures_pro_weights(d, cfg_cons), u18
     )
+    print("  [PASS] Extension invariance: appending bars never repaints historical weights")
 
 
 def _replay_legacy_leader_rotation(

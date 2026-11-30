@@ -576,7 +576,7 @@ def test_live_mode_recovers_open_orders_and_supports_cancel() -> None:
     state._mode = "live"
     state._exchange_id = "okx"
     state._market_type = "future"
-    state._sandbox = False
+    state._sandbox = True
     state._exchange = _FakeOrderExchange()  # type: ignore[assignment]
     state._engine.set_all_strategies(False, {})
 
@@ -589,6 +589,15 @@ def test_live_mode_recovers_open_orders_and_supports_cancel() -> None:
     r_cancel = client.post("/api/orders/ord-101/cancel?symbol=BTC/USDT")
     assert r_cancel.status_code == 200
     assert len(state._live_open_orders) == 0
+
+    # 实盘（非沙箱）只读模式：禁止撤单
+    state._exchange = _FakeOrderExchange()  # type: ignore[assignment]
+    state._live_open_orders = list(state._exchange.orders)  # type: ignore[attr-defined]
+    state._sandbox = False
+    r_ro = client.post("/api/orders/ord-101/cancel?symbol=BTC/USDT")
+    assert r_ro.status_code == 400
+    assert state._last_error is not None and "只读" in state._last_error
+    assert len(state._exchange.orders) == 1  # type: ignore[attr-defined]
 
 
 def test_whale_flow_strategy_follows_smart_money_and_filters_noise() -> None:
@@ -2621,3 +2630,251 @@ def test_order_qty_scale_is_1x_and_btc_eth_min_notional_enforced_across_all_stra
     assert engine.logs == []
     assert grid.pos_side == 0
     assert btc.pos_side == 0
+
+
+# ---------------------------------------------------------------------------
+# Web security & risk-control hardening regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_risk_guard_trips_on_zero_or_negative_equity() -> None:
+    guard = AccountRiskGuard(RiskConfig(max_daily_loss_pct=3.0, max_total_dd_pct=10.0))
+    guard.evaluate(10_000.0, today_str="2026-11-29")
+    st, newly = guard.evaluate(0.0, today_str="2026-11-29")
+    assert st.tripped is True
+    assert newly is True
+    assert "穿仓" in st.trip_reason or "归零" in st.trip_reason
+    # 已熔断后再次评估不重复触发
+    st2, newly2 = guard.evaluate(-50.0, today_str="2026-11-29")
+    assert st2.tripped is True and newly2 is False
+
+    # 禁用风控时不触发
+    guard_off = AccountRiskGuard(
+        RiskConfig(enabled=False, max_daily_loss_pct=3.0, max_total_dd_pct=10.0)
+    )
+    st3, newly3 = guard_off.evaluate(0.0, today_str="2026-11-29")
+    assert st3.tripped is False and newly3 is False
+
+
+def test_risk_api_masks_webhook_url_and_preserves_secret_on_save() -> None:
+    real_token = "123456:ABCdefGHIjklMNOpqrstUVWxyz12345"
+    guard = AccountRiskGuard(RiskConfig())
+    guard.update_config(
+        RiskConfig(webhook_url=real_token, telegram_chat_id="42", notify_alerts=True)
+    )
+    st = guard.status()
+    assert "***" in st.config.webhook_url
+    assert real_token not in st.config.webhook_url
+    assert st.webhook_url_configured is True
+    # 真实配置仍保留在内部（发送路径可用）
+    assert guard.config.webhook_url == real_token
+
+    # 前端回传掩码值不得覆盖真实凭证
+    masked = st.config
+    masked.max_daily_loss_pct = 5.0
+    guard.update_config(masked)
+    assert guard.config.webhook_url == real_token
+    assert guard.config.max_daily_loss_pct == 5.0
+
+    # 空串仍可主动清除
+    cfg3 = masked.model_copy(update={"webhook_url": ""})
+    guard.update_config(cfg3)
+    assert guard.config.webhook_url == ""
+
+
+def test_dashboard_api_risk_endpoint_returns_masked_url() -> None:
+    client = TestClient(create_app(_demo_state()))
+    real_url = "https://oapi.dingtalk.com/robot/send?access_token=SECRETVALUE123"
+    client.post("/api/risk", json={"webhook_url": real_url})
+    body = client.get("/api/risk").json()
+    assert "SECRETVALUE123" not in body["config"]["webhook_url"]
+    assert body["webhook_url_configured"] is True
+
+
+def test_database_settings_never_leaks_password(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from quant.web.state import DashboardState
+
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    state = DashboardState(
+        seed=1,
+        enable_public_market_fetch=False,
+        database_url="sqlite://",
+        auto_load_saved=False,
+        enable_background_worker=False,
+    )
+    state._database_url = "postgresql+psycopg://quant:MyS3cret@db.example.com:5432/metrics"
+    client = TestClient(create_app(state))
+
+    d = client.get("/api/settings/database").json()
+    assert "MyS3cret" not in d["url"]
+    assert "quant:***@db.example.com" in d["url"]
+    assert d["password_configured"] is True
+
+    # 保存失败响应也不得回传明文密码；掩码密码回传时保留真实值重新建链
+    r = client.post(
+        "/api/settings/database",
+        json={
+            "dialect": "postgresql",
+            "host": "127.0.0.1",
+            "port": 1,
+            "database": "metrics",
+            "user": "quant",
+            "password": "***",
+        },
+    )
+    body = r.json()
+    assert body["ok"] is False
+    assert "MyS3cret" not in body["url"]
+    assert "quant:***@127.0.0.1" in body["url"]
+    # 掩码哨兵不会把真实密码覆盖成 "***"：连接失败时真实凭证仍保留原 URL
+    from urllib.parse import urlsplit
+
+    assert urlsplit(state._database_url).password == "MyS3cret"
+
+
+def test_build_database_url_percent_encodes_credentials() -> None:
+    from quant.web.database import build_database_url
+
+    url = build_database_url(
+        dialect="postgresql",
+        host="db.example.com",
+        port=5432,
+        database="my/db",
+        user="user@corp",
+        password="p@ss:w/rd#1",
+    )
+    assert "user%40corp" in url
+    assert "p%40ss%3Aw%2Frd%231" in url
+    assert url.count("@") == 1  # 仅分隔凭证与主机
+    assert url.startswith("postgresql+psycopg://user%40corp:p%40ss%3Aw%2Frd%231@db.example.com")
+
+
+def test_display_tz_falls_back_on_invalid_timezone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from quant.web.timeutil import display_tz
+
+    # 不存在的区域名 -> ZoneInfoNotFoundError
+    monkeypatch.setenv("QUANT_TIMEZONE", "Mars/Olympus_Mons")
+    assert display_tz().utcoffset(None).total_seconds() == 8 * 3600
+
+    # 语法非法的时区字符串 -> ValueError，也必须回落而不是抛出
+    monkeypatch.setenv("QUANT_TIMEZONE", "/absolute/path/not/a/zone")
+    assert display_tz().utcoffset(None).total_seconds() == 8 * 3600
+
+
+def test_ws_auth_accepts_query_token_and_subprotocol(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DASHBOARD_USER", "admin")
+    monkeypatch.setenv("DASHBOARD_PASSWORD", "pw123")
+    client = TestClient(create_app(_demo_state()))
+
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect("/ws/snapshot") as ws:
+            ws.receive_json()
+
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect("/ws/snapshot?token=wrong") as ws:
+            ws.receive_json()
+
+    with client.websocket_connect("/ws/snapshot?token=pw123") as ws:
+        snap = ws.receive_json()
+        assert snap["connection"]["mode"] == "demo"
+
+    b64 = base64.b64encode(b"admin:pw123").decode("ascii")
+    with client.websocket_connect(
+        "/ws/snapshot", headers={"Sec-WebSocket-Protocol": f"quant-b64-{b64}"}
+    ) as ws:
+        snap2 = ws.receive_json()
+        assert "pnl" in snap2
+
+    with client.websocket_connect(
+        "/ws/snapshot", headers={"Sec-WebSocket-Protocol": "quant-token-pw123"}
+    ) as ws:
+        assert ws.receive_json()["connection"]["mode"] == "demo"
+
+
+def test_non_ascii_dashboard_password_basic_auth_works(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DASHBOARD_USER", "admin")
+    monkeypatch.setenv("DASHBOARD_PASSWORD", "密钥é123")
+    client = TestClient(create_app(_demo_state()))
+
+    good = base64.b64encode("admin:密钥é123".encode()).decode("ascii")
+    good_resp = client.get("/api/snapshot", headers={"Authorization": f"Basic {good}"})
+    assert good_resp.status_code == 200
+
+    bad = base64.b64encode("admin:密钥é999".encode()).decode("ascii")
+    assert (
+        client.get("/api/snapshot", headers={"Authorization": f"Basic {bad}"}).status_code == 401
+    )
+
+
+def test_api_status_reports_public_bind_warning(monkeypatch: pytest.MonkeyPatch) -> None:
+    for var in ("DASHBOARD_PASSWORD", "HOST", "PORT"):
+        monkeypatch.delenv(var, raising=False)
+
+    monkeypatch.setenv("HOST", "0.0.0.0")
+    client = TestClient(create_app(_demo_state()))
+    body = client.get("/api/status").json()
+    assert body["auth_enabled"] is False
+    assert "DASHBOARD_PASSWORD" in body["warning"]
+
+    monkeypatch.setenv("DASHBOARD_PASSWORD", "x")
+    tok = base64.b64encode(b"admin:x").decode("ascii")
+    body2 = client.get("/api/status", headers={"Authorization": f"Basic {tok}"}).json()
+    assert body2["auth_enabled"] is True and body2["warning"] == ""
+
+    monkeypatch.delenv("DASHBOARD_PASSWORD")
+    monkeypatch.setenv("HOST", "127.0.0.1")
+    assert client.get("/api/status").json()["warning"] == ""
+
+
+def test_runtime_state_persist_failure_is_visible_and_dirty() -> None:
+    state = _demo_state()
+
+    def _boom(_payload: dict[str, object]) -> None:
+        raise RuntimeError("disk full")
+
+    state._db.save_runtime_state = _boom  # type: ignore[method-assign]
+    state._force_save_runtime_state()
+    assert state._state_dirty is True
+    assert "disk full" in (state._last_error or "")
+
+    state._db.save_runtime_state = lambda payload: None  # type: ignore[method-assign]
+    state._force_save_runtime_state()
+    assert state._state_dirty is False
+
+
+def test_notify_async_throttles_only_after_successful_send() -> None:
+    notifier = WebhookNotifier()
+    cfg = RiskConfig(webhook_url="https://open.feishu.cn/bot/v2/hook/abc", webhook_type="feishu")
+
+    # 失败不占用节流窗口：下一条同类事件仍可立即重试
+    calls: list[str] = []
+    notifier.send_sync = lambda url, payload, kind="generic", timeout=5.0: (  # type: ignore[method-assign]
+        calls.append(url) or (False, "HTTP 500")
+    )
+    assert notifier.notify_async(cfg, "k1", "t", "m", min_interval_sec=60.0) is True
+    import time as _t
+
+    _t.sleep(0.15)
+    assert notifier.last_error != "" and "HTTP 500" in notifier.last_error
+    assert len(calls) == 1
+    assert notifier.notify_async(cfg, "k1", "t", "m", min_interval_sec=60.0) is True
+
+    # 成功后记录节流窗口且清除错误
+    notifier.send_sync = lambda url, payload, kind="generic", timeout=5.0: (  # type: ignore[method-assign]
+        calls.append(url) or (True, "HTTP 200")
+    )
+    _t.sleep(0.15)
+    assert notifier.notify_async(cfg, "k2", "t", "m", min_interval_sec=60.0) is True
+    _t.sleep(0.15)
+    assert notifier.last_error == ""
+    assert notifier.notify_async(cfg, "k2", "t", "m", min_interval_sec=60.0) is False
+
+    # Telegram 缺 chat_id 时不再静默丢弃，而是记录可见错误
+    n2 = WebhookNotifier()
+    cfg_tg = RiskConfig(webhook_url="123456:ABCdefGHIjklMNOpqrstUVWxyz12345", telegram_chat_id="")
+    assert n2.notify_async(cfg_tg, "k3", "t", "m") is False
+    assert "Chat ID" in n2.last_error

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from quant.backtest.metrics import PerformanceMetrics, compute_metrics
 
@@ -32,6 +32,20 @@ class FundingArbConfig(BaseModel):
         le=1.0,
         description="Fraction of capital deployed per leg (0.5 = 1x spot + 1x perp hedged)",
     )
+
+    @model_validator(mode="after")
+    def validate_thresholds(self) -> FundingArbConfig:
+        # Entry fires when annualized funding >= entry; exit fires when < exit.
+        # If exit >= entry the position re-enters and immediately round-trips out at
+        # the next settlement (funding often sits between the two thresholds), paying
+        # entry/exit fees every period on a structurally unprofitable config.
+        # Require a strictly lower exit threshold (hysteresis band).
+        if self.exit_annualized_rate >= self.entry_annualized_rate:
+            raise ValueError(
+                "exit_annualized_rate must be strictly less than entry_annualized_rate "
+                "(otherwise every settlement churns open/close and bleeds fees)"
+            )
+        return self
 
 
 @dataclass

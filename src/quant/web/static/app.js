@@ -1125,8 +1125,15 @@ function connectSnapshotWs() {
   }
   if (document.hidden) return;
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  let wsUrl = `${proto}//${location.host}/ws/snapshot`;
+  // Optional fallback for browsers/clients without cached Basic auth:
+  // set localStorage "quant-ws-token" to the dashboard password.
   try {
-    const ws = new WebSocket(`${proto}//${location.host}/ws/snapshot`);
+    const wsToken = window.localStorage.getItem("quant-ws-token");
+    if (wsToken) wsUrl += `?token=${encodeURIComponent(wsToken)}`;
+  } catch (_e) {}
+  try {
+    const ws = new WebSocket(wsUrl);
     snapshotWs = ws;
     ws.onopen = () => {
       stopFallbackPoll();

@@ -19,7 +19,8 @@ def display_tz() -> tzinfo:
     )
     try:
         return ZoneInfo(tz_name)
-    except ZoneInfoNotFoundError:
+    except (ZoneInfoNotFoundError, ValueError):
+        # 非法时区字符串（空段、无斜杠名称等）会抛 ValueError，统一回落安全时区
         return _CST_FALLBACK
 
 

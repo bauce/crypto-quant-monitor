@@ -25,6 +25,22 @@ class PairsConfig(BaseModel):
     entry_z: float = Field(gt=0.0, default=2.0)
     exit_z: float = Field(ge=0.0, default=0.5)
     stop_z: float = Field(gt=0.0, default=4.0)
+    coint_window: int = Field(
+        ge=30,
+        default=120,
+        description="Trailing bars used for each causal Engle-Granger re-check",
+    )
+    coint_check_interval: int = Field(
+        ge=1,
+        default=60,
+        description="Re-run the cointegration test every N bars (gate held in between)",
+    )
+    coint_significance: float = Field(
+        default=0.05,
+        gt=0.0,
+        lt=1.0,
+        description="p-value threshold for the causal cointegration trade gate",
+    )
     initial_capital: float = Field(gt=0.0, default=10_000.0)
     taker_fee: float = Field(ge=0.0, default=0.0005)
     slippage: float = Field(ge=0.0, default=0.0002)
@@ -125,27 +141,55 @@ def compute_rolling_spread_zscore(
     )
 
 
-def run_pairs_backtest(
-    price_a: pd.Series,
-    price_b: pd.Series,
-    config: PairsConfig,
-) -> PairsBacktestResult:
-    """Backtest a dollar-neutral rolling Z-Score pairs trading strategy with zero look-ahead."""
-    coint_res = check_cointegration(price_a, price_b)
-    df = compute_rolling_spread_zscore(price_a, price_b, lookback=config.lookback)
+def compute_cointegration_gate(
+    price_a: np.ndarray,
+    price_b: np.ndarray,
+    index: pd.Index,
+    window: int,
+    interval: int,
+    significance: float,
+) -> np.ndarray:
+    """Strictly causal cointegration gate.
 
-    n = len(df)
-    z_arr = df["zscore"].to_numpy(dtype=float)
-    beta_arr = df["beta"].to_numpy(dtype=float)
-    pa = df["price_a"].to_numpy(dtype=float)
-    pb = df["price_b"].to_numpy(dtype=float)
+    At bar `t`, the Engle-Granger test uses ONLY the trailing window
+    `[t - window + 1, t]` ending at `t`; the resulting flag is held for the next
+    `interval` bars until the next re-check. Bars before the first completed test
+    window are gated OFF. No full-sample statistic is ever used for trading, so
+    modifying prices after any bar cannot change the gate at earlier bars.
+    """
+    n = len(price_a)
+    gate = np.zeros(n, dtype=bool)
+    for t in range(window - 1, n, interval):
+        a_win = pd.Series(price_a[t - window + 1 : t + 1], index=index[t - window + 1 : t + 1])
+        b_win = pd.Series(price_b[t - window + 1 : t + 1], index=index[t - window + 1 : t + 1])
+        try:
+            res = check_cointegration(a_win, b_win, significance=significance)
+        except ValueError:
+            flagged = False
+        else:
+            flagged = res.is_cointegrated
+        gate[t : min(t + interval, n)] = flagged
+    return gate
 
+
+def build_pair_positions(z_arr: np.ndarray, gate: np.ndarray, config: PairsConfig) -> np.ndarray:
+    """Causal Z-score + cointegration-gate state machine.
+
+    - Entries (and any holding) require the pair to currently pass the causal
+      cointegration gate; a gate drop flattens the book.
+    - When the rolling Z-score is NaN the internal position state is fully reset
+      (not just the emitted position), so the pre-NaN state cannot leak into the
+      post-NaN bars. The equity loop charges the nonzero -> zero transition,
+      keeping trade/fee accounting consistent.
+    """
+    n = len(z_arr)
     positions = np.zeros(n, dtype=int)
     pos = 0
     for t in range(n):
         z = z_arr[t]
-        if np.isnan(z):
+        if np.isnan(z) or not gate[t]:
             positions[t] = 0
+            pos = 0
             continue
 
         if pos == 0:
@@ -161,6 +205,40 @@ def run_pairs_backtest(
                 pos = 0
 
         positions[t] = pos
+    return positions
+
+
+def run_pairs_backtest(
+    price_a: pd.Series,
+    price_b: pd.Series,
+    config: PairsConfig,
+) -> PairsBacktestResult:
+    """Backtest a dollar-neutral rolling Z-Score pairs strategy with zero look-ahead.
+
+    Trading is gated by a CAUSAL rolling cointegration re-check (see
+    ``compute_cointegration_gate``). The full-sample ``check_cointegration`` result is
+    reported on the result object for research diagnostics only and never drives
+    positions; pair selection in production must likewise use the causal gate, not the
+    full-window test (which would be a look-ahead selection).
+    """
+    coint_res = check_cointegration(price_a, price_b)  # REPORTING ONLY, not a trade gate
+    df = compute_rolling_spread_zscore(price_a, price_b, lookback=config.lookback)
+
+    n = len(df)
+    z_arr = df["zscore"].to_numpy(dtype=float)
+    beta_arr = df["beta"].to_numpy(dtype=float)
+    pa = df["price_a"].to_numpy(dtype=float)
+    pb = df["price_b"].to_numpy(dtype=float)
+
+    gate = compute_cointegration_gate(
+        pa,
+        pb,
+        df.index,
+        window=config.coint_window,
+        interval=config.coint_check_interval,
+        significance=config.coint_significance,
+    )
+    positions = build_pair_positions(z_arr, gate, config)
 
     # Position decided at close of bar t earns return from bar t to bar t + 1
     equities = np.empty(n, dtype=float)
@@ -198,6 +276,7 @@ def run_pairs_backtest(
 
         equities[t] = eq
 
+    df["coint_gate"] = gate
     df["position"] = positions
     equity_curve = pd.Series(equities, index=df.index, name="pairs_equity")
     metrics = compute_metrics(

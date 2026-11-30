@@ -21,6 +21,33 @@ from quant.web.timeutil import format_hms, format_md_hms, now_epoch_ms
 GRID_MAX_INVENTORY_MULT = 3.0  # max cost basis as a multiple of allocated_capital
 GRID_STOP_LOSS_PCT = 0.05  # close the entire grid when price falls this far below anchor
 
+# Residual positions whose notional is below this USD value are treated as dust:
+# live bookkeeping drops the leg and the reconciler flags-but-skips them (single
+# source of truth shared with quant.web.reconciler).
+DUST_NOTIONAL_USD = 10.0
+
+# Prefix for exchange-side hard-stop client order ids so each strategy only
+# cancels/replaces its own protective orders (multi-strategy same-symbol safety).
+STOP_ORDER_ID_PREFIX = "qfl"
+
+
+def _mono_to_epoch_ms(mono: float) -> int:
+    """Convert a time.monotonic() stamp to wall-clock epoch ms for persistence."""
+    if mono <= 0.0:
+        return 0
+    return int(now_epoch_ms() - (time.monotonic() - mono) * 1000.0)
+
+
+def _epoch_ms_to_mono(ms: object) -> float:
+    """Convert persisted epoch ms back onto the current process' monotonic axis."""
+    try:
+        ms_f = float(ms or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    if ms_f <= 0.0:
+        return 0.0
+    return time.monotonic() - (now_epoch_ms() - ms_f) / 1000.0
+
 
 def _now_hms() -> str:
     return format_hms()
@@ -212,6 +239,8 @@ class RuntimeStrategy:
     funding_income_total: float = 0.0
     # True when the delta-neutral spot hedge leg is open (long spot + short perp)
     carry_spot_leg: bool = False
+    # Spot legs left behind after a perp-leg reconcile (symbol -> qty to sell)
+    pending_spot_closes: dict[str, float] = field(default_factory=dict)
     # Per-strategy trade webhook toggle (grid strategies can be very chatty)
     notify_enabled: bool = True
 
@@ -250,6 +279,8 @@ class LiveStrategyEngine:
         self._fee_rate: float = 0.0005  # 0.05% Binance USDT-M VIP0 taker fee
         self._maker_fee_rate: float = 0.0002  # 0.02% Binance USDT-M VIP0 maker fee
         self._maker_blended_fee_rate: float = 0.000275  # 75% Maker + 25% Taker fallback
+        # Retry accounting for queued carry spot closes (symbol -> consecutive fails)
+        self._pending_spot_close_fails: dict[str, int] = {}
         self._strategies: list[RuntimeStrategy] = self._build_default_strategies()
 
     def set_exchange_io_lock(self, lock: threading.Lock | None) -> None:
@@ -257,6 +288,75 @@ class LiveStrategyEngine:
 
     def set_order_error_callback(self, cb: Callable[[str], None] | None) -> None:
         self._on_order_error_callback = cb
+
+    @staticmethod
+    def _stop_tag_for(strategy_id: str) -> str:
+        """Deterministic client-order-id prefix so stop orders are per-strategy."""
+        clean = "".join(
+            ch if (ch.isalnum() or ch in "-_") else "-" for ch in str(strategy_id)
+        )[:24]
+        return f"{STOP_ORDER_ID_PREFIX}-{clean}"
+
+    def _guarded_fill(
+        self, rollback: Callable[[], None] | None
+    ) -> tuple[Callable[[ExchangeFill], bool], Callable[[], None]]:
+        """Pair on_fill with an async-failure rollback: roll back pre-booked state
+        only when the exchange order failed with ZERO confirmed fills (ghost fix)."""
+        seen = {"filled": False}
+
+        def _on_fill(fill: ExchangeFill) -> bool:
+            seen["filled"] = True
+            return self.apply_exchange_fill(fill)
+
+        def _on_exec_fail() -> None:
+            if seen["filled"] or rollback is None:
+                return
+            try:
+                rollback()
+            except Exception:  # noqa: BLE001
+                pass
+
+        return _on_fill, _on_exec_fail
+
+    @staticmethod
+    def _snapshot_position(s: RuntimeStrategy) -> dict[str, object]:
+        """Capture all position-coupled bookkeeping fields for async-fail rollback."""
+        return {
+            "pos_symbol": s.pos_symbol,
+            "pos_side": s.pos_side,
+            "pos_qty": s.pos_qty,
+            "entry_price": s.entry_price,
+            "peak_price": s.peak_price,
+            "unrealized_pnl": s.unrealized_pnl,
+            "carry_spot_leg": s.carry_spot_leg,
+            "fees_paid": s.fees_paid,
+            "trades_count": s.trades_count,
+            "last_trade_mono": s.last_trade_mono,
+            "entry_mono": s.entry_mono,
+            "last_funding_bucket": s.last_funding_bucket,
+            "entry_funding_bucket": s.entry_funding_bucket,
+        }
+
+    @staticmethod
+    def _restore_position(s: RuntimeStrategy, snap: dict[str, object]) -> None:
+        s.pos_symbol = snap["pos_symbol"]  # type: ignore[assignment]
+        s.pos_side = int(snap["pos_side"] or 0)  # type: ignore[arg-type]
+        s.pos_qty = float(snap["pos_qty"] or 0.0)  # type: ignore[arg-type]
+        s.entry_price = float(snap["entry_price"] or 0.0)  # type: ignore[arg-type]
+        s.peak_price = float(snap["peak_price"] or 0.0)  # type: ignore[arg-type]
+        s.unrealized_pnl = float(snap["unrealized_pnl"] or 0.0)  # type: ignore[arg-type]
+        s.carry_spot_leg = bool(snap["carry_spot_leg"])
+        s.fees_paid = float(snap["fees_paid"] or 0.0)  # type: ignore[arg-type]
+        s.trades_count = int(snap["trades_count"] or 0)  # type: ignore[arg-type]
+        s.last_trade_mono = float(snap["last_trade_mono"] or 0.0)  # type: ignore[arg-type]
+        s.entry_mono = float(snap["entry_mono"] or 0.0)  # type: ignore[arg-type]
+        s.last_funding_bucket = int(snap["last_funding_bucket"] or 0)  # type: ignore[arg-type]
+        s.entry_funding_bucket = int(snap["entry_funding_bucket"] or 0)  # type: ignore[arg-type]
+
+    def _flag_carry_spot_failed(self, s: RuntimeStrategy, symbol: str) -> None:
+        """Carry-open spot leg failed: the hedge does not exist; keep perp-only truth."""
+        if s.carry_spot_leg and s.pos_symbol == symbol:
+            s.carry_spot_leg = False
 
     def _handle_order_error(self, symbol: str, side: str, reason: str) -> None:
         msg = f"{side} {symbol} 下单异常: {reason}"
@@ -273,6 +373,18 @@ class LiveStrategyEngine:
                     rec.fill_confirmed = True
                     rec.order_type = f"{rec.order_type} (失败)"
                     break
+        cb = self._on_order_error_callback
+        if cb is not None:
+            try:
+                cb(msg)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _handle_stop_alert(self, symbol: str, side: str, reason: str) -> None:
+        """Protective-stop placement/cancel failure: alert only, never touch trade logs."""
+        msg = f"{side} {symbol} 保护性止损单异常: {reason}"
+        with self._lock:
+            self.last_order_error = msg
         cb = self._on_order_error_callback
         if cb is not None:
             try:
@@ -452,6 +564,7 @@ class LiveStrategyEngine:
                 for dq in self._ticks.values():
                     dq.clear()
             self._logs.clear()
+            self._pending_spot_close_fails.clear()
             self._strategies = self._build_default_strategies()
 
     def seed_history(self, symbol: str, closes: list[float]) -> None:
@@ -763,6 +876,15 @@ class LiveStrategyEngine:
                 exchange is not None and is_sandbox and self.testnet_order_enabled
             )
 
+            # 0. Close spot legs orphaned by a reconciled carry perp leg (fix: carry
+            #    spot residue after funding-btc perp wipeout).
+            if can_send_testnet_order:
+                for s in self._strategies:
+                    if s.pending_spot_closes:
+                        self._flush_pending_spot_closes_locked(
+                            s, prices, exchange, can_send_testnet_order
+                        )
+
             # 1. Pre-tick MTM unrealized PnL update
             for s in self._strategies:
                 self._sync_position_summary(s, prices)
@@ -1045,14 +1167,17 @@ class LiveStrategyEngine:
                 and abs(signed_delta) <= abs(cur_qty) + 1e-8
             )
             new_qty = cur_qty + signed_delta
+            pnl_added = 0.0
+            leg_existed = sym in s.pro_legs
             if abs(cur_qty) > 1e-8 and (cur_qty * signed_delta) < 0:
                 closed_qty = min(abs(cur_qty), abs(signed_delta))
                 pnl_dir = 1.0 if cur_qty > 0 else -1.0
                 gross_pnl = pnl_dir * closed_qty * (exec_p - cur_entry)
                 s.realized_pnl += gross_pnl
+                pnl_added = gross_pnl
                 realized = round(gross_pnl - fee, 2)
 
-            if abs(new_qty) * exec_p < 5.0:
+            if abs(new_qty) * exec_p < DUST_NOTIONAL_USD:
                 s.pro_legs.pop(sym, None)
             elif abs(cur_qty) <= 1e-8 or (cur_qty * new_qty) < 0:
                 s.pro_legs[sym] = (new_qty, exec_p)
@@ -1066,8 +1191,30 @@ class LiveStrategyEngine:
             s.trades_count += 1
             rebalanced = True
 
+            # Ghost-position guard: the async dispatch optimistically reports FILLED;
+            # if the exchange leg later fails with no confirmed fill, undo this booking.
+            def _rollback_leg(
+                _s: RuntimeStrategy = s,
+                _sym: str = sym,
+                _existed: bool = leg_existed,
+                _qty: float = cur_qty,
+                _ep: float = cur_entry,
+                _pnl: float = pnl_added,
+                _fee: float = fee,
+            ) -> None:
+                with self._lock:
+                    if _existed:
+                        _s.pro_legs[_sym] = (_qty, _ep)
+                    else:
+                        _s.pro_legs.pop(_sym, None)
+                    _s.realized_pnl -= _pnl
+                    _s.fees_paid = max(0.0, _s.fees_paid - _fee)
+                    _s.trades_count = max(0, _s.trades_count - 1)
+
+            on_fill_cb, on_fail_cb = self._guarded_fill(_rollback_leg)
+
             eff_lev = self.leverage if self.market_type == "future" else 1
-            is_flat_after = abs(new_qty) * exec_p < 5.0
+            is_flat_after = abs(new_qty) * exec_p < DUST_NOTIONAL_USD
             hard_sl = 0.18 if (self.hard_stop_enabled and not is_flat_after) else 0.0
             post_side: Literal["BUY", "SELL"] = "BUY" if new_qty > 0 else "SELL"
             post_qty = abs(new_qty)
@@ -1084,12 +1231,15 @@ class LiveStrategyEngine:
                 stop_loss_pct=hard_sl,
                 cancel_stop_orders=is_flat_after,
                 order_qty_scale=self.order_qty_scale,
-                on_fill=self.apply_exchange_fill,
+                on_fill=on_fill_cb,
                 reduce_only=is_reduce_only,
                 stop_position_side=post_side,
                 stop_position_qty=post_qty,
                 exchange_lock=self._exchange_io_lock,
                 on_order_error=self._handle_order_error,
+                on_exec_fail=on_fail_cb,
+                on_alert=self._handle_stop_alert,
+                stop_order_tag=self._stop_tag_for(s.id),
             )
             self._record_log_locked(
                 LiveLogRecord(
@@ -1138,6 +1288,22 @@ class LiveStrategyEngine:
             s.realized_pnl += gross_pnl
             s.fees_paid += fee
             s.trades_count += 1
+
+            def _rollback_close(
+                _s: RuntimeStrategy = s,
+                _sym: str = sym,
+                _qty: float = signed_qty,
+                _ep: float = entry_p,
+                _pnl: float = gross_pnl,
+                _fee: float = fee,
+            ) -> None:
+                with self._lock:
+                    _s.pro_legs[_sym] = (_qty, _ep)
+                    _s.realized_pnl -= _pnl
+                    _s.fees_paid = max(0.0, _s.fees_paid - _fee)
+                    _s.trades_count = max(0, _s.trades_count - 1)
+
+            on_fill_cb, on_fail_cb = self._guarded_fill(_rollback_close)
             eff_lev = self.leverage if self.market_type == "future" else 1
             status = self._dispatch_testnet_order(
                 exchange,
@@ -1149,10 +1315,12 @@ class LiveStrategyEngine:
                 eff_lev,
                 cancel_stop_orders=True,
                 order_qty_scale=self.order_qty_scale,
-                on_fill=self.apply_exchange_fill,
+                on_fill=on_fill_cb,
                 reduce_only=True,
                 exchange_lock=self._exchange_io_lock,
                 on_order_error=self._handle_order_error,
+                on_exec_fail=on_fail_cb,
+                stop_order_tag=self._stop_tag_for(s.id),
             )
             self._record_log_locked(
                 LiveLogRecord(
@@ -1178,6 +1346,94 @@ class LiveStrategyEngine:
         s.unrealized_pnl = 0.0
         s.last_trade_mono = time.monotonic()
 
+    def _flush_pending_spot_closes_locked(
+        self,
+        s: RuntimeStrategy,
+        prices: dict[str, float],
+        exchange: ccxt.Exchange | None,
+        send_order: bool,
+    ) -> None:
+        """Sell spot legs queued after a carry perp-leg reconcile.
+
+        Runs the dispatch synchronously so the FILLED status is trustworthy.
+        NOTE: must avoid any engine method that re-acquires self._lock (called
+        while the caller holds it, and the lock is not reentrant)."""
+        fail_counts = self._pending_spot_close_fails
+        for sym, qty in list(s.pending_spot_closes.items()):
+            cur_p = prices.get(sym, 0.0)
+            if cur_p <= 0.0 or qty <= 0.0:
+                continue
+            exec_p = cur_p * (1.0 - 1.5 / 10_000.0)
+            notional = qty * exec_p
+            status = self._dispatch_testnet_order(
+                exchange,
+                send_order,
+                sym,
+                "SELL",
+                qty,
+                market_type="spot",
+                leverage=1,
+                order_style="market",
+                ref_price=cur_p,
+                order_qty_scale=self.order_qty_scale,
+                exchange_lock=self._exchange_io_lock,
+                sync_exec=True,
+            )
+            if status == "FILLED":
+                s.pending_spot_closes.pop(sym, None)
+                fail_counts.pop(sym, None)
+                self._logs.appendleft(
+                    LiveLogRecord(
+                        timestamp=format_md_hms(),
+                        strategy_id=s.id,
+                        strategy_name=s.name,
+                        symbol=sym,
+                        side="SELL",
+                        price=round(exec_p, 4),
+                        signal_price=round(cur_p, 4),
+                        qty=round(qty, 6),
+                        notional_usdt=round(notional, 2),
+                        fee=round(notional * 0.001, 4),
+                        fee_rate_pct=0.1,
+                        slippage_usdt=0.0,
+                        slippage_bps=1.5,
+                        realized_pnl=None,
+                        order_type="MARKET (Carry-Spot-Close)",
+                        status="FILLED",
+                        fill_confirmed=True,
+                    )
+                )
+            else:
+                tries = fail_counts.get(sym, 0) + 1
+                fail_counts[sym] = tries
+                if tries >= 3:
+                    s.pending_spot_closes.pop(sym, None)
+                    fail_counts.pop(sym, None)
+                    reason = "已放弃(3次失败)，转人工/对账处理"
+                else:
+                    reason = f"平仓失败(第{tries}次)，保留待下一tick重试"
+                self._logs.appendleft(
+                    LiveLogRecord(
+                        timestamp=format_md_hms(),
+                        strategy_id=s.id,
+                        strategy_name=s.name,
+                        symbol=sym,
+                        side="SELL",
+                        price=round(exec_p, 4),
+                        signal_price=round(cur_p, 4),
+                        qty=round(qty, 6),
+                        notional_usdt=round(notional, 2),
+                        fee=0.0,
+                        fee_rate_pct=0.0,
+                        slippage_usdt=0.0,
+                        slippage_bps=1.5,
+                        realized_pnl=None,
+                        order_type=f"MARKET (Carry-Spot-Close 失败: {reason})",
+                        status="FAILED",
+                        fill_confirmed=True,
+                    )
+                )
+
     def export_state(self) -> dict[str, object]:
         """Serialize active strategies, allocations, open positions, and logs to JSON-safe dict."""
         with self._lock:
@@ -1201,7 +1457,21 @@ class LiveStrategyEngine:
                         "entry_funding_bucket": s.entry_funding_bucket,
                         "funding_income_total": s.funding_income_total,
                         "carry_spot_leg": s.carry_spot_leg,
+                        "pending_spot_closes": dict(s.pending_spot_closes),
                         "notify_enabled": s.notify_enabled,
+                        # Cooldown / anchor state (monotonic stamps persisted as
+                        # wall-clock epoch ms so restarts cannot bypass them)
+                        "last_trade_ms": _mono_to_epoch_ms(s.last_trade_mono),
+                        "entry_ms": _mono_to_epoch_ms(s.entry_mono),
+                        "recent_open_ms": [
+                            _mono_to_epoch_ms(m) for m in s.recent_open_monos
+                        ],
+                        "grid_anchor": s.grid_anchor,
+                        "grid_last_slot": s.grid_last_slot,
+                        "pro_stop_cooldowns": {
+                            sym: [int(d), _mono_to_epoch_ms(exp)]
+                            for sym, (d, exp) in s.pro_stop_cooldowns.items()
+                        },
                         "pro_legs": {
                             sym: [float(qty), float(ep)]
                             for sym, (qty, ep) in s.pro_legs.items()
@@ -1227,6 +1497,7 @@ class LiveStrategyEngine:
                     "realized_pnl": r.realized_pnl,
                     "order_type": r.order_type,
                     "status": r.status,
+                    "fill_confirmed": r.fill_confirmed,
                 }
                 for r in list(self._logs)[:50]
             ]
@@ -1283,7 +1554,39 @@ class LiveStrategyEngine:
                     s.entry_funding_bucket = int(item.get("entry_funding_bucket") or 0)
                     s.funding_income_total = float(item.get("funding_income_total") or 0.0)
                     s.carry_spot_leg = bool(item.get("carry_spot_leg") or False)
+                    raw_pending = item.get("pending_spot_closes")
+                    s.pending_spot_closes = {}
+                    if isinstance(raw_pending, dict):
+                        for sym_q, qty_v in raw_pending.items():
+                            try:
+                                s.pending_spot_closes[str(sym_q)] = float(qty_v)
+                            except (TypeError, ValueError):
+                                pass
                     s.notify_enabled = bool(item.get("notify_enabled", True))
+                    # Restart-safe cooldowns: persisted epoch ms -> fresh monotonic axis
+                    s.last_trade_mono = _epoch_ms_to_mono(item.get("last_trade_ms"))
+                    s.entry_mono = _epoch_ms_to_mono(item.get("entry_ms"))
+                    s.grid_anchor = float(item.get("grid_anchor") or 0.0)
+                    s.grid_last_slot = int(item.get("grid_last_slot") or -1)
+                    raw_opens = item.get("recent_open_ms")
+                    s.recent_open_monos.clear()
+                    if isinstance(raw_opens, list):
+                        for ms_v in raw_opens:
+                            mono_v = _epoch_ms_to_mono(ms_v)
+                            if mono_v > 0.0:
+                                s.recent_open_monos.append(mono_v)
+                    raw_cd = item.get("pro_stop_cooldowns")
+                    s.pro_stop_cooldowns = {}
+                    if isinstance(raw_cd, dict):
+                        for sym_c, pair_c in raw_cd.items():
+                            if isinstance(pair_c, list) and len(pair_c) == 2:
+                                try:
+                                    s.pro_stop_cooldowns[str(sym_c)] = (
+                                        int(pair_c[0]),
+                                        _epoch_ms_to_mono(pair_c[1]),
+                                    )
+                                except (TypeError, ValueError):
+                                    pass
                     raw_legs = item.get("pro_legs")
                     s.pro_legs = {}
                     if isinstance(raw_legs, dict):
@@ -1325,6 +1628,10 @@ class LiveStrategyEngine:
                             realized_pnl=float(rpnl) if rpnl is not None else None,
                             order_type=str(r.get("order_type") or "MARKET"),
                             status=status,
+                            # Persisted logs are historical: mark confirmed so a NEW
+                            # process' late/duplicate fill events can never backfill
+                            # (pollute) old FILLED rows.
+                            fill_confirmed=True,
                         )
                     )
                 self._logs = deque(restored_logs, maxlen=80)
@@ -1865,6 +2172,18 @@ class LiveStrategyEngine:
         fee_rate = 0.0012  # 2-leg Maker entry (VIP0 spot 0.10% + perp 0.02%)
         fee = notional * fee_rate
         now = time.monotonic()
+        snap = self._snapshot_position(s)
+
+        def _rb(_s: RuntimeStrategy = s, _snap: dict = snap) -> None:
+            with self._lock:
+                self._restore_position(_s, _snap)
+
+        def _rb_spot_flag(_s: RuntimeStrategy = s, _sym: str = symbol) -> None:
+            with self._lock:
+                self._flag_carry_spot_failed(_s, _sym)
+
+        on_fill_spot, on_fail_spot = self._guarded_fill(_rb_spot_flag)
+        on_fill_perp, on_fail_perp = self._guarded_fill(_rb)
 
         s.pos_symbol = symbol
         s.pos_side = -1
@@ -1894,9 +2213,10 @@ class LiveStrategyEngine:
             order_style="maker_post_only",
             ref_price=price,
             order_qty_scale=self.order_qty_scale,
-            on_fill=self.apply_exchange_fill,
+            on_fill=on_fill_spot,
             exchange_lock=self._exchange_io_lock,
             on_order_error=self._handle_order_error,
+            on_exec_fail=on_fail_spot,
         )
         self._record_log_locked(
             LiveLogRecord(
@@ -1929,9 +2249,11 @@ class LiveStrategyEngine:
             order_style="maker_post_only",
             ref_price=price,
             order_qty_scale=self.order_qty_scale,
-            on_fill=self.apply_exchange_fill,
+            on_fill=on_fill_perp,
             exchange_lock=self._exchange_io_lock,
             on_order_error=self._handle_order_error,
+            on_exec_fail=on_fail_perp,
+            stop_order_tag=self._stop_tag_for(s.id),
         )
         self._record_log_locked(
             LiveLogRecord(
@@ -1974,6 +2296,18 @@ class LiveStrategyEngine:
         fee_rate = 0.0012  # 2-leg Maker exit (VIP0 spot 0.10% + perp 0.02%)
         fee = notional * fee_rate
         qty_closed = s.pos_qty
+        snap = self._snapshot_position(s)
+
+        def _rb_perp(_s: RuntimeStrategy = s, _snap: dict = snap) -> None:
+            with self._lock:
+                self._restore_position(_s, _snap)
+
+        def _rb_spot(_s: RuntimeStrategy = s, _sym: str = symbol, _q: float = qty_closed) -> None:
+            with self._lock:
+                _s.pending_spot_closes[_sym] = _q
+
+        on_fill_spot, on_fail_spot = self._guarded_fill(_rb_spot)
+        on_fill_perp, on_fail_perp = self._guarded_fill(_rb_perp)
 
         s.unrealized_pnl = 0.0
         s.fees_paid += fee
@@ -2001,9 +2335,10 @@ class LiveStrategyEngine:
             order_style="maker_post_only",
             ref_price=cur_p,
             order_qty_scale=self.order_qty_scale,
-            on_fill=self.apply_exchange_fill,
+            on_fill=on_fill_spot,
             exchange_lock=self._exchange_io_lock,
             on_order_error=self._handle_order_error,
+            on_exec_fail=on_fail_spot,
         )
         self._record_log_locked(
             LiveLogRecord(
@@ -2036,10 +2371,12 @@ class LiveStrategyEngine:
             order_style="maker_post_only",
             ref_price=cur_p,
             order_qty_scale=self.order_qty_scale,
-            on_fill=self.apply_exchange_fill,
+            on_fill=on_fill_perp,
             reduce_only=True,
             exchange_lock=self._exchange_io_lock,
             on_order_error=self._handle_order_error,
+            on_exec_fail=on_fail_perp,
+            stop_order_tag=self._stop_tag_for(s.id),
         )
         self._record_log_locked(
             LiveLogRecord(
@@ -2141,6 +2478,14 @@ class LiveStrategyEngine:
                         else s.pos_side * qty_closed * (exec_p - s.entry_price)
                     )
                     side_lbl = "SELL" if s.pos_side > 0 else "BUY"
+                    # The perp leg died on-exchange; the delta-neutral SPOT leg is still
+                    # real. Queue it for closing through the dedicated flush channel,
+                    # otherwise the carry strategy silently turns directional long.
+                    if s.carry_spot_leg and qty_closed > 0:
+                        s.pending_spot_closes[sym] = qty_closed
+                        actions.append(
+                            f"{s.id} 核销永续腿，现货对冲腿 {sym} x{qty_closed:.6f} 已入待平队列"
+                        )
                     s.realized_pnl += pnl
                     s.fees_paid += fee
                     s.unrealized_pnl = 0.0
@@ -2198,6 +2543,13 @@ class LiveStrategyEngine:
         fee = notional * self._fee_rate
         slippage_usdt = notional * slip_ratio
         now = time.monotonic()
+        snap = self._snapshot_position(s)
+
+        def _rb(_s: RuntimeStrategy = s, _snap: dict = snap) -> None:
+            with self._lock:
+                self._restore_position(_s, _snap)
+
+        on_fill_cb, on_fail_cb = self._guarded_fill(_rb)
         s.pos_symbol = symbol
         s.pos_side = side_int
         s.pos_qty = qty
@@ -2225,11 +2577,14 @@ class LiveStrategyEngine:
             ref_price=price,
             stop_loss_pct=hard_sl,
             order_qty_scale=self.order_qty_scale,
-            on_fill=self.apply_exchange_fill,
+            on_fill=on_fill_cb,
             stop_position_side=side_str,
             stop_position_qty=qty,
             exchange_lock=self._exchange_io_lock,
             on_order_error=self._handle_order_error,
+            on_exec_fail=on_fail_cb,
+            on_alert=self._handle_stop_alert,
+            stop_order_tag=self._stop_tag_for(s.id),
         )
         self._record_log_locked(
             LiveLogRecord(
@@ -2271,7 +2626,13 @@ class LiveStrategyEngine:
         slippage_usdt = notional * slip_ratio
         side_str: Literal["BUY", "SELL"] = "SELL" if s.pos_side > 0 else "BUY"
         qty_closed = s.pos_qty
+        snap = self._snapshot_position(s)
 
+        def _rb(_s: RuntimeStrategy = s, _snap: dict = snap) -> None:
+            with self._lock:
+                self._restore_position(_s, _snap)
+
+        on_fill_cb, on_fail_cb = self._guarded_fill(_rb)
         s.realized_pnl += pnl
         s.unrealized_pnl = 0.0
         s.fees_paid += fee
@@ -2296,10 +2657,12 @@ class LiveStrategyEngine:
             ref_price=price,
             cancel_stop_orders=True,
             order_qty_scale=self.order_qty_scale,
-            on_fill=self.apply_exchange_fill,
+            on_fill=on_fill_cb,
             reduce_only=True,
             exchange_lock=self._exchange_io_lock,
             on_order_error=self._handle_order_error,
+            on_exec_fail=on_fail_cb,
+            stop_order_tag=self._stop_tag_for(s.id),
         )
         self._record_log_locked(
             LiveLogRecord(
@@ -2352,6 +2715,10 @@ class LiveStrategyEngine:
             if current_cost + exec_p * qty > max_cost:
                 return
             total_cost = current_cost + exec_p * qty
+            prev_qty = s.pos_qty
+            prev_entry = s.entry_price
+            prev_side = s.pos_side
+            prev_symbol = s.pos_symbol
             s.pos_qty += qty
             s.entry_price = total_cost / s.pos_qty
             s.pos_side = 1
@@ -2365,6 +2732,10 @@ class LiveStrategyEngine:
             gross_pnl = qty * (exec_p - s.entry_price)
             s.realized_pnl += gross_pnl
             realized = round(gross_pnl - fee, 2)
+            prev_qty = s.pos_qty
+            prev_entry = s.entry_price
+            prev_side = s.pos_side
+            prev_symbol = s.pos_symbol
             s.pos_qty -= qty
             if s.pos_qty * exec_p < 1.0:
                 s.pos_qty = 0.0
@@ -2372,6 +2743,25 @@ class LiveStrategyEngine:
                 s.pos_symbol = None
                 s.entry_price = 0.0
 
+        def _rb_grid(
+            _s: RuntimeStrategy = s,
+            _q: float = prev_qty,
+            _ep: float = prev_entry,
+            _sd: int = prev_side,
+            _sy: str | None = prev_symbol,
+            _pnl: float = gross_pnl if realized is not None else 0.0,
+            _fee: float = fee,
+        ) -> None:
+            with self._lock:
+                _s.pos_qty = _q
+                _s.entry_price = _ep
+                _s.pos_side = _sd
+                _s.pos_symbol = _sy
+                _s.realized_pnl -= _pnl
+                _s.fees_paid = max(0.0, _s.fees_paid - _fee)
+                _s.trades_count = max(0, _s.trades_count - 1)
+
+        on_fill_cb, on_fail_cb = self._guarded_fill(_rb_grid)
         notional = qty * exec_p
         s.fees_paid += fee
         s.trades_count += 1
@@ -2387,10 +2777,12 @@ class LiveStrategyEngine:
             eff_lev,
             ref_price=price,
             order_qty_scale=self.order_qty_scale,
-            on_fill=self.apply_exchange_fill,
+            on_fill=on_fill_cb,
             reduce_only=(side_str == "SELL"),
             exchange_lock=self._exchange_io_lock,
             on_order_error=self._handle_order_error,
+            on_exec_fail=on_fail_cb,
+            stop_order_tag=self._stop_tag_for(s.id),
         )
         self._record_log_locked(
             LiveLogRecord(
@@ -2541,24 +2933,46 @@ class LiveStrategyEngine:
         exchange: ccxt.Exchange,
         order_symbol: str,
         exchange_lock: threading.Lock | None = None,
+        client_id_prefix: str = "",
+        on_error: Callable[[str], None] | None = None,
     ) -> None:
-        """Cancel existing STOP / STOP_MARKET orders for an exchange futures symbol."""
+        """Cancel this strategy's STOP/STOP_MARKET orders on a futures symbol.
+
+        When client_id_prefix is set, only orders whose clientOrderId carries the
+        prefix are cancelled; untagged orders (manual/legacy) are still cancelled
+        for compatibility, but orders tagged to ANOTHER strategy are left alone.
+        Cancel failures retry once and then surface an alert instead of failing
+        silently.
+        """
         if not hasattr(exchange, "fetch_open_orders") or not hasattr(exchange, "cancel_order"):
             return
         ctx = exchange_lock if exchange_lock is not None else nullcontext()
         try:
             with ctx:
                 open_orders = exchange.fetch_open_orders(order_symbol) or []
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            if on_error is not None:
+                on_error(f"止损单枚举失败: {exc}")
             return
         for o in open_orders:
             o_type = str(o.get("type") or "").upper()
-            if "STOP" in o_type and o.get("id"):
+            if "STOP" not in o_type or not o.get("id"):
+                continue
+            cid = str(o.get("clientOrderId") or "")
+            if not cid:
+                raw_info = o.get("info")
+                if isinstance(raw_info, dict):
+                    cid = str(raw_info.get("clientOrderId") or "")
+            if client_id_prefix and cid and not cid.startswith(client_id_prefix):
+                continue  # belongs to another strategy -> never touch
+            for _attempt in range(2):
                 try:
                     with ctx:
                         exchange.cancel_order(str(o["id"]), order_symbol)
-                except Exception:  # noqa: BLE001
-                    pass
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    if _attempt == 1 and on_error is not None:
+                        on_error(f"止损单 {o['id']} 撤销失败(已重试): {exc}")
 
     @staticmethod
     def _place_hard_stop_order(
@@ -2569,13 +2983,21 @@ class LiveStrategyEngine:
         ref_price: float,
         stop_loss_pct: float,
         exchange_lock: threading.Lock | None = None,
+        stop_order_tag: str = "",
+        on_error: Callable[[str], None] | None = None,
     ) -> None:
         """Place exchange-side STOP_MARKET reduceOnly protective order."""
         fmt_qty = LiveStrategyEngine._format_order_qty(exchange, order_symbol, qty)
         if fmt_qty <= 1e-6 or ref_price <= 0.0 or stop_loss_pct <= 0.0:
             return
+        # Only replace OUR previous protective stop for this symbol (multi-strategy
+        # same-symbol safety); failures are alerted, never silent.
         LiveStrategyEngine._cancel_symbol_stop_orders(
-            exchange, order_symbol, exchange_lock=exchange_lock
+            exchange,
+            order_symbol,
+            exchange_lock=exchange_lock,
+            client_id_prefix=stop_order_tag,
+            on_error=on_error,
         )
         close_side = "sell" if entry_side_lower == "buy" else "buy"
         raw_stop = (
@@ -2595,13 +3017,18 @@ class LiveStrategyEngine:
             "reduceOnly": True,
             "workingType": "MARK_PRICE",
         }
+        params_basic: dict[str, object] = {"stopPrice": stop_price, "reduceOnly": True}
+        if stop_order_tag:
+            base_cid = f"{stop_order_tag}-{int(time.time() * 1000) % 10**10}"
+            params_full["newClientOrderId"] = base_cid[:36]
+            params_basic["newClientOrderId"] = f"{base_cid}R"[:36]
         ctx = exchange_lock if exchange_lock is not None else nullcontext()
         try:
             with ctx:
                 exchange.create_order(
                     order_symbol, "STOP_MARKET", close_side, fmt_qty, None, params_full
                 )
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             try:
                 with ctx:
                     exchange.create_order(
@@ -2610,10 +3037,11 @@ class LiveStrategyEngine:
                         close_side,
                         fmt_qty,
                         None,
-                        {"stopPrice": stop_price, "reduceOnly": True},
+                        params_basic,
                     )
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc2:  # noqa: BLE001
+                if on_error is not None:
+                    on_error(f"硬止损挂单两次失败: {exc2} (首次: {exc})")
 
     @staticmethod
     def _dispatch_testnet_order(
@@ -2638,6 +3066,9 @@ class LiveStrategyEngine:
         stop_position_qty: float | None = None,
         exchange_lock: threading.Lock | None = None,
         on_order_error: Callable[[str, str, str], None] | None = None,
+        on_exec_fail: Callable[[], None] | None = None,
+        on_alert: Callable[[str, str, str], None] | None = None,
+        stop_order_tag: str = "",
     ) -> Literal["FILLED", "SIMULATED", "FAILED"]:
         """Execute Sandbox/Testnet order with Maker Post-Only, hard stop & fill backfill."""
         if not send_order or exchange is None:
@@ -2652,13 +3083,19 @@ class LiveStrategyEngine:
                 if cancel_stop_orders and market_type == "future":
                     if sync_exec:
                         LiveStrategyEngine._cancel_symbol_stop_orders(
-                            exchange, order_symbol, exchange_lock=exchange_lock
+                            exchange,
+                            order_symbol,
+                            exchange_lock=exchange_lock,
+                            client_id_prefix=stop_order_tag,
                         )
                     else:
                         threading.Thread(
                             target=LiveStrategyEngine._cancel_symbol_stop_orders,
                             args=(exchange, order_symbol),
-                            kwargs={"exchange_lock": exchange_lock},
+                            kwargs={
+                                "exchange_lock": exchange_lock,
+                                "client_id_prefix": stop_order_tag,
+                            },
                             daemon=True,
                         ).start()
                 return "SIMULATED"
@@ -2675,9 +3112,26 @@ class LiveStrategyEngine:
         def _ex_lock():
             return exchange_lock if exchange_lock is not None else nullcontext()
 
+        fail_handled = {"done": False}
+
         def _report_err(reason: str) -> None:
             if on_order_error is not None:
                 on_order_error(symbol, side, reason)
+            if on_exec_fail is not None and not fail_handled["done"]:
+                fail_handled["done"] = True
+                try:
+                    on_exec_fail()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        def _notify_alert(reason: str) -> None:
+            # Alert-only channel: the primary order already filled, so this must
+            # NOT flip the trade log or trigger the ghost-position rollback.
+            if on_alert is not None:
+                try:
+                    on_alert(symbol, side, reason)
+                except Exception:  # noqa: BLE001
+                    pass
 
         stops_canceled = False
 
@@ -2713,14 +3167,20 @@ class LiveStrategyEngine:
                 if no_opposite:
                     if not stops_canceled:
                         LiveStrategyEngine._cancel_symbol_stop_orders(
-                            exchange, order_symbol, exchange_lock=exchange_lock
+                            exchange,
+                            order_symbol,
+                            exchange_lock=exchange_lock,
+                            client_id_prefix=stop_order_tag,
                         )
                         stops_canceled = True
                     return {"id": "", "status": "reconciled_flat", "filled": 0.0}
 
                 if not stops_canceled:
                     LiveStrategyEngine._cancel_symbol_stop_orders(
-                        exchange, order_symbol, exchange_lock=exchange_lock
+                        exchange,
+                        order_symbol,
+                        exchange_lock=exchange_lock,
+                        client_id_prefix=stop_order_tag,
                     )
                     stops_canceled = True
                 retry_qty = LiveStrategyEngine._format_order_qty(
@@ -2789,7 +3249,10 @@ class LiveStrategyEngine:
             if cancel_stop_orders:
                 if not stops_canceled:
                     LiveStrategyEngine._cancel_symbol_stop_orders(
-                        exchange, order_symbol, exchange_lock=exchange_lock
+                        exchange,
+                        order_symbol,
+                        exchange_lock=exchange_lock,
+                        client_id_prefix=stop_order_tag,
                     )
             elif stop_loss_pct > 0.0 and stop_ref_price > 0.0 and stop_qty > 1e-6:
                 LiveStrategyEngine._place_hard_stop_order(
@@ -2800,6 +3263,8 @@ class LiveStrategyEngine:
                     stop_ref_price,
                     stop_loss_pct,
                     exchange_lock=exchange_lock,
+                    stop_order_tag=stop_order_tag,
+                    on_error=_notify_alert,
                 )
 
         sync_failed = False
@@ -2815,11 +3280,9 @@ class LiveStrategyEngine:
                         pass
 
                 if order_style != "maker_post_only":
-                    if reduce_only and cancel_stop_orders and market_type == "future":
-                        LiveStrategyEngine._cancel_symbol_stop_orders(
-                            exchange, order_symbol, exchange_lock=exchange_lock
-                        )
-                        stops_canceled = True
+                    # FIX(裸仓): do NOT cancel the protective STOP before the close
+                    # order goes out. _post_execution cancels it only after the
+                    # market close succeeded; on failure the stop stays live.
                     mkt_resp = _place_market(capped_qty)
                     if _is_reconciled_flat(mkt_resp):
                         _post_execution(0.0)
@@ -2921,6 +3384,7 @@ class LiveStrategyEngine:
 
                 # Unfilled after timeout -> cancel Maker limit order safely before market fallback
                 cancel_ok = not hasattr(exchange, "cancel_order")
+                ambiguous_cancel = False
                 if hasattr(exchange, "cancel_order"):
                     try:
                         with _ex_lock():
@@ -2932,8 +3396,11 @@ class LiveStrategyEngine:
                             tok in err_lower
                             for tok in ("unknown order", "not found", "already closed", "canceled")
                         ):
+                            # Cancel response ambiguous -> must verify real filled/remaining
                             cancel_ok = True
+                            ambiguous_cancel = True
 
+                post_fill_confirmed = False
                 if hasattr(exchange, "fetch_order"):
                     try:
                         with _ex_lock():
@@ -2944,21 +3411,37 @@ class LiveStrategyEngine:
                         if info.get("filled") is not None:
                             maker_filled = float(info["filled"])
                         if info.get("average") or info.get("price"):
-                            maker_avg = float(info.get("average") or info.get("price"))
+                            maker_avg = float(info.get("average") or info["price"])
                         fee_obj = info.get("fee")
                         if isinstance(fee_obj, dict) and fee_obj.get("cost") is not None:
                             maker_fee = float(fee_obj.get("cost") or 0.0)
+                        post_fill_confirmed = True
                         if last_st in ("closed", "filled") or remaining <= 1e-6:
                             fill_p = _emit_fill(info, limit_p, capped_qty, is_maker=True)
                             _post_execution(fill_p if fill_p > 0.0 else limit_p)
                             return
                     except Exception:  # noqa: BLE001
-                        pass
+                        post_fill_confirmed = False
 
                 terminal_closed = last_st in ("canceled", "cancelled", "expired", "rejected")
+                if not post_fill_confirmed:
+                    # Never market-fallback from stale (pre-cancel) fill data.
+                    sync_failed = True
+                    _report_err(
+                        "限价单超时撤单后无法确认订单终态(UNCONFIRMED)，"
+                        "已放弃市价补单，留待对账"
+                    )
+                    return
                 if not cancel_ok and not terminal_closed:
                     sync_failed = True
                     _report_err("限价单超时撤单失败，已跳过市价兜底防双倍开仓")
+                    return
+                if ambiguous_cancel and not terminal_closed:
+                    sync_failed = True
+                    _report_err(
+                        "撤单响应不明确且订单未确认终态(UNCONFIRMED)，"
+                        "已放弃市价补单，留待对账"
+                    )
                     return
 
                 fb_qty = LiveStrategyEngine._format_order_qty(exchange, order_symbol, remaining)

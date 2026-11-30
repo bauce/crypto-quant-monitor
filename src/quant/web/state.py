@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import random
@@ -13,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit, urlunsplit
 
 import ccxt
 import pandas as pd
@@ -42,6 +44,35 @@ from quant.web.reconciler import PositionReconciler, ReconcileReport
 from quant.web.risk_notify import AccountRiskGuard, RiskConfig, RiskStatus, WebhookNotifier
 from quant.web.timeutil import display_tz, format_hms, format_md_hms, now_epoch_ms
 from quant.web.ws_feed import BinanceUserDataStream, BinanceWebSocketFeed
+
+logger = logging.getLogger("quant.web")
+
+_SECRET_MASK = "***"
+
+
+def _mask_db_url(url: str) -> str:
+    """Mask the password segment of a database URL for API responses."""
+    clean = (url or "").strip()
+    if not clean or _SECRET_MASK in clean:
+        return clean
+    try:
+        parts = urlsplit(clean)
+    except ValueError:
+        return clean
+    if not parts.password:
+        return clean
+    host = parts.hostname or ""
+    if parts.port:
+        host = f"{host}:{parts.port}"
+    netloc = f"{parts.username or ''}:{_SECRET_MASK}@{host}"
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+
+
+def _extract_db_password(url: str) -> str:
+    try:
+        return urlsplit(url).password or ""
+    except ValueError:
+        return ""
 
 
 def compute_whale_streak(
@@ -158,13 +189,14 @@ class DatabaseSettingsRequest(BaseModel):
 
 
 class DatabaseSettings(BaseModel):
-    url: str
+    url: str  # password always masked (never return plaintext credentials)
     dialect: str
     host: str
     port: int
     database: str
     user: str
     from_env: bool
+    password_configured: bool = False
 
 
 class PnLSummary(BaseModel):
@@ -402,6 +434,7 @@ class DashboardState:
         self._resetting: bool = False
         self._last_saved_trade_count: int = 0
         self._last_runtime_save_ts: float = 0.0
+        self._state_dirty: bool = False
         self._worker_stop_event = threading.Event()
         self._worker_thread: threading.Thread | None = None
         self._worker_ticks: int = 0
@@ -464,16 +497,33 @@ class DashboardState:
             self._load_saved_credentials()
             self._load_runtime_state()
 
-    def _save_runtime_state(self) -> None:
-        """Persist enabled strategies, allocations, positions, and logs to the database."""
+    def _save_runtime_state(self, force: bool = False) -> None:
+        """Persist enabled strategies, allocations, positions, and logs to the database.
+
+        ``force=True`` marks a critical state change (start/stop-all, reset, DB
+        switch, risk trip…): the tick-loop throttle never applies to these direct
+        calls, and on failure the dirty flag makes the next tick retry at once
+        instead of waiting out the 10s window.
+        """
         try:
             payload = self._engine.export_state()
             payload["risk_guard"] = self._risk_guard.export_state()
             self._db.save_runtime_state(payload)
             self._last_runtime_save_ts = time.monotonic()
             self._last_saved_trade_count = sum(s.trades_count for s in self._engine.strategies)
-        except Exception:  # noqa: BLE001
-            pass
+            self._state_dirty = False
+        except Exception as exc:  # noqa: BLE001
+            # 持久化失败不能再被静默吞掉：至少让日志面板/日志文件可见
+            self._state_dirty = True
+            logger.error("策略运行状态持久化失败: %s", exc, exc_info=True)
+            self._last_error = f"状态持久化失败: {exc}"
+
+    def _force_save_runtime_state(self) -> None:
+        """Critical state change: save now (never wait for the tick throttle) and
+        keep the dirty flag set on failure so the next tick retries immediately."""
+        self._state_dirty = True
+        self._save_runtime_state(force=True)
+
 
     def _load_runtime_state(self) -> None:
         try:
@@ -612,7 +662,12 @@ class DashboardState:
             self._mode = "live"
             self._last_error = None
 
-            if self._market_type == "future" and hasattr(ex, "set_position_mode"):
+            # 账户级写设置（持仓模式）仅在 Testnet 沙箱执行；实盘为只读监控
+            if (
+                self._market_type == "future"
+                and self._sandbox
+                and hasattr(ex, "set_position_mode")
+            ):
                 try:
                     ex.set_position_mode(False)
                 except Exception as exc:  # noqa: BLE001
@@ -702,7 +757,7 @@ class DashboardState:
             strategy_id, self._prices, exchange=self._exchange, is_sandbox=self._sandbox
         )
         if updated:
-            self._save_runtime_state()
+            self._force_save_runtime_state()
             self._invalidate_snapshot_cache()
         return _to_strategy_item(updated) if updated else None
 
@@ -717,7 +772,7 @@ class DashboardState:
         self._engine.set_all_aggressive(
             running, self._prices, exchange=self._exchange, is_sandbox=self._sandbox
         )
-        self._save_runtime_state()
+        self._force_save_runtime_state()
         self._invalidate_snapshot_cache()
         return [_to_strategy_item(s) for s in self._engine.strategies]
 
@@ -725,7 +780,7 @@ class DashboardState:
         self._engine.set_all_strategies(
             running, self._prices, exchange=self._exchange, is_sandbox=self._sandbox
         )
-        self._save_runtime_state()
+        self._force_save_runtime_state()
         self._invalidate_snapshot_cache()
         return [_to_strategy_item(s) for s in self._engine.strategies]
 
@@ -817,7 +872,7 @@ class DashboardState:
         self._risk_guard.reset_breaker(self._initial_equity if self._mode == "demo" else 0.0)
         self._engine.risk_halted = False
         self._db.clear_all()
-        self._save_runtime_state()
+        self._force_save_runtime_state()
         self._invalidate_snapshot_cache()
         return {
             "ok": len(close_errors) == 0,
@@ -852,7 +907,7 @@ class DashboardState:
 
     def toggle_testnet_auto_order(self) -> ConnectionStatus:
         self._engine.testnet_order_enabled = not self._engine.testnet_order_enabled
-        self._save_runtime_state()
+        self._force_save_runtime_state()
         self._invalidate_snapshot_cache()
         return self._connection_status()
 
@@ -992,14 +1047,16 @@ class DashboardState:
         risk_st, newly_tripped = self._risk_guard.evaluate(total_equity)
         self._engine.risk_halted = risk_st.tripped
         if newly_tripped:
-            if risk_st.config.auto_pause_on_trip:
+            # risk_st.config 里的 webhook_url 已脱敏，动作与推送必须取真实配置
+            real_cfg = self._risk_guard.config
+            if real_cfg.auto_pause_on_trip:
                 self._engine.set_all_strategies(
                     False, self._prices, exchange=self._exchange, is_sandbox=self._sandbox
                 )
-                self._save_runtime_state()
-            if risk_st.config.notify_alerts:
+                self._force_save_runtime_state()
+            if real_cfg.notify_alerts:
                 self._notifier.notify_async(
-                    risk_st.config,
+                    real_cfg,
                     event_key="risk:circuit_breaker",
                     title="账户级风控熔断触发",
                     message=(
@@ -1025,27 +1082,32 @@ class DashboardState:
     def get_database_settings(self) -> DatabaseSettings:
         info = split_database_url(self._database_url)
         return DatabaseSettings(
-            url=self._database_url,
+            url=_mask_db_url(self._database_url),
             dialect=info["dialect"],
             host=info["host"],
             port=info["port"],
             database=info["database"],
             user=info["user"],
             from_env=bool(os.environ.get("DATABASE_URL", "").strip()),
+            password_configured=bool(_extract_db_password(self._database_url)),
         )
 
     def update_database_settings(self, req: DatabaseSettingsRequest) -> dict[str, object]:
+        password = req.password
+        # 前端可能原样回传 GET 接口的掩码占位，此时保留当前真实密码
+        if _SECRET_MASK in password:
+            password = _extract_db_password(self._database_url)
         url = build_database_url(
             dialect=req.dialect,
             host=req.host,
             port=req.port,
             database=req.database,
             user=req.user,
-            password=req.password,
+            password=password,
         )
         err = test_database_url(url)
         if err:
-            return {"ok": False, "detail": err, "url": url}
+            return {"ok": False, "detail": err, "url": _mask_db_url(url)}
 
         migrated_rows = 0
         if url != self._database_url:
@@ -1057,19 +1119,23 @@ class DashboardState:
                 # Live switch: take effect immediately, no restart required.
                 self._db = new_db
                 self._database_url = url
-                self._save_runtime_state()
+                self._force_save_runtime_state()
                 old_db.close()
             except Exception as exc:  # noqa: BLE001
-                return {"ok": False, "detail": f"切换失败: {exc}", "url": url}
+                return {"ok": False, "detail": f"切换失败: {exc}", "url": _mask_db_url(url)}
 
         save_database_config(Path(os.environ.get("QUANT_STATE_DIR", ".")), url)
-        return {"ok": True, "url": url, "requires_restart": False, "migrated_rows": migrated_rows}
-
+        return {
+            "ok": True,
+            "url": _mask_db_url(url),
+            "requires_restart": False,
+            "migrated_rows": migrated_rows,
+        }
 
     def update_risk_config(self, cfg: RiskConfig) -> RiskStatus:
         st = self._risk_guard.update_config(cfg)
         self._engine.risk_halted = st.tripped
-        self._save_runtime_state()
+        self._force_save_runtime_state()
         self._invalidate_snapshot_cache()
         return st
 
@@ -1081,7 +1147,7 @@ class DashboardState:
         )
         st = self._risk_guard.reset_breaker(cur_eq)
         self._engine.risk_halted = False
-        self._save_runtime_state()
+        self._force_save_runtime_state()
         self._invalidate_snapshot_cache()
         return st
 
@@ -2117,9 +2183,18 @@ class DashboardState:
         self._last_open_orders_ts = time.monotonic()
 
     def cancel_open_order(self, order_id: str, symbol: str) -> bool:
-        """Cancel an open order on the connected exchange and refresh open orders."""
+        """Cancel an open order on the connected exchange and refresh open orders.
+
+        实盘（非 sandbox/testnet）账户为只读监控模式：禁止撤单等账户级写操作。
+        """
         exchange = self._exchange
         if exchange is None or self._mode != "live":
+            return False
+        if not self._sandbox:
+            self._last_error = (
+                f"实盘只读模式禁止手动撤单 ({symbol} #{order_id})，"
+                "请切换到 Testnet 沙箱或在交易所操作"
+            )
             return False
         target_sym = (
             f"{symbol}:USDT"
@@ -2284,13 +2359,19 @@ class DashboardState:
                     EquityPoint(timestamp=_now_iso(), equity=total_eq)
                 )
                 cur_trades = sum(s.trades_count for s in self._engine.strategies)
-                if cur_trades != self._last_saved_trade_count and (
-                    now - self._last_runtime_save_ts
-                ) >= 10.0:
+                if self._state_dirty or (
+                    cur_trades != self._last_saved_trade_count
+                    and (now - self._last_runtime_save_ts) >= 10.0
+                ):
+                    # _state_dirty：关键状态变更/上次持久化失败，绕过 10s 节流立即重试
                     self._save_runtime_state()
                 total_fees = round(self._live_account_fees + self._engine.total_strategy_fees, 2)
                 self._evaluate_risk_and_record(total_eq, total_fees)
                 self._last_error = None
+                notify_err = self._notifier.last_error
+                if notify_err:
+                    # Webhook 发送失败/缺 Chat ID 让其在状态里可见
+                    self._last_error = notify_err
             except Exception as exc:  # noqa: BLE001
                 self._last_error = f"实时刷新异常（保留最近数据）: {exc}"
                 return self._build_demo_snapshot(advance=False)
@@ -2353,9 +2434,10 @@ class DashboardState:
                 is_sandbox=False,
             )
             cur_trades = sum(s.trades_count for s in self._engine.strategies)
-            if cur_trades != self._last_saved_trade_count and (
-                time.monotonic() - self._last_runtime_save_ts
-            ) >= 10.0:
+            if self._state_dirty or (
+                cur_trades != self._last_saved_trade_count
+                and (time.monotonic() - self._last_runtime_save_ts) >= 10.0
+            ):
                 self._save_runtime_state()
             new_eq = round(max(100.0, self._demo_base_equity + self._engine.total_strategy_pnl), 2)
             self._equity_history.append(EquityPoint(timestamp=_now_iso(), equity=new_eq))

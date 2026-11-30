@@ -5,9 +5,10 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from quant.backtest.futures_engine import verify_zero_lookahead
+from quant.backtest.futures_engine import verify_extension_invariance, verify_zero_lookahead
 from quant.strategies.fusion import (
     FusionConfig,
+    _forecast_score,
     generate_fusion_weights,
     run_fusion_backtest,
 )
@@ -119,3 +120,22 @@ def test_fusion_regime_filter_reduces_gross_in_bear() -> None:
     gross_on = float(w_on.abs().sum(axis=1).iloc[-1])
     gross_off = float(w_off.abs().sum(axis=1).iloc[-1])
     assert gross_on < gross_off
+
+
+def test_forecast_score_survives_late_listing() -> None:
+    """Regression: leading NaNs poisoned the Kalman state, killing the factor forever."""
+    idx = pd.date_range("2026-01-01", periods=500, freq="1h", tz="UTC")
+    rng = np.random.default_rng(3)
+    early = pd.Series(100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.01, 500))), index=idx)
+    late = pd.Series(np.nan, index=idx)
+    late.iloc[200:] = 50.0 * np.exp(np.cumsum(rng.normal(0.001, 0.01, 300)))
+    closes = pd.DataFrame({"EARLY": early, "LATE": late})
+    out = _forecast_score(closes, _fast_cfg())
+    assert out.notna().all().all()
+    assert float(out["LATE"].iloc[200:].abs().max()) > 0.0
+
+
+def test_fusion_weights_extension_invariant() -> None:
+    universe = _synthetic_universe(n_bars=800, seed=11)
+    cfg = _fast_cfg()
+    assert verify_extension_invariance(lambda d: generate_fusion_weights(d, cfg), universe)

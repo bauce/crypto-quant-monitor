@@ -39,36 +39,63 @@ def fetch_symbol_ohlcv(
     since_iso: str,
     max_bars: int,
 ) -> pd.DataFrame:
+    """Fetch OHLCV with an incrementally updated Parquet cache.
+
+    A cache hit no longer short-circuits forever: bars after the cached tail are
+    fetched and appended (deduplicated), so repeated runs keep the file current.
+    """
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     safe = symbol.replace("/", "_").replace(":", "_")
     cache = DATA_DIR / f"binance_{safe}_{timeframe}.parquet"
-    if cache.exists():
-        df = pd.read_parquet(cache)
-        if len(df) >= max_bars * 0.8:
-            print(f"[CACHE] {symbol} {timeframe}: {len(df)} bars ({df.index[0]} -> {df.index[-1]})")
-            return df
 
+    now_ms = ex.milliseconds()
     since_ms = ex.parse8601(since_iso)
+    cached: pd.DataFrame | None = None
+    if cache.exists():
+        cached = pd.read_parquet(cache)
+        cached.index = pd.to_datetime(cached.index, utc=True)
+        cached = cached.sort_index()
+        cached_last_ms = int(cached.index[-1].timestamp() * 1000)
+        if cached.index[0].timestamp() * 1000 <= since_ms:
+            # Incremental: the cache already covers [start, tail]; only fetch after it.
+            since_ms = cached_last_ms + 1
+        else:
+            cached = None  # cache starts too late for the requested range: full refetch
+
+    if cached is not None and since_ms >= now_ms:
+        print(f"[CACHE] {symbol} {timeframe}: {len(cached)} bars up-to-date "
+              f"({cached.index[0]} -> {cached.index[-1]})")
+        return cached
+
     rows: list[list[float]] = []
-    while len(rows) < max_bars:
+    cursor = since_ms
+    while cursor < now_ms and len(rows) < max_bars:
         batch = ex.fetch_ohlcv(
             symbol,
             timeframe=timeframe,
-            since=since_ms,
+            since=cursor,
             limit=min(1000, max_bars - len(rows)),
         )
         if not batch:
             break
         rows.extend(batch)
-        last_ts = int(batch[-1][0])
-        if last_ts == since_ms or len(batch) < 1000:
+        next_cursor = int(batch[-1][0]) + 1
+        if next_cursor <= cursor:  # no time progress -> stop instead of looping forever
             break
-        since_ms = last_ts + 1
+        cursor = next_cursor
         time.sleep(0.12)
 
-    df = pd.DataFrame(rows, columns=["timestamp", "open", "high", "low", "close", "volume"])
-    df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
-    df = df.drop_duplicates(subset=["timestamp"]).set_index("timestamp").sort_index()
+    frames = [cached] if cached is not None else []
+    if rows:
+        df_new = pd.DataFrame(rows, columns=["timestamp", "open", "high", "low", "close", "volume"])
+        df_new["timestamp"] = pd.to_datetime(df_new["timestamp"], unit="ms", utc=True)
+        frames.append(df_new.set_index("timestamp"))
+
+    if not frames:
+        raise ValueError(f"No OHLCV data returned for {symbol} {timeframe}")
+
+    df = pd.concat(frames)
+    df = df[~df.index.duplicated(keep="last")].sort_index()
     df.to_parquet(cache)
     print(f"[FETCH] {symbol} {timeframe}: {len(df)} bars ({df.index[0]} -> {df.index[-1]})")
     return df

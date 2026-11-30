@@ -8,10 +8,12 @@ import pandas as pd
 from quant.backtest.futures_engine import (
     FuturesBacktestConfig,
     run_futures_portfolio_backtest,
+    verify_extension_invariance,
     verify_zero_lookahead,
 )
 from quant.strategies.futures_pro import (
     FuturesProConfig,
+    _supertrend_direction,
     generate_futures_pro_weights,
     run_futures_pro_backtest,
 )
@@ -157,7 +159,13 @@ def test_futures_pro_zero_lookahead_and_leverage_on_16_coin_universe() -> None:
     assert res.metrics.avg_gross_leverage <= cfg.max_gross_leverage + 1e-6
 
 
-def test_futures_pro_sliding_window_aligns_with_full_history() -> None:
+def test_futures_pro_signals_are_extension_invariant() -> None:
+    """Appending future bars must never repaint historical weights (no end-anchored state).
+
+    Replaces the old tail-vs-full sliding-window check, which only passed because a
+    Supertrend bucket truncation anchored to the dataset END zeroed early-history
+    signals and made backtest and live disagree.
+    """
     universe = _synthetic_futures_universe(n_bars=1400, seed=55)
     cfg = FuturesProConfig(
         slow_horizons=(72, 144),
@@ -169,13 +177,9 @@ def test_futures_pro_sliding_window_aligns_with_full_history() -> None:
         btc_fast_span=24,
         btc_slow_span=96,
     )
-    for offset in range(1, 6):
-        sub_full = {k: v.iloc[:-offset] for k, v in universe.items()}
-        sub_tail = {k: v.iloc[:-offset].tail(1000) for k, v in universe.items()}
-        w_full = generate_futures_pro_weights(sub_full, cfg).iloc[-1]
-        w_tail = generate_futures_pro_weights(sub_tail, cfg).iloc[-1]
-        drift = float((w_full - w_tail).abs().sum())
-        assert drift < 1e-4, f"Expected zero sliding-window rebalance drift, got {drift}"
+    assert verify_extension_invariance(
+        lambda d: generate_futures_pro_weights(d, cfg), universe
+    )
 
 
 def test_futures_engine_realistic_frictions_reduce_return_and_track_breakdown() -> None:
@@ -217,3 +221,39 @@ def test_futures_engine_realistic_frictions_reduce_return_and_track_breakdown() 
     assert res_real.metrics.total_slippage_drag > 0.0
     assert res_real.metrics.total_cost_drag > res_opt.metrics.total_cost_drag
     assert res_real.metrics.final_equity < res_opt.metrics.final_equity
+
+
+def test_supertrend_active_throughout_long_history() -> None:
+    """Regression: end-anchored bucket truncation zeroed Supertrend for most bars."""
+    universe = _synthetic_futures_universe(n_bars=24 * 90, seed=21)
+    direction = _supertrend_direction(universe, FuturesProConfig(), hours=6, mult=5.0)
+    first_half = direction.iloc[: len(direction) // 2]
+    nonzero_frac = float((first_half != 0.0).to_numpy().mean())
+    assert nonzero_frac > 0.3, f"Supertrend inactive on {1 - nonzero_frac:.0%} of first half"
+
+
+def test_engine_charges_turnover_cost_on_weight_drift() -> None:
+    """Constant target weights in a volatile market still pay drift-rebalancing costs."""
+    n = 300
+    idx = pd.date_range("2026-01-01", periods=n, freq="1h", tz="UTC")
+    rng = np.random.default_rng(5)
+    close = 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.02, size=n)))
+    df = pd.DataFrame(
+        {
+            "open": close,
+            "high": close * 1.01,
+            "low": close * 0.99,
+            "close": close,
+            "volume": 1.0,
+        },
+        index=idx,
+    )
+    weights = pd.DataFrame({"BTC": np.full(n, 0.5)}, index=idx)
+    res = run_futures_portfolio_backtest(
+        {"BTC": df},
+        weights,
+        FuturesBacktestConfig(dynamic_funding=False),
+    )
+    # Initial entry alone would be 0.5; holding constant-weight positions against
+    # 2% hourly vol accumulates materially more real turnover.
+    assert res.metrics.total_turnover > 1.0
