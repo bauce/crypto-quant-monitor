@@ -270,10 +270,10 @@
             <span id="equity-meta" class="meta-text">WebSocket 实时推送</span>
           </div>
           <div class="range-pills" role="group" aria-label="净值时间范围">
-            <button type="button" class="filter-pill active" data-range="live" onclick="setEquityRange('live')">实时</button>
-            <button type="button" class="filter-pill" data-range="24h" onclick="setEquityRange('24h')">24H</button>
-            <button type="button" class="filter-pill" data-range="7d" onclick="setEquityRange('7d')">7D</button>
-            <button type="button" class="filter-pill" data-range="30d" onclick="setEquityRange('30d')">30D</button>
+            <button type="button" class="filter-pill view-only active" data-range="live" onclick="setEquityRange('live')">实时</button>
+            <button type="button" class="filter-pill view-only" data-range="24h" onclick="setEquityRange('24h')">24H</button>
+            <button type="button" class="filter-pill view-only" data-range="7d" onclick="setEquityRange('7d')">7D</button>
+            <button type="button" class="filter-pill view-only" data-range="30d" onclick="setEquityRange('30d')">30D</button>
           </div>
         </div>
         <div class="chart-wrap">
@@ -432,9 +432,9 @@
           </div>
         </div>
         <div id="strategy-filter-bar" class="filter-bar" role="group" aria-label="策略状态筛选">
-          <button type="button" class="filter-pill active" data-filter="all" onclick="setStrategyFilter('all')">全部</button>
-          <button type="button" class="filter-pill" data-filter="running" onclick="setStrategyFilter('running')">运行中</button>
-          <button type="button" class="filter-pill" data-filter="paused" onclick="setStrategyFilter('paused')">已暂停</button>
+          <button type="button" class="filter-pill view-only active" data-filter="all" onclick="setStrategyFilter('all')">全部</button>
+          <button type="button" class="filter-pill view-only" data-filter="running" onclick="setStrategyFilter('running')">运行中</button>
+          <button type="button" class="filter-pill view-only" data-filter="paused" onclick="setStrategyFilter('paused')">已暂停</button>
         </div>
         <div id="strategies-list" class="strategy-list"></div>
       </div>
@@ -467,19 +467,19 @@
   </div>
 
   <nav id="mobile-nav" class="mobile-nav" aria-label="移动端页面导航">
-    <button type="button" class="mobile-nav-btn" data-view="overview" aria-current="page" onclick="setMobileView('overview')">
+    <button type="button" class="mobile-nav-btn view-only" data-view="overview" aria-current="page" onclick="setMobileView('overview')">
       <span class="mobile-nav-icon" aria-hidden="true">📊</span>
       <span>总览</span>
     </button>
-    <button type="button" class="mobile-nav-btn" data-view="markets" onclick="setMobileView('markets')">
+    <button type="button" class="mobile-nav-btn view-only" data-view="markets" onclick="setMobileView('markets')">
       <span class="mobile-nav-icon" aria-hidden="true">📈</span>
       <span>行情</span>
     </button>
-    <button type="button" class="mobile-nav-btn" data-view="strategies" onclick="setMobileView('strategies')">
+    <button type="button" class="mobile-nav-btn view-only" data-view="strategies" onclick="setMobileView('strategies')">
       <span class="mobile-nav-icon" aria-hidden="true">🤖</span>
       <span>策略</span>
     </button>
-    <button type="button" class="mobile-nav-btn" data-view="logs" onclick="setMobileView('logs')">
+    <button type="button" class="mobile-nav-btn view-only" data-view="logs" onclick="setMobileView('logs')">
       <span class="mobile-nav-icon" aria-hidden="true">🧾</span>
       <span>日志</span>
     </button>
@@ -506,6 +506,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=26"></script>
+  <script src="/static/app.js?v=27"></script>
 </body>
 </html>

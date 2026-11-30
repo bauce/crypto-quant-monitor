@@ -1139,9 +1139,19 @@ th {
 }
 
 /* --- read-only (not logged in) mode -------------------------------------- */
-body.readonly [data-op] {
-  pointer-events: none;
+body.readonly button,
+body.readonly input,
+body.readonly select,
+body.readonly textarea,
+body.readonly [onclick] {
+  pointer-events: none !important;
   opacity: 0.45;
+}
+body.readonly #btn-auth,
+body.readonly #btn-refresh,
+body.readonly .view-only {
+  pointer-events: auto !important;
+  opacity: 1;
 }
 body.readonly #settings-panel {
   display: none;

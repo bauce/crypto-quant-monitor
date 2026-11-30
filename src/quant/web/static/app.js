@@ -1604,6 +1604,23 @@ if (restartBtn) {
   });
 }
 
+// Global click interceptor: when locked (not logged in), block every click except
+// the login button, refresh, and view-only controls. This is a functional safety
+// net on top of the CSS pointer-events gate (also covers keyboard activation).
+document.addEventListener(
+  "click",
+  (e) => {
+    if (!_isLocked()) return;
+    const el = e.target.closest("button, a, [onclick], input, select, textarea");
+    if (!el) return;
+    if (el.id === "btn-auth" || el.id === "btn-refresh") return;
+    if (el.classList.contains("view-only")) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  },
+  true
+);
+
 document.body.dataset.activeView = activeMobileView;
 _loadAuthStatus();
 fetchSnapshot();
