@@ -56,7 +56,7 @@ class PositionReconciler:
     @staticmethod
     def compute_expected_net(
         strategies: Sequence[_StrategyLike],
-        order_scale: float = 0.1,
+        order_scale: float = 1.0,
     ) -> dict[str, float]:
         """Aggregate expected net futures contracts per symbol scaled to live orders."""
         scale = max(0.0, float(order_scale))
@@ -80,7 +80,7 @@ class PositionReconciler:
         actual_positions: Sequence[_PositionLike],
         prices: dict[str, float],
         open_order_symbols: set[str] | None = None,
-        order_scale: float = 0.1,
+        order_scale: float = 1.0,
     ) -> ReconcileReport:
         """Compare internal expected positions against actual exchange positions."""
         expected_map = self.compute_expected_net(strategies, order_scale=order_scale)

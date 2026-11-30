@@ -227,7 +227,7 @@ class LiveStrategyEngine:
         self.testnet_order_enabled: bool = True
         self.use_maker_orders: bool = True
         self.hard_stop_enabled: bool = True
-        self.order_qty_scale: float = 0.1
+        self.order_qty_scale: float = 1.0
         self.risk_halted: bool = False
         self.maker_fills_count: int = 0
         self.taker_fills_count: int = 0
@@ -989,16 +989,10 @@ class LiveStrategyEngine:
             trade_qty = abs(delta_notional) / exec_p
             if trade_qty * exec_p < 5.0:
                 continue
-            if send_order and exchange is not None and self.order_qty_scale > 0.0:
-                order_sym = (
-                    f"{sym}:USDT" if self.market_type == "future" and ":" not in sym else sym
-                )
-                fmt_scaled = self._format_order_qty(
-                    exchange, order_sym, trade_qty * self.order_qty_scale
-                )
-                min_notional = self._exchange_min_notional(exchange, order_sym, default_min=5.5)
-                if not is_exit and (fmt_scaled <= 1e-8 or (fmt_scaled * exec_p) < min_notional):
-                    continue
+            if not is_exit and not self._passes_live_entry_limits(
+                exchange, send_order, sym, trade_qty, exec_p
+            ):
+                continue
 
             fee = (trade_qty * exec_p) * fee_rate
             slip_usd = (trade_qty * exec_p) * slip_ratio
@@ -1808,6 +1802,8 @@ class LiveStrategyEngine:
         slip_ratio = slip_bps / 10_000.0
         exec_p = price * (1.0 - slip_ratio)
         qty = notional / exec_p
+        if not self._passes_live_entry_limits(exchange, send_order, symbol, qty, exec_p):
+            return
         fee_rate = 0.0012  # 2-leg Maker entry (VIP0 spot 0.10% + perp 0.02%)
         fee = notional * fee_rate
         now = time.monotonic()
@@ -2062,6 +2058,8 @@ class LiveStrategyEngine:
         slip_ratio = slip_bps / 10_000.0
         exec_price = price * (1.0 + slip_ratio) if side_int > 0 else price * (1.0 - slip_ratio)
         qty = notional / exec_price
+        if not self._passes_live_entry_limits(exchange, send_order, symbol, qty, exec_price):
+            return
         fee = notional * self._fee_rate
         slippage_usdt = notional * slip_ratio
         now = time.monotonic()
@@ -2210,6 +2208,8 @@ class LiveStrategyEngine:
         realized: float | None = None
 
         if side_str == "BUY":
+            if not self._passes_live_entry_limits(exchange, send_order, symbol, qty, exec_p):
+                return
             total_cost = s.entry_price * s.pos_qty + exec_p * qty
             s.pos_qty += qty
             s.entry_price = total_cost / s.pos_qty
@@ -2317,6 +2317,14 @@ class LiveStrategyEngine:
     def _exchange_min_notional(
         exchange: object, order_symbol: str, default_min: float = 5.5
     ) -> float:
+        base_coin = order_symbol.split("/")[0].upper()
+        if base_coin == "BTC":
+            base_floor = max(default_min, 105.0)
+        elif base_coin == "ETH":
+            base_floor = max(default_min, 21.0)
+        else:
+            base_floor = default_min
+
         markets = getattr(exchange, "markets", None) if exchange is not None else None
         if isinstance(markets, dict) and order_symbol in markets:
             mkt = markets.get(order_symbol) or {}
@@ -2325,10 +2333,28 @@ class LiveStrategyEngine:
             min_cost = cost_limits.get("min") if isinstance(cost_limits, dict) else None
             if min_cost is not None:
                 try:
-                    return max(default_min, float(min_cost) * 1.05)
+                    return max(base_floor, float(min_cost) * 1.05)
                 except (TypeError, ValueError):
                     pass
-        return default_min
+        return base_floor
+
+    def _passes_live_entry_limits(
+        self,
+        exchange: ccxt.Exchange | None,
+        send_order: bool,
+        symbol: str,
+        qty: float,
+        price: float,
+    ) -> bool:
+        """Check scaled precision and per-symbol min notional before opening on exchange."""
+        if not send_order or exchange is None or self.order_qty_scale <= 0.0:
+            return True
+        order_sym = (
+            f"{symbol}:USDT" if self.market_type == "future" and ":" not in symbol else symbol
+        )
+        fmt_scaled = self._format_order_qty(exchange, order_sym, qty * self.order_qty_scale)
+        min_notional = self._exchange_min_notional(exchange, order_sym, default_min=5.5)
+        return fmt_scaled > 1e-8 and (fmt_scaled * price) >= min_notional
 
     @staticmethod
     def _is_reduce_only_rejected(exc: Exception) -> bool:
@@ -2464,7 +2490,7 @@ class LiveStrategyEngine:
         sync_exec: bool = False,
         stop_loss_pct: float = 0.0,
         cancel_stop_orders: bool = False,
-        order_qty_scale: float = 0.1,
+        order_qty_scale: float = 1.0,
         on_fill: Callable[[ExchangeFill], None] | None = None,
         reduce_only: bool = False,
         stop_position_side: Literal["BUY", "SELL"] | None = None,

@@ -1104,11 +1104,11 @@ def test_position_reconciler_detects_drift_and_auto_heals_missing_legs() -> None
     assert rep_main["status"] == "DRIFT"
     assert ex.repaired_orders == []
 
-    # Sandbox (sandbox=True) repairs the delta
+    # Sandbox (sandbox=True) repairs the delta (5.0 * 1.0 - 0.1 = 4.9)
     state._sandbox = True
     rep_sbx = client.post("/api/reconcile?repair=true").json()
     assert rep_sbx["status"] == "REPAIRED"
-    assert ex.repaired_orders == [("BTC/USDT:USDT", "market", "buy", 0.4)]
+    assert ex.repaired_orders == [("BTC/USDT:USDT", "market", "buy", 4.9)]
 
 
 def test_cross_coin_funding_carry_enters_settles_rotates_and_exits() -> None:
@@ -1262,7 +1262,7 @@ def test_account_risk_guard_trips_pauses_strategies_and_formats_webhooks() -> No
         json={"enabled": True, "max_daily_loss_pct": 3.0, "max_total_dd_pct": 10.0},
     )
     assert client.post("/api/strategies/breakout-sol/toggle").json()["status"] == "running"
-    state._risk_guard.evaluate(10_000.0, today_str="2026-11-29")
+    state._risk_guard.evaluate(10_000.0)
     state._evaluate_risk_and_record(9_500.0, total_fees=1.0)
     assert state._engine.risk_halted is True
     assert all(s.status == "paused" for s in state._engine.strategies)
@@ -1892,9 +1892,9 @@ def test_partial_reduction_keeps_hard_stop_for_remaining_net_position() -> None:
     sl = next(c for c in ex_calls if c[1] == "STOP_MARKET")
     assert mkt[2] == "sell"
     assert mkt[4] == {"reduceOnly": True}
-    # Remaining position is LONG +10 * 0.1 = 1.0 BTC -> protective stop must still be SELL!
+    # Remaining position is LONG +10 * 1.0 = 10.0 BTC -> protective stop must still be SELL!
     assert sl[2] == "sell"
-    assert sl[3] == 1.0
+    assert sl[3] == 10.0
 
 
 def test_min_notional_dust_skipped_precision_applied_and_errors_surfaced() -> None:
@@ -2397,3 +2397,44 @@ def test_futures_multi_asset_margin_balance_no_false_drop_and_connect_resets_ris
     snap = state.get_snapshot()
     assert snap.pnl.total_equity == 10576.02
     assert state._risk_guard.status().tripped is False
+
+
+def test_order_qty_scale_is_1x_and_btc_eth_min_notional_enforced_across_all_strategies() -> None:
+    engine = LiveStrategyEngine(DEFAULT_SYMBOLS)
+    assert engine.order_qty_scale == 1.0
+    assert LiveStrategyEngine._exchange_min_notional(None, "BTC/USDT:USDT") >= 105.0
+    assert LiveStrategyEngine._exchange_min_notional(None, "ETH/USDT:USDT") >= 21.0
+    assert LiveStrategyEngine._exchange_min_notional(None, "SOL/USDT:USDT") >= 5.5
+
+    class _NoOrderExchange:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def create_order(self, *args: object, **kwargs: object) -> dict[str, object]:
+            self.calls += 1
+            return {}
+
+    ex = _NoOrderExchange()
+    errs: list[str] = []
+    engine.set_order_error_callback(errs.append)
+
+    grid = next(s for s in engine.strategies if s.id == "grid-eth")
+    grid.status = "running"
+    grid.allocated_capital = 100.0  # slice = $10 < ETH $21 min notional -> must skip
+    with engine._lock:
+        engine._grid_step_trade_locked(
+            grid, "ETH/USDT", "BUY", 3000.0, ex, True  # type: ignore[arg-type]
+        )
+        btc = next(s for s in engine.strategies if s.id == "breakout-btc")
+        btc.status = "running"
+        btc.allocated_capital = 50.0  # notional ~ $47.5 at 1x or $142.5 at 3x; use lev=1
+        engine.leverage = 1
+        engine._open_position_locked(
+            btc, "BTC/USDT", 1, 90000.0, ex, True  # type: ignore[arg-type]
+        )
+
+    assert ex.calls == 0
+    assert errs == []
+    assert engine.logs == []
+    assert grid.pos_side == 0
+    assert btc.pos_side == 0
