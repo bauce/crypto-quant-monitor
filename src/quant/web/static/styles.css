@@ -1132,3 +1132,8 @@ th {
   justify-content: flex-end;
   margin-top: 14px;
 }
+.auth-modal-error {
+  margin: -8px 0 10px;
+  color: #f87171;
+  font-size: 13px;
+}

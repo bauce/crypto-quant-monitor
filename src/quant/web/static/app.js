@@ -19,18 +19,33 @@ let lastAnalyticsTs = 0;
 
 // --- dashboard password auth (settings/mutations are gated server-side) ------
 let _dashAuthHeader = ""; // "Basic <b64>", in-memory for this session
+let _authVerified = false; // set true once the password is confirmed good
+window._authEnabled = false; // whether DASHBOARD_PASSWORD is configured server-side
 
-function _openAuthModal() {
+async function _verifyAuthHeader(hdr) {
+  try {
+    const res = await window._rawFetch("/api/settings/database", {
+      headers: { Authorization: hdr },
+    });
+    return res.status === 200;
+  } catch (_e) {
+    return false;
+  }
+}
+
+function _openAuthModal(showError = false) {
   return new Promise((resolve) => {
     const modal = document.getElementById("auth-modal");
     const input = document.getElementById("auth-password");
     const submit = document.getElementById("auth-submit");
     const cancel = document.getElementById("auth-cancel");
+    const errEl = document.getElementById("auth-error");
     if (!modal || !input) {
       resolve(null);
       return;
     }
     modal.classList.remove("hidden");
+    if (errEl) errEl.classList.toggle("hidden", !showError);
     input.value = "";
     input.focus();
 
@@ -71,6 +86,7 @@ function _authFetch(url, options) {
   return window._rawFetch(url, opts).then(async (res) => {
     if (res.status !== 401) return res;
     _dashAuthHeader = "";
+    _authVerified = false;
     const pw = await _openAuthModal();
     if (pw === null || pw === "") return res;
     _dashAuthHeader = "Basic " + btoa("admin:" + pw);
@@ -1049,14 +1065,55 @@ function switchSettingsTab(tab) {
   if (tab === "db") loadDatabaseSettings();
 }
 
+function _showSettingsPanel() {
+  const panel = document.getElementById("settings-panel");
+  panel.classList.remove("hidden");
+  document.getElementById("btn-toggle-settings").textContent = "收起设置";
+  loadRiskStatus();
+  loadDatabaseSettings();
+  panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+function _hideSettingsPanel() {
+  document.getElementById("settings-panel").classList.add("hidden");
+  document.getElementById("btn-toggle-settings").textContent = "⚙️ 设置";
+}
+
+async function _openSettingsGated() {
+  if (!window._authEnabled || _authVerified) {
+    _showSettingsPanel();
+    return;
+  }
+  let pw = await _openAuthModal();
+  while (pw !== null && pw !== "") {
+    const hdr = "Basic " + btoa("admin:" + pw);
+    if (await _verifyAuthHeader(hdr)) {
+      _dashAuthHeader = hdr;
+      _authVerified = true;
+      _showSettingsPanel();
+      return;
+    }
+    pw = await _openAuthModal(true); // wrong password -> re-prompt with error
+  }
+  // cancelled -> stay closed
+}
+
+async function _loadAuthStatus() {
+  try {
+    const res = await window._rawFetch("/api/status");
+    const body = await res.json();
+    window._authEnabled = !!body.auth_enabled;
+  } catch (_e) {
+    window._authEnabled = false;
+  }
+}
+
 document.getElementById("btn-toggle-settings").addEventListener("click", () => {
   const panel = document.getElementById("settings-panel");
-  const hidden = panel.classList.toggle("hidden");
-  document.getElementById("btn-toggle-settings").textContent = hidden ? "⚙️ 设置" : "收起设置";
-  if (!hidden) {
-    loadRiskStatus();
-    loadDatabaseSettings();
-    panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  if (panel.classList.contains("hidden")) {
+    _openSettingsGated();
+  } else {
+    _hideSettingsPanel();
   }
 });
 
@@ -1485,6 +1542,7 @@ if (restartBtn) {
 }
 
 document.body.dataset.activeView = activeMobileView;
+_loadAuthStatus();
 fetchSnapshot();
 connectSnapshotWs();
 
