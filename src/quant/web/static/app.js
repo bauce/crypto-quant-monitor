@@ -85,8 +85,13 @@ function _authFetch(url, options) {
   applyHeader();
   return window._rawFetch(url, opts).then(async (res) => {
     if (res.status !== 401) return res;
+    // If the user is not logged in, don't auto-prompt: the 登录 button is the
+    // only entry point. Just surface the 401 (operation buttons are disabled
+    // anyway, so this is a safety net).
+    if (!_authVerified) return res;
     _dashAuthHeader = "";
     _authVerified = false;
+    _applyAuthState();
     const pw = await _openAuthModal();
     if (pw === null || pw === "") return res;
     _dashAuthHeader = "Basic " + btoa("admin:" + pw);
@@ -496,7 +501,7 @@ function renderSnapshot(data) {
           <td class="num" data-label="委托价">${fmtUsd(o.price)} <span class="unit">USDT</span></td>
           <td class="num" data-label="委托 / 剩余">${fmtCoinQty(o.amount, coin)} / ${fmtCoinQty(o.remaining, coin)}</td>
           <td class="num" data-label="状态"><span class="tag">${o.status}</span></td>
-          <td class="num card-span2" data-label="操作"><button class="btn btn-outline btn-sm" onclick="cancelOrder('${o.order_id}', '${o.symbol}')">撤单</button></td>
+          <td class="num card-span2" data-label="操作"><button class="btn btn-outline btn-sm" data-op onclick="cancelOrder('${o.order_id}', '${o.symbol}')">撤单</button></td>
         </tr>`;
             })
             .join("")
