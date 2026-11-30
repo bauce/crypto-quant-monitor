@@ -245,6 +245,26 @@ class Database:
         )
         Index("idx_trades_ts", self._trades.c.ts)
         Index("idx_trades_sid", self._trades.c.strategy_id, self._trades.c.ts)
+        # One row per POST-ONLY attempt (including orders that never filled) so the
+        # maker queue fill model can be calibrated without survivorship bias.
+        self._maker_attempts = Table(
+            "maker_attempts",
+            meta,
+            Column("id", Integer, primary_key=True, autoincrement=True),
+            Column("ts", Integer, nullable=False),
+            Column("symbol", String(40), nullable=False),
+            Column("side", String(8), nullable=False),
+            Column("limit_price", Float, nullable=False),
+            Column("qty", Float, nullable=False),
+            Column("best_bid", Float, nullable=True),
+            Column("best_ask", Float, nullable=True),
+            Column("bid_size", Float, nullable=True),
+            Column("ask_size", Float, nullable=True),
+            Column("outcome", String(24), nullable=False),
+            Column("filled_qty", Float, nullable=False),
+            Column("timeout_sec", Float, nullable=False),
+        )
+        Index("idx_maker_ts", self._maker_attempts.c.ts)
         meta.create_all(self._engine)
 
     # ------------------------------------------------------------------ settings
@@ -390,6 +410,37 @@ class Database:
                         is_maker=is_maker,
                     )
                 )
+
+    def record_maker_attempt(self, ev: dict[str, Any]) -> None:
+        now_s = int(ev.get("ts") or time.time())
+        with self._lock:
+            with self._engine.begin() as conn:
+                conn.execute(
+                    insert(self._maker_attempts).values(
+                        ts=now_s,
+                        symbol=str(ev.get("symbol", "")),
+                        side=str(ev.get("side", "")),
+                        limit_price=float(ev.get("price") or 0.0),
+                        qty=float(ev.get("qty") or 0.0),
+                        best_bid=ev.get("best_bid"),
+                        best_ask=ev.get("best_ask"),
+                        bid_size=ev.get("bid_size"),
+                        ask_size=ev.get("ask_size"),
+                        outcome=str(ev.get("outcome", "unknown")),
+                        filled_qty=float(ev.get("filled_qty") or 0.0),
+                        timeout_sec=float(ev.get("timeout_sec") or 0.0),
+                    )
+                )
+
+    def get_maker_attempts(self, limit: int = 5000) -> list[dict[str, Any]]:
+        with self._lock:
+            with self._engine.connect() as conn:
+                rows = conn.execute(
+                    select(self._maker_attempts)
+                    .order_by(self._maker_attempts.c.ts.asc())
+                    .limit(limit)
+                ).fetchall()
+        return [dict(r._mapping) for r in rows]
 
     def get_equity_history(
         self, mode: str, range_key: HistoryRange = "24h"
@@ -617,6 +668,7 @@ class Database:
             with self._engine.begin() as conn:
                 conn.execute(delete(self._equity))
                 conn.execute(delete(self._trades))
+                conn.execute(delete(self._maker_attempts))
             self._last_eq_ts.clear()
 
     def close(self) -> None:

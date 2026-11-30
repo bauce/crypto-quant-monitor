@@ -44,7 +44,9 @@ class MirrorSpec:
     lev: float = LIVE_LEV
     # cross
     sep_min: float = 0.0010
-    stop_pct: float = 0.006
+    sep_exit: float = 0.0025  # hysteresis to flip against an open position
+    stop_pct: float = 0.012
+    confirm_bars: int = 1  # mirror of the live 90s debounce (>=1 bar persistence)
     # breakout
     window: int = 24
     roc_lag: int = 10
@@ -55,7 +57,12 @@ class MirrorSpec:
 
 
 SPECS = [
-    MirrorSpec("ema-cross-btc", "BTC 金叉/死叉 (EMA7/25+MACD, 止损0.60%)", "BTC", "cross"),
+    MirrorSpec(
+        "ema-cross-btc",
+        "BTC 金叉/死叉 (EMA7/25+MACD, 事件制防抖: 止损1.2%/冷却/迟滞)",
+        "BTC",
+        "cross",
+    ),
     MirrorSpec(
         "breakout-sol", "SOL 秒级动量突破 (roc 0.30%, 移动止盈0.55%)", "SOL", "breakout",
         roc_min=0.0030, trail_pct=0.0055,
@@ -74,16 +81,23 @@ def _ema(s: pd.Series, span: int) -> pd.Series:
 def build_cross(
     df: pd.DataFrame, spec: MirrorSpec, intrabar: bool
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Mirror of `_eval_ema_cross`: flip on confirmed cross, fixed stop from entry."""
+    """Mirror of the anti-churn `_eval_ema_cross`: one trade per confirmed cross
+    event (streak must persist `confirm_bars`), flip needs `sep_exit` hysteresis,
+    stop-out blocks re-entry for `cooldown_bars` and never flips in the same tick."""
     closes = df["close"]
     n = len(df)
     e7 = _ema(closes, 7)
     e25 = _ema(closes, 25)
     macd = _ema(closes, 12) - _ema(closes, 26)
     hist = macd - _ema(macd, 9)
-    sep = (e7 - e25).abs() / closes
-    bull = ((e7 > e25) & (hist > 0) & (sep >= spec.sep_min)).to_numpy()
-    bear = ((e7 < e25) & (hist < 0) & (sep >= spec.sep_min)).to_numpy()
+    sep = ((e7 - e25).abs() / closes).to_numpy(dtype=float)
+    hv = hist.to_numpy(dtype=float)
+    up = (e7 > e25).to_numpy()
+    dn = (e7 < e25).to_numpy()
+    bull = up & (hv > 0) & (sep >= spec.sep_min)
+    bear = dn & (hv < 0) & (sep >= spec.sep_min)
+    # Flip hysteresis reuses the same up/down+hist state at the wider sep_exit
+    # gate (see `flip_side == state` in the loop below).
 
     cl = closes.to_numpy(dtype=float)
     lo = df["low"].to_numpy(dtype=float)
@@ -93,8 +107,15 @@ def build_cross(
     sl = np.full(n + 1, np.nan)
     ss = np.full(n + 1, np.nan)
     pos, entry = 0, 0.0
+    state, run, fired = 0, 0, False
+    blocked_until = -1
 
     for t in range(n):
+        raw_t = 1 if bull[t] else -1 if bear[t] else 0
+        if raw_t != state:
+            state, run, fired = raw_t, 1 if raw_t != 0 else 0, False
+        elif raw_t != 0:
+            run += 1
         if t >= WARMUP:
             stopped = (
                 pos > 0
@@ -105,23 +126,20 @@ def build_cross(
                 and np.isfinite(ss[t])
                 and (hi[t] >= ss[t] if intrabar else cl[t] >= ss[t])
             )
+            event = state != 0 and not fired and run > spec.confirm_bars
+            flip_side = -pos if sep[t] >= spec.sep_exit else 0
             if stopped:
-                # Exit happened during the bar; live re-decides immediately at ticks.
-                if bear[t]:
-                    pos, entry = -1, cl[t]
-                elif bull[t]:
-                    pos, entry = 1, cl[t]
+                pos, entry = 0, 0.0
+                blocked_until = t + spec.cooldown_bars
+            elif pos != 0 and flip_side == state:
+                if event and t >= blocked_until:
+                    pos, entry = state, cl[t]
+                    fired = True
                 else:
-                    pos, entry = 0, 0.0
-            elif pos > 0 and bear[t]:
-                pos, entry = -1, cl[t]
-            elif pos < 0 and bull[t]:
-                pos, entry = 1, cl[t]
-            elif pos == 0:
-                if bull[t]:
-                    pos, entry = 1, cl[t]
-                elif bear[t]:
-                    pos, entry = -1, cl[t]
+                    pos = 0
+            elif pos == 0 and event and t >= blocked_until:
+                pos, entry = state, cl[t]
+                fired = True
         w[t] = pos * spec.lev
         if pos > 0:
             sl[t + 1] = entry * (1.0 - spec.stop_pct)

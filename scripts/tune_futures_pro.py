@@ -25,6 +25,7 @@ import json
 from datetime import UTC, datetime
 from pathlib import Path
 
+import numpy as np
 import optuna
 import pandas as pd
 from audit_strategies import (
@@ -34,6 +35,7 @@ from audit_strategies import (
     _load_funding,
 )
 
+from quant.backtest.coarse_screen import CoarseCosts, FuturesProCoarseScreener
 from quant.backtest.futures_engine import (
     FuturesBacktestConfig,
     run_futures_portfolio_backtest,
@@ -59,29 +61,57 @@ BT_REAL_TAKER = FuturesBacktestConfig(
 )
 
 
-def _suggest(trial: optuna.Trial) -> tuple[FuturesProConfig, FuturesBacktestConfig]:
+# name, kind, low, high, step — shared by the Optuna suggester and the coarse
+# random sampler so the two layers never drift apart.
+_DIST: list[tuple[str, str, float, float, float]] = [
+    ("tsmom_min_score", "float", 0.0, 0.5, 0.0),
+    ("donchian_window", "int", 96, 672, 48),
+    ("atr_mult", "float", 2.5, 6.5, 0.0),
+    ("target_daily_vol", "float", 0.012, 0.045, 0.0),
+    ("max_gross_leverage", "float", 1.0, 3.5, 0.0),
+    ("max_single_weight", "float", 0.4, 1.5, 0.0),
+    ("rebalance_every", "int", 6, 72, 6),
+    ("turnover_buffer", "float", 0.0, 0.2, 0.0),
+    ("w_tsmom", "float", 0.0, 0.4, 0.0),
+    ("w_chandelier", "float", 0.0, 0.4, 0.0),
+    ("w_supertrend_6h", "float", 0.1, 0.5, 0.0),
+    ("w_supertrend_8h", "float", 0.1, 0.6, 0.0),
+    ("st_target_daily_vol", "float", 0.008, 0.035, 0.0),
+    ("stop_cooldown_bars", "int", 0, 96, 12),
+]
+
+
+def _cfg_from_params(
+    params: dict,
+) -> tuple[FuturesProConfig, FuturesBacktestConfig]:
     scfg = FuturesProConfig(
-        tsmom_min_score=trial.suggest_float("tsmom_min_score", 0.0, 0.5),
-        donchian_window=trial.suggest_int("donchian_window", 96, 672, step=48),
-        atr_mult=trial.suggest_float("atr_mult", 2.5, 6.5),
-        target_daily_vol=trial.suggest_float("target_daily_vol", 0.012, 0.045),
-        max_gross_leverage=trial.suggest_float("max_gross_leverage", 1.0, 3.5),
-        max_single_weight=trial.suggest_float("max_single_weight", 0.4, 1.5),
-        rebalance_every=trial.suggest_int("rebalance_every", 6, 72, step=6),
-        turnover_buffer=trial.suggest_float("turnover_buffer", 0.0, 0.2),
-        w_tsmom=trial.suggest_float("w_tsmom", 0.0, 0.4),
-        w_chandelier=trial.suggest_float("w_chandelier", 0.0, 0.4),
-        w_supertrend_6h=trial.suggest_float("w_supertrend_6h", 0.1, 0.5),
-        w_supertrend_8h=trial.suggest_float("w_supertrend_8h", 0.1, 0.6),
-        st_target_daily_vol=trial.suggest_float("st_target_daily_vol", 0.008, 0.035),
+        **{k: v for k, v in params.items() if k != "stop_cooldown_bars"}
     )
     bcfg = BT_REAL_TAKER.model_copy(
-        update={
-            "stop_cooldown_bars": trial.suggest_int(
-                "stop_cooldown_bars", 0, 96, step=12
-            )
-        }
+        update={"stop_cooldown_bars": int(params["stop_cooldown_bars"])}
     )
+    return scfg, bcfg
+
+
+def _sample_params(rng: np.random.Generator) -> dict:
+    out: dict = {}
+    for name, kind, lo, hi, step in _DIST:
+        if kind == "float":
+            out[name] = float(rng.uniform(lo, hi))
+        else:
+            n_steps = int((hi - lo) // step)
+            out[name] = int(lo) + int(rng.integers(0, n_steps + 1)) * int(step)
+    return out
+
+
+def _suggest(trial: optuna.Trial) -> tuple[FuturesProConfig, FuturesBacktestConfig]:
+    params: dict = {}
+    for name, kind, lo, hi, step in _DIST:
+        if kind == "float":
+            params[name] = trial.suggest_float(name, lo, hi)
+        else:
+            params[name] = trial.suggest_int(name, int(lo), int(hi), step=int(step))
+    scfg, bcfg = _cfg_from_params(params)
     trial.set_user_attr("strategy_cfg", scfg.model_dump(mode="json"))
     trial.set_user_attr("cooldown_bars", bcfg.stop_cooldown_bars)
     return scfg, bcfg
@@ -152,6 +182,14 @@ def main() -> None:
     ap.add_argument("--folds", type=int, default=5, choices=range(1, 6))
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--out", type=str, default="reports/tune_futures_pro.json")
+    ap.add_argument(
+        "--coarse",
+        type=int,
+        default=0,
+        help="Vectorized pre-screen candidates per fold (0 = off); Top-N seeded "
+        "into the strict Optuna study as trials.",
+    )
+    ap.add_argument("--coarse-top", type=int, default=8)
     args = ap.parse_args()
 
     optuna.logging.set_verbosity(optuna.logging.WARNING)
@@ -191,6 +229,32 @@ def main() -> None:
             sampler=optuna.samplers.TPESampler(seed=args.seed + f),
             pruner=optuna.pruners.MedianPruner(n_startup_trials=5),
         )
+        if args.coarse > 0:
+            t0 = pd.Timestamp.now()
+            screener = FuturesProCoarseScreener(
+                train_map,
+                CoarseCosts(
+                    taker_fee=BT_REAL_TAKER.taker_fee,
+                    slippage=BT_REAL_TAKER.slippage,
+                    execution_delay_bps=BT_REAL_TAKER.execution_delay_bps,
+                    funding_rate_8h=BT_REAL_TAKER.funding_rate_8h,
+                ),
+            )
+            rng = np.random.default_rng(args.seed + 100 * f)
+            scored = []
+            for _ in range(args.coarse):
+                p = _sample_params(rng)
+                scfg, _ = _cfg_from_params(p)
+                scored.append((screener.score_cfg(scfg).score, p))
+            scored.sort(key=lambda x: x[0], reverse=True)
+            for _s, p in scored[: args.coarse_top]:
+                study.enqueue_trial(p)
+            print(
+                f"  coarse: scanned {args.coarse} in "
+                f"{(pd.Timestamp.now() - t0).total_seconds():.1f}s, seeded "
+                f"top {min(args.coarse_top, len(scored))} strict trials "
+                f"(best coarse score {scored[0][0]:.2f})"
+            )
         study.optimize(objective, n_trials=args.trials)
         best = study.best_trial
         tuned_scfg = FuturesProConfig(**best.user_attrs["strategy_cfg"])

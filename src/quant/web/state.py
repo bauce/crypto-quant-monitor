@@ -473,6 +473,7 @@ class DashboardState:
         self._engine.leverage = self._leverage
         self._engine.set_exchange_io_lock(self._exchange_io_lock)
         self._engine.set_order_error_callback(self._on_order_error)
+        self._engine.set_maker_attempt_callback(self._record_maker_attempt)
         self._engine._on_trade_callback = self._on_engine_trade
 
         # Fallback prices & sparklines (used before first live fetch or in offline tests)
@@ -1042,6 +1043,13 @@ class DashboardState:
                 level="ALERT",
                 min_interval_sec=5.0,
             )
+
+    def _record_maker_attempt(self, ev: dict[str, object]) -> None:
+        """Queue-model training data: every post-only attempt, fill or not."""
+        try:
+            self._db.record_maker_attempt(ev)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _on_engine_trade(self, rec: LiveLogRecord) -> None:
         """Persist executed trades to the database and emit optional Webhook notification."""
