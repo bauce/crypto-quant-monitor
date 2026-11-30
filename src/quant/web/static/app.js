@@ -76,12 +76,16 @@ function fmtCoinQty(val, asset) {
   return `${formatted} <span class="unit">${asset}</span>`;
 }
 
+let equityChartPoints = [];
+
 function renderEquityChart(points) {
   const svg = document.getElementById("equity-chart");
   if (!points || points.length < 2) {
     svg.innerHTML = "";
+    equityChartPoints = [];
     return;
   }
+  equityChartPoints = points;
 
   const w = 640;
   const h = 220;
@@ -115,7 +119,77 @@ function renderEquityChart(points) {
     <path d="${linePath}" fill="none" stroke="${stroke}" stroke-width="2.2" />
     <text x="${padX + 4}" y="${padY + 12}" fill="#94a3b8" font-size="11">$${fmtUsd(maxV)}</text>
     <text x="${padX + 4}" y="${h - padY - 4}" fill="#94a3b8" font-size="11">$${fmtUsd(minV)}</text>
+    <line id="eq-crosshair" x1="0" y1="${padY}" x2="0" y2="${h - padY}" stroke="#64748b" stroke-width="1" stroke-dasharray="3 3" opacity="0" />
+    <circle id="eq-dot" r="4" fill="#e2e8f0" stroke="#0b0f17" stroke-width="1.5" opacity="0" />
+    <rect x="${padX}" y="${padY}" width="${w - padX * 2}" height="${h - padY * 2}" fill="transparent" onmousemove="equityChartHover(event)" onmouseleave="equityChartLeave()" />
   `;
+}
+
+window.equityChartHover = function (event) {
+  const svg = document.getElementById("equity-chart");
+  const pts = equityChartPoints;
+  if (!svg || !pts || pts.length < 2) return;
+  const rect = svg.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return;
+  const w = 640;
+  const h = 220;
+  const padX = 12;
+  const padY = 18;
+  const vx = ((event.clientX - rect.left) / rect.width) * w;
+  const n = pts.length;
+  let idx = Math.round(((vx - padX) / (w - padX * 2)) * (n - 1));
+  idx = Math.max(0, Math.min(n - 1, idx));
+  const p = pts[idx];
+  const vals = pts.map((pp) => pp.equity);
+  const minV = Math.min(...vals);
+  const maxV = Math.max(...vals);
+  const span = Math.max(maxV - minV, 1e-6);
+  const x = padX + (idx / (n - 1)) * (w - padX * 2);
+  const y = h - padY - ((p.equity - minV) / span) * (h - padY * 2);
+  const ch = document.getElementById("eq-crosshair");
+  const dot = document.getElementById("eq-dot");
+  if (ch) {
+    ch.setAttribute("x1", x);
+    ch.setAttribute("x2", x);
+    ch.setAttribute("opacity", "1");
+  }
+  if (dot) {
+    dot.setAttribute("cx", x);
+    dot.setAttribute("cy", y);
+    dot.setAttribute("opacity", "1");
+  }
+  showChartTooltip(event, p);
+};
+
+window.equityChartLeave = function () {
+  const ch = document.getElementById("eq-crosshair");
+  const dot = document.getElementById("eq-dot");
+  if (ch) ch.setAttribute("opacity", "0");
+  if (dot) dot.setAttribute("opacity", "0");
+  hideChartTooltip();
+};
+
+function showChartTooltip(event, p) {
+  const tip = document.getElementById("log-tooltip");
+  if (!tip) return;
+  tip.innerHTML = `
+    <div class="log-tooltip-row">
+      <span class="log-tooltip-key">时间</span>
+      <span class="mono">${escHtml(p.timestamp)}</span>
+    </div>
+    <div class="log-tooltip-row">
+      <span class="log-tooltip-key">净值</span>
+      <span class="mono">$${fmtUsd(p.equity)}</span>
+    </div>`;
+  tip.classList.remove("hidden");
+  tip.classList.remove("tooltip-pinned");
+  moveLogTooltip(event);
+}
+
+function hideChartTooltip() {
+  if (tooltipPinned) return;
+  const tip = document.getElementById("log-tooltip");
+  if (tip) tip.classList.add("hidden");
 }
 
 function renderSparkline(values, isUp) {
@@ -697,7 +771,10 @@ function showLogTooltip(event, idx, pin = false) {
            <span class="log-tooltip-key">本笔平仓净盈亏</span>
            <span class="mono ${l.realized_pnl >= 0 ? "up" : "down"}">${fmtSigned(l.realized_pnl)} USDT</span>
          </div>`
-      : "";
+      : `<div class="log-tooltip-row">
+           <span class="log-tooltip-key">本笔盈亏</span>
+           <span class="mono muted-zero">开仓（未平仓）</span>
+         </div>`;
 
   tip.innerHTML = `
     <div class="log-tooltip-title">

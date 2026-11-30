@@ -347,6 +347,20 @@ class LiveStrategyEngine:
                 ),
             ),
             RuntimeStrategy(
+                id="fusion-pro",
+                name="🧬 Fusion V1 多因子自适应融合",
+                strategy_type="Fusion V1",
+                tier="aggressive",
+                symbol="18大主流永续",
+                status="paused",
+                allocated_capital=0.0,
+                allocation_pct=0.0,
+                signal_summary=(
+                    "趋势+均值回归+Kalman预测+主力确认 · 动态调权 · 默认0%资金待回测验证 · "
+                    "正在同步权重矩阵..."
+                ),
+            ),
+            RuntimeStrategy(
                 id="leader-rotation",
                 name="全市场强势龙头轮动",
                 strategy_type="Leader Rotation",
@@ -733,6 +747,7 @@ class LiveStrategyEngine:
         changes_24h: dict[str, float],
         funding_rates_pct: dict[str, float] | None = None,
         futures_pro_targets: dict[str, float] | None = None,
+        fusion_targets: dict[str, float] | None = None,
         whale_signals: dict[str, WhaleSignal] | None = None,
         exchange: ccxt.Exchange | None = None,
         is_sandbox: bool = False,
@@ -757,7 +772,13 @@ class LiveStrategyEngine:
                 s.last_updated = _now_hms()
                 if s.id == "futures-pro-v4":
                     self._eval_futures_pro(
-                        s, prices, futures_pro_targets or {}, exchange, can_send_testnet_order
+                        s, prices, futures_pro_targets or {}, exchange, can_send_testnet_order,
+                        label="V5稳健档",
+                    )
+                elif s.id == "fusion-pro":
+                    self._eval_futures_pro(
+                        s, prices, fusion_targets or {}, exchange, can_send_testnet_order,
+                        label="Fusion V1",
                     )
                 elif s.id == "whale-flow-pro":
                     self._eval_whale_flow(
@@ -905,13 +926,11 @@ class LiveStrategyEngine:
         targets: dict[str, float],
         exchange: ccxt.Exchange | None,
         send_order: bool,
+        label: str = "V5稳健档",
     ) -> None:
-        """Execute verified FuturesPro V5 multi-coin target weights with Maker Post-Only."""
+        """Execute multi-coin target weights (FuturesPro V5 / Fusion V1) with Maker Post-Only."""
         if not targets:
-            s.signal_summary = (
-                "FuturesPro V5 稳健档(上限1.75x · 18币真实损耗回测 +153.5% / MaxDD 35.4%) · "
-                "正在同步 1h/6h/8h 永续矩阵..."
-            )
+            s.signal_summary = f"{label}(正在同步 1h/6h/8h 永续矩阵...)"
             return
 
         long_items = sorted(
@@ -940,7 +959,7 @@ class LiveStrategyEngine:
         mode_tag = "PostOnly优先" if self.use_maker_orders else "市价Taker"
         halt_prefix = "[⛔风控熔断停开新仓] " if self.risk_halted else ""
         s.signal_summary = (
-            f"{halt_prefix}V5稳健档({mode_tag} · 目标杠杆 {gross:.2f}x/1.75x) | "
+            f"{halt_prefix}{label}({mode_tag} · 目标杠杆 {gross:.2f}x) | "
             f"多: {long_str} | 空: {short_str}"
         )
 

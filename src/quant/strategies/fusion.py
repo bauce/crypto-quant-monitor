@@ -28,6 +28,7 @@ from quant.backtest.futures_engine import (
 )
 from quant.strategies.denoise import kalman_filter
 from quant.strategies.futures_alphas import _aligned_panel, _causal_vol
+from quant.strategies.regime import RegimeConfig, detect_regime
 
 
 class FusionConfig(BaseModel):
@@ -62,6 +63,13 @@ class FusionConfig(BaseModel):
     # --- dynamic weighting -------------------------------------------------
     use_dynamic_weights: bool = Field(default=True)
     perf_window: int = Field(default=336, ge=24)
+
+    # --- macro regime filter ----------------------------------------------
+    use_regime_filter: bool = Field(default=True)
+    regime: RegimeConfig = Field(default_factory=RegimeConfig)
+    regime_leverage_floor: float = Field(
+        default=0.4, ge=0.0, le=1.0, description="Min leverage multiplier in risk-off."
+    )
 
     # --- sizing / rebalancing ---------------------------------------------
     target_daily_vol: float = Field(default=0.02, gt=0.005, le=0.15)
@@ -209,6 +217,15 @@ def generate_fusion_weights(
         gross > cfg.max_gross_leverage, cfg.max_gross_leverage / np.maximum(gross, 1e-12), 1.0
     )
     raw_w = raw_w.mul(cap, axis=0)
+
+    # Macro regime overlay: scale down gross leverage in risk-off (crisis/bear).
+    if cfg.use_regime_filter:
+        regime = detect_regime(closes, cfg.regime)
+        risk_off = (-regime).clip(lower=0.0)
+        lev_mult = (
+            1.0 - (1.0 - cfg.regime_leverage_floor) * risk_off
+        ).clip(lower=cfg.regime_leverage_floor, upper=1.0)
+        raw_w = raw_w.mul(lev_mult, axis=0)
 
     warmup = max(
         cfg.mom_span,

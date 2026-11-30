@@ -18,6 +18,7 @@ import ccxt
 import pandas as pd
 from pydantic import BaseModel, Field
 
+from quant.strategies.fusion import FusionConfig, generate_fusion_weights
 from quant.strategies.futures_pro import FuturesProConfig, generate_futures_pro_weights
 from quant.web.database import (
     Database,
@@ -379,6 +380,8 @@ class DashboardState:
         self._futures_pro_targets: dict[str, float] = {}
         self._last_futures_pro_ts: float = 0.0
         self._futures_pro_fetching: bool = False
+        self._fusion_targets: dict[str, float] = {}
+        self._fusion_cfg = FusionConfig()
         self._futures_pro_cfg = FuturesProConfig()
         self._whale_signals: dict[str, WhaleSignal] = {}
         self._last_whale_ts: float = 0.0
@@ -1381,8 +1384,18 @@ class DashboardState:
                         f"{coin}/USDT": round(float(val), 4)
                         for coin, val in last_row.items()
                     }
+                    try:
+                        fusion_df = generate_fusion_weights(ohlcv_1h, self._fusion_cfg)
+                        fusion_row = fusion_df.iloc[-1]
+                        fusion_targets = {
+                            f"{coin}/USDT": round(float(val), 4)
+                            for coin, val in fusion_row.items()
+                        }
+                    except Exception:  # noqa: BLE001
+                        fusion_targets = {}
                     with self._lock:
                         self._futures_pro_targets = targets
+                        self._fusion_targets = fusion_targets
                 self._last_futures_pro_ts = time.monotonic()
             except Exception:  # noqa: BLE001
                 with self._futures_exchange_lock:
@@ -2260,6 +2273,7 @@ class DashboardState:
                     self._changes_24h,
                     funding_rates_pct=self._funding_rates_pct,
                     futures_pro_targets=dict(self._futures_pro_targets),
+                    fusion_targets=dict(self._fusion_targets),
                     whale_signals=dict(self._whale_signals),
                     exchange=exchange,
                     is_sandbox=self._sandbox,
@@ -2333,6 +2347,7 @@ class DashboardState:
                 self._changes_24h,
                 funding_rates_pct=self._funding_rates_pct,
                 futures_pro_targets=dict(self._futures_pro_targets),
+                fusion_targets=dict(self._fusion_targets),
                 whale_signals=dict(self._whale_signals),
                 exchange=None,
                 is_sandbox=False,

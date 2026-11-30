@@ -56,7 +56,7 @@ def test_snapshot_returns_demo_pnl_markets_and_strategies() -> None:
     assert "strategy_pnl" in data["pnl"]
     assert len(data["equity_curve"]) >= 40
     assert len(data["markets"]) == len(DEFAULT_SYMBOLS)
-    assert len(data["strategies"]) == 10
+    assert len(data["strategies"]) == 11
     assert isinstance(data["logs"], list)
 
 
@@ -362,7 +362,7 @@ def test_futures_mode_fetches_positions_and_reports_leverage() -> None:
 
 def test_default_initialization_starts_all_strategies_paused() -> None:
     state = _demo_state()
-    assert len(state._engine.strategies) == 10
+    assert len(state._engine.strategies) == 11
     assert all(s.status == "paused" for s in state._engine.strategies)
     assert state._engine.total_strategy_pnl == 0.0
     assert state._engine.logs == []
@@ -471,6 +471,25 @@ def test_futures_pro_live_engine_rebalances_and_closes_multi_coin_legs() -> None
     assert updated.status == "paused"
     assert len(updated.pro_legs) == 0
     assert updated.realized_pnl > 0.0
+
+
+def test_fusion_pro_live_engine_executes_target_weights() -> None:
+    state = _demo_state()
+    prices = {sym: 100.0 for sym in DEFAULT_SYMBOLS}
+    chgs = {sym: 0.0 for sym in DEFAULT_SYMBOLS}
+    for s in state._engine.strategies:
+        if s.id == "fusion-pro":
+            s.status = "running"
+            s.allocated_capital = 5000.0
+        else:
+            s.status = "paused"
+
+    state._engine.on_market_tick(
+        prices, chgs, fusion_targets={"BTC/USDT": 0.4, "ARB/USDT": -0.3}
+    )
+    fusion = next(s for s in state._engine.strategies if s.id == "fusion-pro")
+    assert set(fusion.pro_legs.keys()) == {"BTC/USDT", "ARB/USDT"}
+    assert fusion.trades_count == 2
 
 
 def test_runtime_state_persists_and_recovers_across_restart(tmp_path: Path) -> None:

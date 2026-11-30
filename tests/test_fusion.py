@@ -81,3 +81,41 @@ def test_kalman_filter_is_causal_and_smooths() -> None:
     assert smooth_err < raw_err
     # Velocity tracks the positive slope.
     assert float(np.mean(vel[50:])) > 0.0
+
+
+def test_regime_detects_risk_on_and_risk_off() -> None:
+    from quant.strategies.regime import RegimeConfig, detect_regime
+
+    idx = pd.date_range("2026-01-01", periods=900, freq="1h", tz="UTC")
+    up = 100.0 * np.exp(np.cumsum(np.full(900, 0.0008)))
+    score_up = detect_regime(pd.DataFrame({"BTC": up}, index=idx), RegimeConfig())
+    assert float(score_up.iloc[-1]) > 0.0
+
+    dn = 100.0 * np.exp(np.cumsum(np.full(900, -0.0008)))
+    score_dn = detect_regime(pd.DataFrame({"BTC": dn}, index=idx), RegimeConfig())
+    assert float(score_dn.iloc[-1]) < 0.0
+
+
+def test_fusion_regime_filter_reduces_gross_in_bear() -> None:
+    rng = np.random.default_rng(5)
+    idx = pd.date_range("2026-01-01", periods=900, freq="1h", tz="UTC")
+    universe: dict[str, pd.DataFrame] = {}
+    for sym in ["BTC", "ETH", "SOL", "BNB"]:
+        rets = rng.normal(-0.0006, 0.008, size=900)  # bearish drift -> risk-off
+        close = 100.0 * np.exp(np.cumsum(rets))
+        open_p = np.concatenate([[close[0]], close[:-1]])
+        universe[sym] = pd.DataFrame(
+            {
+                "open": open_p,
+                "high": np.maximum(open_p, close) * 1.004,
+                "low": np.minimum(open_p, close) * 0.996,
+                "close": close,
+                "volume": rng.lognormal(0.0, 0.5, size=900) * 1000.0,
+            },
+            index=idx,
+        )
+    w_on = generate_fusion_weights(universe, _fast_cfg(use_regime_filter=True))
+    w_off = generate_fusion_weights(universe, _fast_cfg(use_regime_filter=False))
+    gross_on = float(w_on.abs().sum(axis=1).iloc[-1])
+    gross_off = float(w_off.abs().sum(axis=1).iloc[-1])
+    assert gross_on < gross_off
