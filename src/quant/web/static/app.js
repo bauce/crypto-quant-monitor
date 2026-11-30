@@ -389,19 +389,23 @@ function renderSnapshot(data) {
     posPanel.classList.add("hidden");
   }
 
-  // Open Orders panel (shown automatically whenever exchange has open orders)
   const ordPanel = document.getElementById("open-orders-panel");
   const ordBody = document.getElementById("open-orders-body");
   const openOrders = data.open_orders || [];
-  if (openOrders.length > 0) {
+  const exchangeLive = conn && conn.mode === "live" && conn.connected;
+  if (openOrders.length > 0 || exchangeLive) {
     ordPanel.classList.remove("hidden");
     document.getElementById("open-orders-meta").textContent =
-      `共 ${openOrders.length} 笔交易所未成交挂单（重启自动找回）`;
-    ordBody.innerHTML = openOrders
-      .map((o) => {
-        const coin = String(o.symbol).split("/")[0];
-        const isBuy = o.side === "BUY";
-        return `
+      openOrders.length > 0
+        ? `共 ${openOrders.length} 笔交易所未成交挂单（重启自动找回）`
+        : "交易所当前无未成交挂单";
+    ordBody.innerHTML =
+      openOrders.length > 0
+        ? openOrders
+            .map((o) => {
+              const coin = String(o.symbol).split("/")[0];
+              const isBuy = o.side === "BUY";
+              return `
         <tr>
           <td class="mono card-accent" data-label="时间">${fmtLocalTime(o.timestamp_ms, o.timestamp)}</td>
           <td class="card-primary" data-label="标的"><strong>${o.symbol}</strong></td>
@@ -411,8 +415,9 @@ function renderSnapshot(data) {
           <td class="num" data-label="状态"><span class="tag">${o.status}</span></td>
           <td class="num card-span2" data-label="操作"><button class="btn btn-outline btn-sm" onclick="cancelOrder('${o.order_id}', '${o.symbol}')">撤单</button></td>
         </tr>`;
-      })
-      .join("");
+            })
+            .join("")
+        : `<tr><td colspan="7" class="meta-text">暂无挂单 · 可点击右上角「🧹 检测孤儿条件单」扫描账户残留的条件单</td></tr>`;
   } else {
     ordPanel.classList.add("hidden");
   }
