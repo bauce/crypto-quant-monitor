@@ -1045,17 +1045,22 @@ class DashboardState:
             return {"ok": False, "detail": err, "url": url}
 
         migrated_rows = 0
-        if req.migrate and url != self._database_url:
-            target = Database(url)
+        if url != self._database_url:
+            old_db = self._db
             try:
-                migrated_rows = target.import_all(self._db.export_all())
+                new_db = Database(url)
+                if req.migrate:
+                    migrated_rows = new_db.import_all(old_db.export_all())
+                # Live switch: take effect immediately, no restart required.
+                self._db = new_db
+                self._database_url = url
+                self._save_runtime_state()
+                old_db.close()
             except Exception as exc:  # noqa: BLE001
-                return {"ok": False, "detail": f"迁移失败: {exc}", "url": url}
-            finally:
-                target.close()
+                return {"ok": False, "detail": f"切换失败: {exc}", "url": url}
 
         save_database_config(Path(os.environ.get("QUANT_STATE_DIR", ".")), url)
-        return {"ok": True, "url": url, "requires_restart": True, "migrated_rows": migrated_rows}
+        return {"ok": True, "url": url, "requires_restart": False, "migrated_rows": migrated_rows}
 
 
     def update_risk_config(self, cfg: RiskConfig) -> RiskStatus:

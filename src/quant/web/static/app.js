@@ -1208,7 +1208,7 @@ if (dbForm) {
       const data = await saveDatabaseConfig();
       if (data.ok) {
         const rows = data.migrated_rows > 0 ? `，已迁移 ${data.migrated_rows} 行数据` : "";
-        fb.textContent = `✅ 连接成功，已保存 ${data.url}${rows}（重启服务后生效）`;
+        fb.textContent = `✅ 连接成功，已保存并立即生效 ${data.url}${rows}`;
         fb.style.color = "#10b981";
         document.getElementById("db-current-url").textContent = data.url;
       } else {
@@ -1227,51 +1227,16 @@ window.switchSettingsTab = switchSettingsTab;
 const restartBtn = document.getElementById("btn-restart-server");
 if (restartBtn) {
   restartBtn.addEventListener("click", async () => {
-    const fb = document.getElementById("db-feedback");
-    restartBtn.disabled = true;
-    restartBtn.textContent = "保存中...";
-
-    // 1. Automatically test-and-save the current database config first.
-    let saveData;
-    try {
-      saveData = await saveDatabaseConfig();
-    } catch (err) {
-      if (fb) {
-        fb.textContent = "❌ 保存数据库配置失败（请检查后端是否在线）";
-        fb.style.color = "#f43f5e";
-      }
-      restartBtn.disabled = false;
-      restartBtn.textContent = "重启后端服务";
-      return;
-    }
-    if (!saveData.ok) {
-      if (fb) {
-        fb.textContent = `❌ 数据库配置无效，未重启: ${saveData.detail}`;
-        fb.style.color = "#f43f5e";
-      }
-      restartBtn.disabled = false;
-      restartBtn.textContent = "重启后端服务";
-      return;
-    }
-
-    // 2. Prompt before restarting.
-    const migrated = saveData.migrated_rows > 0 ? `\n已迁移 ${saveData.migrated_rows} 行数据` : "";
     if (
       !confirm(
-        `数据库配置已保存：${saveData.url}${migrated}\n\n确认重启后端服务使新配置生效？` +
+        "重启后端进程？数据库配置已即时生效，重启主要用于清理进程/应用其他改动。" +
           "重启期间约 2 秒断线，策略状态与持仓会自动恢复。"
       )
     ) {
-      if (fb) {
-        fb.textContent = "✅ 数据库配置已保存（未重启，稍后可直接点击「重启后端服务」）";
-        fb.style.color = "#10b981";
-      }
-      restartBtn.disabled = false;
-      restartBtn.textContent = "重启后端服务";
       return;
     }
-
-    // 3. Restart.
+    const fb = document.getElementById("db-feedback");
+    restartBtn.disabled = true;
     restartBtn.textContent = "重启中...";
     try {
       await fetch("/api/system/restart", { method: "POST" });

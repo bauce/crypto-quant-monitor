@@ -226,10 +226,10 @@
               </label>
               <div class="btn-group">
                 <button type="submit" class="btn btn-primary btn-sm">测试并保存</button>
-                <button type="button" id="btn-restart-server" class="btn btn-outline btn-sm" title="自动保存当前数据库配置并重启后端，使新配置生效">重启后端服务</button>
+                <button type="button" id="btn-restart-server" class="btn btn-outline btn-sm" title="重启后端进程（数据库配置已即时生效，无需重启）">重启后端服务</button>
               </div>
             </div>
-            <span class="meta-text" style="color:#94a3b8;">「重启后端服务」会自动保存配置 → 弹确认 → 重启生效</span>
+            <span class="meta-text" style="color:#94a3b8;">「测试并保存」即时生效（无需重启）；「重启后端服务」仅在需要清理进程时使用</span>
           </div>
         </form>
         <div id="db-feedback" class="meta-text" style="margin-top:8px;"></div>
@@ -483,6 +483,6 @@
   </nav>
 
   <div id="log-tooltip" class="log-tooltip hidden"></div>
-  <script src="/static/app.js?v=20"></script>
+  <script src="/static/app.js?v=21"></script>
 </body>
 </html>

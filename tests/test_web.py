@@ -292,11 +292,14 @@ def test_cross_database_migration_copies_data(
     body = r.json()
     assert body["ok"] is True
     assert body["migrated_rows"] == 4  # 1 setting + 1 runtime + 1 equity + 1 trade
+    assert body["requires_restart"] is False  # live switch, no restart needed
 
     target = Database(f"sqlite:///{dst}")
     try:
         assert target.get_setting("api_credentials")["api_key"] == "K"
-        assert target.load_runtime_state()["strategies"][0]["id"] == "x"
+        # runtime_state is refreshed to the current in-memory engine state after switch
+        rt = target.load_runtime_state()
+        assert isinstance(rt, dict) and "strategies" in rt
         assert len(target.get_equity_history("demo", "7d")) == 1
         assert target.get_strategy_analytics(30)[0].trades_count == 1
     finally:
