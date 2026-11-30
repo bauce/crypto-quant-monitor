@@ -23,45 +23,136 @@ from quant.backtest.futures_engine import (
 
 
 class FuturesProConfig(BaseModel):
-    slow_horizons: tuple[int, ...] = (168, 336, 504)
-    fast_confirm_span: int = Field(default=36, ge=4)
-    mid_confirm_span: int = Field(default=144, ge=12)
-    donchian_window: int = Field(default=336, ge=24)
-    atr_window: int = Field(default=48, ge=10)
-    atr_mult: float = Field(default=5.5, gt=1.0)
-    vol_span: int = Field(default=96, ge=12)
-    target_daily_vol: float = Field(default=0.022, gt=0.005, le=0.15)
-    max_gross_leverage: float = Field(default=1.75, gt=0.5, le=12.0)
-    max_single_weight: float = Field(default=0.60, gt=0.1, le=3.0)
-    rebalance_every: int = Field(default=24, ge=1)
-    turnover_buffer: float = Field(default=0.06, ge=0.0)
-    w_tsmom: float = Field(default=0.15, ge=0.0, le=1.0)
-    w_chandelier: float = Field(default=0.15, ge=0.0, le=1.0)
-    w_supertrend_6h: float = Field(default=0.30, ge=0.0, le=1.0)
-    w_supertrend_8h: float = Field(default=0.40, ge=0.0, le=1.0)
-    st_atr_window: int = Field(default=14, ge=4)
-    st_6h_mult: float = Field(default=5.0, gt=1.0)
-    st_8h_mult: float = Field(default=4.5, gt=1.0)
-    st_target_daily_vol: float = Field(default=0.016, gt=0.005, le=0.15)
-    use_btc_regime_filter: bool = Field(default=True)
-    btc_fast_span: int = Field(default=72, ge=6)
-    btc_slow_span: int = Field(default=288, ge=24)
-    use_dd_throttle: bool = Field(default=False)
-    bars_per_day: int = Field(default=24, gt=0)
+    """Tunable parameters for FuturesPro V5.
+
+    The defaults below are the "robust" production tier. Return-sensitivity is
+    concentrated in a handful of knobs: the engine blend weights
+    (`w_tsmom` / `w_chandelier` / `w_supertrend_*`), the Chandelier `atr_mult`,
+    and the Supertrend multipliers (`st_6h_mult` / `st_8h_mult`). Before changing
+    any of these, re-run the 5-fold walk-forward plus a +/-20%/-50% sensitivity
+    sweep: a Sharpe that spikes sharply around a single value is a strong
+    overfitting signal, so prefer a value inside a flat plateau.
+    """
+
+    # --- Aligned multi-horizon TSMOM --------------------------------------
+    slow_horizons: tuple[int, ...] = Field(
+        default=(168, 336, 504), description="Slow momentum lookbacks in bars (7d/14d/21d)."
+    )
+    fast_confirm_span: int = Field(default=36, ge=4, description="Fast EMA span.")
+    mid_confirm_span: int = Field(default=144, ge=12, description="Mid EMA span.")
+    tsmom_tanh_scale: float = Field(
+        default=0.9, gt=0.0, description="Tanh saturation on momentum z."
+    )
+    tsmom_min_score: float = Field(
+        default=0.15, ge=0.0, le=1.0, description="Min |slow score| to keep a TSMOM position."
+    )
+
+    # --- 14-Day Chandelier Donchian breakout ------------------------------
+    donchian_window: int = Field(default=336, ge=24, description="Donchian channel lookback (14d).")
+    atr_window: int = Field(default=48, ge=10, description="ATR window for the Chandelier stop.")
+    atr_mult: float = Field(
+        default=5.5,
+        gt=1.0,
+        description="Chandelier stop width in ATRs. 5.5 is wide; 3-4 cuts DD at higher turnover.",
+    )
+
+    # --- Shared vol sizing / leverage / rebalancing -----------------------
+    vol_span: int = Field(default=96, ge=12, description="EWMA vol span for inv-vol sizing.")
+    target_daily_vol: float = Field(
+        default=0.022, gt=0.005, le=0.15, description="Daily vol target for TSMOM/Chandelier."
+    )
+    max_gross_leverage: float = Field(
+        default=1.75, gt=0.5, le=12.0, description="Gross leverage cap."
+    )
+    max_single_weight: float = Field(default=0.60, gt=0.1, le=3.0, description="Per-coin cap.")
+    rebalance_every: int = Field(default=24, ge=1, description="Rebalance cadence in bars.")
+    turnover_buffer: float = Field(
+        default=0.06, ge=0.0, description="Hysteresis band (anti-churn)."
+    )
+    vol_brake_threshold: float = Field(
+        default=1.5, gt=1.0, description="Vol ratio above which the panic brake scales down."
+    )
+    corr_anchor_coins: int = Field(
+        default=8, ge=1, description="Coin count anchoring the normalizer."
+    )
+    corr_rho: float = Field(
+        default=0.65, ge=0.0, lt=1.0, description="Assumed average pairwise correlation."
+    )
+
+    # --- Engine blend weights --------------------------------------------
+    w_tsmom: float = Field(default=0.15, ge=0.0, le=1.0, description="Weight of TSMOM sleeve.")
+    w_chandelier: float = Field(
+        default=0.15, ge=0.0, le=1.0, description="Chandelier sleeve weight."
+    )
+    w_supertrend_6h: float = Field(
+        default=0.30, ge=0.0, le=1.0, description="6h Supertrend weight."
+    )
+    w_supertrend_8h: float = Field(
+        default=0.40, ge=0.0, le=1.0, description="8h Supertrend weight."
+    )
+
+    # --- Supertrend sleeves ----------------------------------------------
+    st_atr_window: int = Field(default=14, ge=4, description="Supertrend ATR window.")
+    st_6h_mult: float = Field(default=5.0, gt=1.0, description="6h Supertrend band multiplier.")
+    st_8h_mult: float = Field(default=4.5, gt=1.0, description="8h Supertrend band multiplier.")
+    st_target_daily_vol: float = Field(
+        default=0.016, gt=0.005, le=0.15, description="Daily vol target for Supertrend sleeves."
+    )
+    st_vol_brake_threshold: float = Field(
+        default=1.4, gt=1.0, description="Vol brake threshold for Supertrend sleeves."
+    )
+    st_rebalance_buffer: float = Field(
+        default=0.08, ge=0.0, description="Weight-change threshold to rebalance a sleeve."
+    )
+    st_warmup_bars: int = Field(default=300, ge=24, description="Supertrend warmup bars.")
+    st_max_buckets: int = Field(
+        default=96,
+        ge=24,
+        description="Max multi-hour buckets fed to the Supertrend loop (bounds history).",
+    )
+
+    # --- BTC macro regime filter -----------------------------------------
+    use_btc_regime_filter: bool = Field(
+        default=True, description="Attenuate (not zero) weights opposing the BTC macro trend."
+    )
+    btc_fast_span: int = Field(default=72, ge=6, description="BTC trend fast EMA span.")
+    btc_slow_span: int = Field(default=288, ge=24, description="BTC trend slow EMA span.")
+    btc_filter_decay: float = Field(
+        default=0.5,
+        ge=0.0,
+        le=1.0,
+        description="Max attenuation of opposing weights (1.0 = hard zero).",
+    )
+    btc_strength_scale: float = Field(
+        default=0.02, gt=0.0, description="Relative gap at which the filter is full strength."
+    )
+
+    use_dd_throttle: bool = Field(default=False, description="Optional causal equity DD throttle.")
+    bars_per_day: int = Field(default=24, gt=0, description="Bars per day for annualization.")
 
 
-def _portfolio_corr_factor(n_coins: int) -> float:
-    """Portfolio variance normalizer anchored at 8 coins."""
+def _portfolio_corr_factor(n_coins: int, cfg: FuturesProConfig) -> float:
+    """Portfolio variance normalizer anchored at `corr_anchor_coins` coins."""
     n = max(1, n_coins)
-    return float(np.sqrt(max(1.0, n / 8.0) * (1.0 + 0.65 * (n - 1))))
+    return float(
+        np.sqrt(max(1.0, n / cfg.corr_anchor_coins) * (1.0 + cfg.corr_rho * (n - 1)))
+    )
 
 
-def _btc_regime_direction(closes: pd.DataFrame, cfg: FuturesProConfig) -> pd.Series:
-    """Compute causal macro trend direction (+1/-1/0) using BTC or universe average."""
+def _btc_regime(closes: pd.DataFrame, cfg: FuturesProConfig) -> tuple[pd.Series, pd.Series]:
+    """Return (direction, strength) of the BTC macro trend, strictly causal.
+
+    ``direction`` is sign(fast - slow); ``strength`` is the |fast - slow| / slow
+    relative gap normalized to [0, 1] by ``btc_strength_scale``. ``strength == 0``
+    means no trend (filter inert); ``strength == 1`` applies the full decay.
+    """
     btc_c = closes["BTC"] if "BTC" in closes.columns else closes.mean(axis=1)
     fast = btc_c.ewm(span=cfg.btc_fast_span, adjust=False).mean()
     slow = btc_c.ewm(span=cfg.btc_slow_span, adjust=False).mean()
-    return np.sign(fast - slow)
+    direction = np.sign(fast - slow)
+    rel_gap = (fast - slow) / slow.replace(0.0, np.nan).abs()
+    strength = (rel_gap.abs() / cfg.btc_strength_scale).clip(lower=0.0, upper=1.0).fillna(0.0)
+    return direction, strength
 
 
 def _apply_btc_regime_filter(
@@ -69,12 +160,21 @@ def _apply_btc_regime_filter(
     closes: pd.DataFrame,
     cfg: FuturesProConfig,
 ) -> pd.DataFrame:
-    """Zero out directional weights that oppose the BTC macro trend."""
-    btc_dir = _btc_regime_direction(closes, cfg)
+    """Attenuate weights that oppose the BTC macro trend, scaled by trend strength.
+
+    Weights opposing a weak trend are barely touched; weights opposing a strong
+    trend are scaled by ``1 - btc_filter_decay * strength``. This replaces the old
+    hard zero-out, which over-punished valid counter-trend positions in range-bound
+    regimes. With ``btc_filter_decay = 1.0`` the behaviour reduces to the old rule.
+    """
+    if not cfg.use_btc_regime_filter or cfg.btc_filter_decay <= 0.0:
+        return weights.copy()
+    btc_dir, btc_strength = _btc_regime(closes, cfg)
     out = weights.copy()
     for col in out.columns:
         oppose = (np.sign(out[col]) * btc_dir) < 0
-        out[col] = np.where(oppose, 0.0, out[col])
+        scale = (1.0 - cfg.btc_filter_decay * btc_strength).clip(lower=0.0, upper=1.0)
+        out[col] = out[col].mul(scale.where(oppose, 1.0))
     return out
 
 
@@ -90,17 +190,17 @@ def _aligned_tsmom_weights(
     slow_score = pd.DataFrame(0.0, index=closes.index, columns=closes.columns)
     for h in cfg.slow_horizons:
         mom_z = closes.pct_change(h) / (bar_vol * np.sqrt(float(h)))
-        slow_score += np.tanh(mom_z * 0.9) / len(cfg.slow_horizons)
+        slow_score += np.tanh(mom_z * cfg.tsmom_tanh_scale) / len(cfg.slow_horizons)
 
     ema_fast = closes.ewm(span=cfg.fast_confirm_span, adjust=False).mean()
     ema_mid = closes.ewm(span=cfg.mid_confirm_span, adjust=False).mean()
     fast_dir = np.sign(ema_fast - ema_mid)
 
-    disagree = (np.sign(slow_score) != fast_dir) | (slow_score.abs() < 0.15)
+    disagree = (np.sign(slow_score) != fast_dir) | (slow_score.abs() < cfg.tsmom_min_score)
     sig = slow_score.where(~disagree, 0.0)
 
     n_coins = max(1, closes.shape[1])
-    corr_factor = _portfolio_corr_factor(n_coins)
+    corr_factor = _portfolio_corr_factor(n_coins, cfg)
     per_coin_tvol = cfg.target_daily_vol / max(1.0, corr_factor)
     raw_w = (sig * (per_coin_tvol / daily_vol)).fillna(0.0)
 
@@ -112,7 +212,9 @@ def _aligned_tsmom_weights(
         .clip(lower=0.01)
     )
     vol_ratio = (mkt_vol / med_vol).clip(lower=1.0)
-    brake = np.where(vol_ratio > 1.5, 1.5 / vol_ratio, 1.0)
+    brake = np.where(
+        vol_ratio > cfg.vol_brake_threshold, cfg.vol_brake_threshold / vol_ratio, 1.0
+    )
     raw_w = raw_w.mul(brake, axis=0)
 
     raw_w = raw_w.clip(lower=-cfg.max_single_weight, upper=cfg.max_single_weight)
@@ -179,7 +281,7 @@ def _chandelier_donchian_weights(
     ext = np.zeros(n_cols, dtype=float)
     held_w = np.zeros(n_cols, dtype=float)
 
-    corr_factor = _portfolio_corr_factor(n_cols)
+    corr_factor = _portfolio_corr_factor(n_cols, cfg)
     per_coin_tvol = cfg.target_daily_vol / max(1.0, corr_factor)
     warmup = max(cfg.donchian_window, cfg.atr_window, cfg.vol_span) + 1
 
@@ -241,10 +343,10 @@ def _supertrend_tf_weights(
         .clip(lower=0.01)
     )
     vr = (mkt_v / med_v).clip(lower=1.0)
-    brake = np.where(vr > 1.4, 1.4 / vr, 1.0)
+    brake = np.where(vr > cfg.st_vol_brake_threshold, cfg.st_vol_brake_threshold / vr, 1.0)
 
     w_1h = pd.DataFrame(0.0, index=cl_df.index, columns=cl_df.columns)
-    corr_f = _portfolio_corr_factor(cl_df.shape[1])
+    corr_f = _portfolio_corr_factor(cl_df.shape[1], cfg)
     per_tvol = cfg.st_target_daily_vol / max(1.0, corr_f)
     epoch = pd.Timestamp("1970-01-01", tz=cl_df.index.tz)
 
@@ -263,6 +365,11 @@ def _supertrend_tf_weights(
             }
         )
         agg = agg[agg["cnt"] == hours].set_index("end_ts")
+        # Bound the stateful Supertrend recursion to the most recent buckets so the
+        # signal does not silently depend on arbitrarily old history (which also
+        # keeps live (tail(2000)) and full-history backtests consistent).
+        if len(agg) > cfg.st_max_buckets:
+            agg = agg.iloc[-cfg.st_max_buckets:]
         hi = agg["high"].to_numpy(dtype=float)
         lo = agg["low"].to_numpy(dtype=float)
         cl = agg["close"].to_numpy(dtype=float)
@@ -294,7 +401,7 @@ def _supertrend_tf_weights(
             -cfg.max_single_weight, cfg.max_single_weight
         ).fillna(0.0)
 
-    warmup = min(len(cl_df), max(300, cfg.btc_slow_span))
+    warmup = min(len(cl_df), max(cfg.st_warmup_bars, cfg.btc_slow_span))
     w_1h.iloc[:warmup] = 0.0
     w_1h = w_1h.mul(brake, axis=0)
     if cfg.use_btc_regime_filter:
@@ -310,7 +417,7 @@ def _supertrend_tf_weights(
         if np.any(flip):
             cur = np.where(flip, tgt, cur)
         if int(epoch_hours[t]) % cfg.rebalance_every == 0:
-            cur = np.where(np.abs(tgt - cur) >= 0.08, tgt, cur)
+            cur = np.where(np.abs(tgt - cur) >= cfg.st_rebalance_buffer, tgt, cur)
         out[t] = cur
 
     res = pd.DataFrame(out, index=cl_df.index, columns=cl_df.columns)

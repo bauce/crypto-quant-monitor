@@ -1152,6 +1152,55 @@ def test_cross_coin_funding_carry_enters_settles_rotates_and_exits() -> None:
     assert carry.pos_symbol is None
 
 
+def test_funding_carry_opens_both_spot_and_perp_legs_delta_neutral() -> None:
+    prices = {sym: 100.0 for sym in DEFAULT_SYMBOLS}
+    chgs = {sym: 0.0 for sym in DEFAULT_SYMBOLS}
+    engine = LiveStrategyEngine(DEFAULT_SYMBOLS)
+    carry = next(s for s in engine.strategies if s.id == "funding-btc")
+    engine.toggle_strategy("funding-btc", prices)
+
+    rates = {sym: 0.005 for sym in DEFAULT_SYMBOLS}
+    rates["SUI/USDT"] = 0.035
+    engine.on_market_tick(prices, chgs, funding_rates_pct=rates, funding_bucket=100)
+
+    assert carry.pos_symbol == "SUI/USDT"
+    assert carry.pos_side == -1
+    assert carry.carry_spot_leg is True
+
+    # Entry places a spot BUY hedge and a perp SELL (perp recorded last -> logs[0]).
+    assert {r.side for r in engine.logs} >= {"BUY", "SELL"}
+    assert engine.logs[0].order_type == "LIMIT (Maker-Carry)"
+    assert any(r.order_type == "LIMIT (Maker-Carry-Spot)" for r in engine.logs)
+
+    # Toggling off closes both legs and clears the spot-hedge flag.
+    engine.toggle_strategy("funding-btc", prices)
+    assert carry.pos_side == 0
+    assert carry.carry_spot_leg is False
+
+
+def test_grid_inventory_cap_and_stop_loss_protect_capital() -> None:
+    engine = LiveStrategyEngine(DEFAULT_SYMBOLS)
+    g = next(s for s in engine.strategies if s.id == "grid-eth")
+
+    # Inventory cap: a BUY that would push cost basis past 3x allocated capital is blocked.
+    g.allocated_capital = 1000.0
+    g.entry_price = 100.0
+    g.pos_qty = 29.5  # cost basis 2950; one more 100-usd slice -> 3050 > 3000 cap
+    g.pos_side = 1
+    g.pos_symbol = "ETH/USDT"
+    before = g.pos_qty
+    engine._grid_step_trade_locked(g, "ETH/USDT", "BUY", 100.0, None, False)
+    assert g.pos_qty == before  # unchanged (inventory cap hit)
+
+    # Stop-loss: a collapse below anchor - 5% closes the whole grid.
+    g.grid_anchor = 100.0
+    g.status = "running"
+    engine._eval_trailing_grid(g, "ETH/USDT", {"ETH/USDT": 94.0}, None, False)
+    assert g.pos_side == 0
+    assert g.pos_qty == 0.0
+    assert g.pos_symbol is None
+
+
 def test_ws_mark_price_updates_funding_rates_and_user_data_stream_parses_events() -> None:
     feed = BinanceWebSocketFeed(DEFAULT_SYMBOLS[:6])
     with feed._lock:

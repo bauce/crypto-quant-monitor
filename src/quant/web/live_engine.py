@@ -15,6 +15,12 @@ import ccxt
 
 from quant.web.timeutil import format_hms, format_md_hms, now_epoch_ms
 
+# Trailing-grid risk controls: cap total inventory so a persistent downtrend cannot
+# over-commit the pool, and stop the whole grid out on a collapse instead of
+# endlessly averaging down and re-anchoring the loss at ever-lower prices.
+GRID_MAX_INVENTORY_MULT = 3.0  # max cost basis as a multiple of allocated_capital
+GRID_STOP_LOSS_PCT = 0.05  # close the entire grid when price falls this far below anchor
+
 
 def _now_hms() -> str:
     return format_hms()
@@ -204,6 +210,8 @@ class RuntimeStrategy:
     last_funding_bucket: int = 0
     entry_funding_bucket: int = 0
     funding_income_total: float = 0.0
+    # True when the delta-neutral spot hedge leg is open (long spot + short perp)
+    carry_spot_leg: bool = False
 
     @property
     def total_pnl(self) -> float:
@@ -1161,6 +1169,7 @@ class LiveStrategyEngine:
                         "last_funding_bucket": s.last_funding_bucket,
                         "entry_funding_bucket": s.entry_funding_bucket,
                         "funding_income_total": s.funding_income_total,
+                        "carry_spot_leg": s.carry_spot_leg,
                         "pro_legs": {
                             sym: [float(qty), float(ep)]
                             for sym, (qty, ep) in s.pro_legs.items()
@@ -1241,6 +1250,7 @@ class LiveStrategyEngine:
                     s.last_funding_bucket = int(item.get("last_funding_bucket") or 0)
                     s.entry_funding_bucket = int(item.get("entry_funding_bucket") or 0)
                     s.funding_income_total = float(item.get("funding_income_total") or 0.0)
+                    s.carry_spot_leg = bool(item.get("carry_spot_leg") or False)
                     raw_legs = item.get("pro_legs")
                     s.pro_legs = {}
                     if isinstance(raw_legs, dict):
@@ -1585,6 +1595,21 @@ class LiveStrategyEngine:
         if cur <= 0:
             return
 
+        # Grid stop-loss: liquidate the whole grid on a collapse before the trailing
+        # re-anchor moves the band down (which would otherwise lock in the loss at a
+        # lower anchor and start averaging into a falling knife).
+        if (
+            s.status == "running"
+            and s.pos_qty > 0
+            and s.pos_side > 0
+            and s.grid_anchor > 0
+            and cur <= s.grid_anchor * (1.0 - GRID_STOP_LOSS_PCT)
+        ):
+            self._close_position_locked(s, cur, exchange, send_order)
+            s.grid_anchor = 0.0  # re-anchor fresh on the next tick
+            s.grid_last_slot = -1
+            return
+
         # Auto-anchor grid around live market price (±2.0% band, 16 slots -> 0.25% step >> fee)
         half_band = 0.020
         n_slots = 16
@@ -1814,6 +1839,7 @@ class LiveStrategyEngine:
         s.entry_price = exec_p
         s.peak_price = exec_p
         s.unrealized_pnl = 0.0
+        s.carry_spot_leg = True
         s.fees_paid += fee
         s.trades_count += 1
         s.last_trade_mono = now
@@ -1821,6 +1847,44 @@ class LiveStrategyEngine:
         s.last_funding_bucket = bucket
         s.entry_funding_bucket = bucket
 
+        # Delta-neutral cash-and-carry: open BOTH legs at matched notional so price
+        # moves cancel out and only the 8h funding accrues. The spot leg requires a
+        # spot-capable exchange client (e.g. Binance routing to the spot market).
+        spot_status = self._dispatch_testnet_order(
+            exchange,
+            send_order,
+            symbol,
+            "BUY",
+            qty,
+            market_type="spot",
+            leverage=1,
+            order_style="maker_post_only",
+            ref_price=price,
+            order_qty_scale=self.order_qty_scale,
+            on_fill=self.apply_exchange_fill,
+            exchange_lock=self._exchange_io_lock,
+            on_order_error=self._handle_order_error,
+        )
+        self._record_log_locked(
+            LiveLogRecord(
+                timestamp=format_md_hms(),
+                strategy_id=s.id,
+                strategy_name=s.name,
+                symbol=symbol,
+                side="BUY",
+                price=round(exec_p, 4),
+                signal_price=round(price, 4),
+                qty=round(qty, 5),
+                notional_usdt=round(notional, 2),
+                fee=0.0,
+                fee_rate_pct=0.0,
+                slippage_usdt=round(notional * slip_ratio, 4),
+                slippage_bps=slip_bps,
+                realized_pnl=None,
+                order_type="LIMIT (Maker-Carry-Spot)",
+                status=spot_status,
+            )
+        )
         status = self._dispatch_testnet_order(
             exchange,
             send_order,
@@ -1886,11 +1950,48 @@ class LiveStrategyEngine:
         s.pos_symbol = None
         s.entry_price = 0.0
         s.peak_price = 0.0
+        s.carry_spot_leg = False
         s.entry_mono = 0.0
         s.last_funding_bucket = 0
         s.entry_funding_bucket = 0
         s.last_trade_mono = time.monotonic()
 
+        # Close BOTH legs: sell the spot hedge and buy back the short perp.
+        spot_status = self._dispatch_testnet_order(
+            exchange,
+            send_order,
+            symbol,
+            "SELL",
+            qty_closed,
+            market_type="spot",
+            leverage=1,
+            order_style="maker_post_only",
+            ref_price=cur_p,
+            order_qty_scale=self.order_qty_scale,
+            on_fill=self.apply_exchange_fill,
+            exchange_lock=self._exchange_io_lock,
+            on_order_error=self._handle_order_error,
+        )
+        self._record_log_locked(
+            LiveLogRecord(
+                timestamp=format_md_hms(),
+                strategy_id=s.id,
+                strategy_name=s.name,
+                symbol=symbol,
+                side="SELL",
+                price=round(exec_p, 4),
+                signal_price=round(cur_p, 4),
+                qty=round(qty_closed, 5),
+                notional_usdt=round(notional, 2),
+                fee=0.0,
+                fee_rate_pct=0.0,
+                slippage_usdt=round(notional * slip_ratio, 4),
+                slippage_bps=slip_bps,
+                realized_pnl=None,
+                order_type="LIMIT (Maker-Carry-Spot)",
+                status=spot_status,
+            )
+        )
         status = self._dispatch_testnet_order(
             exchange,
             send_order,
@@ -2015,6 +2116,7 @@ class LiveStrategyEngine:
                     s.pos_symbol = None
                     s.entry_price = 0.0
                     s.peak_price = 0.0
+                    s.carry_spot_leg = False
                     self._logs.appendleft(
                         LiveLogRecord(
                             timestamp=format_md_hms(),
@@ -2210,7 +2312,13 @@ class LiveStrategyEngine:
         if side_str == "BUY":
             if not self._passes_live_entry_limits(exchange, send_order, symbol, qty, exec_p):
                 return
-            total_cost = s.entry_price * s.pos_qty + exec_p * qty
+            # Inventory cap: never commit more than a fixed multiple of allocated
+            # capital so a persistent downtrend cannot over-leverage the pool.
+            current_cost = s.entry_price * s.pos_qty
+            max_cost = s.allocated_capital * GRID_MAX_INVENTORY_MULT
+            if current_cost + exec_p * qty > max_cost:
+                return
+            total_cost = current_cost + exec_p * qty
             s.pos_qty += qty
             s.entry_price = total_cost / s.pos_qty
             s.pos_side = 1
