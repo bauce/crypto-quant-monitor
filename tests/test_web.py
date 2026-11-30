@@ -10,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
+from quant.web.database import Database
 from quant.web.live_engine import (
     ExchangeFill,
     LiveLogRecord,
@@ -225,6 +226,61 @@ def test_settings_database_endpoint_and_persistence(
         json={"dialect": "postgresql", "host": "127.0.0.1", "port": 1, "database": "x"},
     )
     assert r2.json()["ok"] is False
+
+
+def test_cross_database_migration_copies_data(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("QUANT_STATE_DIR", str(tmp_path))
+    src = tmp_path / "src.db"
+    state = DashboardState(
+        seed=1,
+        enable_public_market_fetch=False,
+        database_url=f"sqlite:///{src}",
+        auto_load_saved=False,
+        enable_background_worker=False,
+    )
+    # Populate the source database.
+    state._db.set_setting(
+        "api_credentials", {"exchange_id": "binance", "api_key": "K", "api_secret": "S"}
+    )
+    state._db.save_runtime_state({"strategies": [{"id": "x"}], "risk_guard": {"tripped": False}})
+    now = int(time.time())
+    state._db.record_equity("demo", 100.0, 0.0, 0.0, ts=now, min_interval_sec=0)
+    state._db.record_trade(
+        strategy_id="s1",
+        strategy_name="S",
+        symbol="BTC/USDT",
+        side="BUY",
+        price=1.0,
+        signal_price=1.0,
+        qty=1.0,
+        notional_usdt=1.0,
+        fee=0.1,
+        slippage_bps=1.0,
+        realized_pnl=None,
+        order_type="MARKET",
+        ts=now,
+    )
+
+    client = TestClient(create_app(state))
+    dst = tmp_path / "dst.db"
+    r = client.post(
+        "/api/settings/database",
+        json={"dialect": "sqlite", "database": str(dst), "migrate": True},
+    )
+    body = r.json()
+    assert body["ok"] is True
+    assert body["migrated_rows"] == 4  # 1 setting + 1 runtime + 1 equity + 1 trade
+
+    target = Database(f"sqlite:///{dst}")
+    try:
+        assert target.get_setting("api_credentials")["api_key"] == "K"
+        assert target.load_runtime_state()["strategies"][0]["id"] == "x"
+        assert len(target.get_equity_history("demo", "7d")) == 1
+        assert target.get_strategy_analytics(30)[0].trades_count == 1
+    finally:
+        target.close()
 
 
 def test_futures_mode_fetches_positions_and_reports_leverage() -> None:

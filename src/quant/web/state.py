@@ -153,6 +153,7 @@ class DatabaseSettingsRequest(BaseModel):
     database: str = ""
     user: str = ""
     password: str = ""
+    migrate: bool = False
 
 
 class DatabaseSettings(BaseModel):
@@ -1024,8 +1025,20 @@ class DashboardState:
         err = test_database_url(url)
         if err:
             return {"ok": False, "detail": err, "url": url}
+
+        migrated_rows = 0
+        if req.migrate and url != self._database_url:
+            target = Database(url)
+            try:
+                migrated_rows = target.import_all(self._db.export_all())
+            except Exception as exc:  # noqa: BLE001
+                return {"ok": False, "detail": f"迁移失败: {exc}", "url": url}
+            finally:
+                target.close()
+
         save_database_config(Path(os.environ.get("QUANT_STATE_DIR", ".")), url)
-        return {"ok": True, "url": url, "requires_restart": True}
+        return {"ok": True, "url": url, "requires_restart": True, "migrated_rows": migrated_rows}
+
 
     def update_risk_config(self, cfg: RiskConfig) -> RiskStatus:
         st = self._risk_guard.update_config(cfg)

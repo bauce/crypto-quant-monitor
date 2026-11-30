@@ -1178,11 +1178,13 @@ if (dbForm) {
           database: document.getElementById("db-name").value.trim(),
           user: document.getElementById("db-user").value.trim(),
           password: document.getElementById("db-password").value,
+          migrate: document.getElementById("db-migrate").checked,
         }),
       });
       const data = await resp.json();
       if (data.ok) {
-        fb.textContent = `✅ 连接成功，已保存 ${data.url}（重启服务后生效）`;
+        const rows = data.migrated_rows > 0 ? `，已迁移 ${data.migrated_rows} 行数据` : "";
+        fb.textContent = `✅ 连接成功，已保存 ${data.url}${rows}（重启服务后生效）`;
         fb.style.color = "#10b981";
         document.getElementById("db-current-url").textContent = data.url;
       } else {

@@ -219,8 +219,14 @@
             <input id="db-password" type="password" placeholder="可选" autocomplete="off" />
           </label>
           <div class="field field-inline">
-            <div class="btn-group">
-              <button type="submit" class="btn btn-primary btn-sm">测试并保存</button>
+            <div style="display:flex;gap:16px;flex-wrap:wrap;align-items:center;">
+              <label class="checkbox-label">
+                <input id="db-migrate" type="checkbox" checked />
+                <span>迁移现有数据到新数据库</span>
+              </label>
+              <div class="btn-group">
+                <button type="submit" class="btn btn-primary btn-sm">测试并保存</button>
+              </div>
             </div>
             <span class="meta-text" style="color:#94a3b8;">保存后写入 db_config.json，需重启服务生效</span>
           </div>

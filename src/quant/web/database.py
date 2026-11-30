@@ -502,6 +502,114 @@ class Database:
         result.sort(key=lambda r: (r.total_realized_pnl, r.trades_count), reverse=True)
         return result
 
+    def export_all(self) -> dict[str, list[dict[str, Any]]]:
+        """Dump every persisted row into a JSON-serializable dict (for cross-DB migration)."""
+        with self._lock:
+            with self._engine.connect() as conn:
+                settings = [
+                    dict(r._mapping) for r in conn.execute(select(self._settings)).fetchall()
+                ]
+                runtime = [
+                    dict(r._mapping) for r in conn.execute(select(self._runtime)).fetchall()
+                ]
+                equity = [
+                    dict(r._mapping) for r in conn.execute(select(self._equity)).fetchall()
+                ]
+                trades = [
+                    dict(r._mapping) for r in conn.execute(select(self._trades)).fetchall()
+                ]
+        return {"settings": settings, "runtime": runtime, "equity": equity, "trades": trades}
+
+    def import_all(self, data: dict[str, Any]) -> int:
+        """Import rows exported by :meth:`export_all` (merge/overwrite by primary key).
+
+        ``app_settings`` / ``runtime_state`` / ``equity_points`` are upserted by their
+        primary keys; ``trade_records`` are appended with a fresh autoincrement id.
+        Returns the number of rows written.
+        """
+        written = 0
+        trade_cols = (
+            "ts",
+            "strategy_id",
+            "strategy_name",
+            "symbol",
+            "side",
+            "price",
+            "signal_price",
+            "qty",
+            "notional_usdt",
+            "fee",
+            "slippage_bps",
+            "realized_pnl",
+            "order_type",
+            "is_maker",
+        )
+        with self._lock:
+            with self._engine.begin() as conn:
+                for row in data.get("settings", []):
+                    key = row.get("key")
+                    if key is None:
+                        continue
+                    vals = {"value": row.get("value"), "updated_at": row.get("updated_at", 0)}
+                    exists = conn.execute(
+                        select(self._settings.c.key).where(self._settings.c.key == key)
+                    ).scalar_one_or_none()
+                    if exists is not None:
+                        conn.execute(
+                            update(self._settings).where(self._settings.c.key == key).values(**vals)
+                        )
+                    else:
+                        conn.execute(insert(self._settings).values(key=key, **vals))
+                    written += 1
+
+                for row in data.get("runtime", []):
+                    rid = int(row.get("id", 1))
+                    vals = {"payload": row.get("payload"), "updated_at": row.get("updated_at", 0)}
+                    exists = conn.execute(
+                        select(self._runtime.c.id).where(self._runtime.c.id == rid)
+                    ).scalar_one_or_none()
+                    if exists is not None:
+                        conn.execute(
+                            update(self._runtime).where(self._runtime.c.id == rid).values(**vals)
+                        )
+                    else:
+                        conn.execute(insert(self._runtime).values(id=rid, **vals))
+                    written += 1
+
+                for row in data.get("equity", []):
+                    ts = row.get("ts")
+                    mode = row.get("mode")
+                    if ts is None or mode is None:
+                        continue
+                    vals = {
+                        "equity": row.get("equity"),
+                        "strategy_pnl": row.get("strategy_pnl"),
+                        "total_fees": row.get("total_fees"),
+                    }
+                    exists = conn.execute(
+                        select(self._equity.c.ts).where(
+                            self._equity.c.mode == mode, self._equity.c.ts == ts
+                        )
+                    ).scalar_one_or_none()
+                    if exists is not None:
+                        conn.execute(
+                            update(self._equity)
+                            .where(self._equity.c.mode == mode, self._equity.c.ts == ts)
+                            .values(**vals)
+                        )
+                    else:
+                        conn.execute(insert(self._equity).values(ts=ts, mode=mode, **vals))
+                    written += 1
+
+                for row in data.get("trades", []):
+                    conn.execute(
+                        insert(self._trades).values(
+                            **{c: row.get(c) for c in trade_cols if c in row}
+                        )
+                    )
+                    written += 1
+        return written
+
     def clear_all(self) -> None:
         with self._lock:
             with self._engine.begin() as conn:
