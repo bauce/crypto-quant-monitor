@@ -35,6 +35,11 @@ STOP_ORDER_ID_PREFIX = "qfl"
 # this periodic pass self-heals it without waiting for a rebalance).
 STOP_RECONCILE_INTERVAL_SEC = 180.0
 
+# Software-side hard stop for the multi-leg trend strategies (18% from entry).
+# Exchange STOP_MARKET orders hit -4045 algo-order caps in demo trading, so the
+# engine closes the leg itself when this level is crossed (reliable fallback).
+HARD_STOP_PCT = 0.18
+
 # ema-cross-btc anti-churn gates (bar-mirror on 12mo 1h BTC, live-faithful run:
 # stops 410 -> 94, turnover 2981x -> 2312x, total return -99.5% -> -91.2%;
 # raw signal edge is ~zero, so every saved round-trip is pure fee bleed avoided).
@@ -976,7 +981,10 @@ class LiveStrategyEngine:
                 close_side = "buy" if qty < 0 else "sell"
 
                 def _on_stop_err(reason: str, _s: str = sym, _c: str = close_side) -> None:
-                    self._handle_stop_alert(_s, _c.upper(), reason)
+                    # The software-side hard stop (HARD_STOP_PCT) is now the primary
+                    # protection; the exchange stop is best-effort, so its -4045
+                    # failures must not spam the notification bot every 3 minutes.
+                    self.last_order_error = f"{_c.upper()} {_s} 保护性止损单异常: {reason}"
 
                 self._place_hard_stop_order(
                     exchange,
@@ -984,7 +992,7 @@ class LiveStrategyEngine:
                     entry_side,
                     abs(qty),
                     entry_p,
-                    0.18,
+                    HARD_STOP_PCT,
                     exchange_lock=self._exchange_io_lock,
                     stop_order_tag=tag,
                     on_error=_on_stop_err,
@@ -1234,7 +1242,27 @@ class LiveStrategyEngine:
             return
 
         now = time.monotonic()
-        if s.pro_legs and (now - s.last_trade_mono) < 300.0:
+
+        # Software-side protective stop (runs every tick, before the 300s rebalance
+        # throttle): force-close a leg whose price has crossed the 18% hard-stop
+        # level. Exchange STOP_MARKET orders hit -4045 algo-order caps in demo
+        # trading, so this is the reliable fallback that keeps every leg hedged.
+        stopped_dirs: dict[str, int] = {}
+        if send_order and s.pro_legs:
+            for sym, (qty, entry_p) in list(s.pro_legs.items()):
+                if abs(qty) <= 1e-8 or entry_p <= 0:
+                    continue
+                cur_p = prices.get(sym, 0.0)
+                if cur_p <= 0:
+                    continue
+                hit = (qty < 0 and cur_p >= entry_p * (1.0 + HARD_STOP_PCT)) or (
+                    qty > 0 and cur_p <= entry_p * (1.0 - HARD_STOP_PCT)
+                )
+                if hit:
+                    targets[sym] = 0.0
+                    stopped_dirs[sym] = -1 if qty < 0 else 1
+
+        if s.pro_legs and (now - s.last_trade_mono) < 300.0 and not stopped_dirs:
             return
 
         rebalanced = False
@@ -1360,7 +1388,7 @@ class LiveStrategyEngine:
 
             eff_lev = self.leverage if self.market_type == "future" else 1
             is_flat_after = abs(new_qty) * exec_p < DUST_NOTIONAL_USD
-            hard_sl = 0.18 if (self.hard_stop_enabled and not is_flat_after) else 0.0
+            hard_sl = HARD_STOP_PCT if (self.hard_stop_enabled and not is_flat_after) else 0.0
             post_side: Literal["BUY", "SELL"] = "BUY" if new_qty > 0 else "SELL"
             post_qty = abs(new_qty)
             status = self._dispatch_testnet_order(
@@ -1409,6 +1437,13 @@ class LiveStrategyEngine:
             )
 
         if rebalanced:
+            s.last_trade_mono = now
+
+        # Apply the software-stop cooldown AFTER the rebalance (the cooldown check
+        # clears when the target is zero, so setting it before would be a no-op).
+        for sym, d in stopped_dirs.items():
+            s.pro_stop_cooldowns[sym] = (d, now + 900.0)
+        if stopped_dirs:
             s.last_trade_mono = now
 
     def _close_all_pro_legs_locked(

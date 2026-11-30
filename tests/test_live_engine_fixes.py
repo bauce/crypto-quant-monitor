@@ -523,3 +523,52 @@ def test_set_leverage_failure_surfaces_notice_and_still_fills() -> None:
     assert status == "FILLED"
     assert len(ex.orders) == 1
     assert any("杠杆" in n and "-4028" in n for n in notices)
+
+
+def test_software_hard_stop_closes_leg_without_exchange_stop_order() -> None:
+    """Software-side 18% stop closes the leg even when exchange STOP_MARKET is capped."""
+    created: list[tuple[str, str, object]] = []
+
+    class _NoStopExchange:
+        def set_leverage(self, lev: int, sym: str) -> None:
+            pass
+
+        def amount_to_precision(self, sym: str, amt: float) -> str:
+            return f"{amt:.4f}"
+
+        def price_to_precision(self, sym: str, p: float) -> str:
+            return f"{p:.2f}"
+
+        def fetch_open_orders(self, sym=None):  # type: ignore[no-untyped-def]
+            return []
+
+        def cancel_order(self, oid: str, sym: str) -> dict[str, str]:
+            return {"id": oid}
+
+        def create_order(
+            self, sym, order_type, side, amount, price=None, params=None
+        ):  # type: ignore[no-untyped-def]
+            created.append((order_type, side, amount))
+            return {"id": "o1", "status": "closed", "average": 11900.0, "filled": amount}
+
+    engine = LiveStrategyEngine(SYMS)
+    engine.use_maker_orders = False
+    pro = next(s for s in engine.strategies if s.id == "futures-pro-v4")
+    pro.status = "running"
+    pro.allocated_capital = 10_000.0
+    pro.pro_legs["BTC/USDT"] = (-1.0, 10000.0)  # short, 18% stop at 11800
+    pro.last_trade_mono = 0.0
+
+    prices = {s: 100.0 for s in SYMS}
+    prices["BTC/USDT"] = 11900.0  # crossed the 11800 stop
+    engine.on_market_tick(
+        prices,
+        {s: 0.0 for s in SYMS},
+        futures_pro_targets={"BTC/USDT": -0.3},  # still wants short, but stop overrides
+        exchange=_NoStopExchange(),  # type: ignore[arg-type]
+        is_sandbox=True,
+    )
+    time.sleep(0.05)
+    assert "BTC/USDT" not in pro.pro_legs, "software stop must close the short leg"
+    assert pro.pro_stop_cooldowns.get("BTC/USDT", (0, 0))[0] == -1
+    assert any(c[1] == "buy" for c in created), "should have bought to cover the short"
