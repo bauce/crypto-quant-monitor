@@ -178,14 +178,14 @@ def _apply_btc_regime_filter(
     return out
 
 
-def _aligned_tsmom_weights(
+def _aligned_tsmom_score(
     ohlcv_map: dict[str, pd.DataFrame],
     cfg: FuturesProConfig,
 ) -> pd.DataFrame:
+    """Raw aligned multi-horizon TSMOM score in [-1, 1] (before inverse-vol sizing)."""
     closes = pd.DataFrame({k: v["close"] for k, v in ohlcv_map.items()}).sort_index().ffill()
     rets = closes.pct_change()
     bar_vol = rets.ewm(span=cfg.vol_span, min_periods=24, adjust=False).std().clip(lower=1e-4)
-    daily_vol = bar_vol * np.sqrt(float(cfg.bars_per_day))
 
     slow_score = pd.DataFrame(0.0, index=closes.index, columns=closes.columns)
     for h in cfg.slow_horizons:
@@ -197,7 +197,19 @@ def _aligned_tsmom_weights(
     fast_dir = np.sign(ema_fast - ema_mid)
 
     disagree = (np.sign(slow_score) != fast_dir) | (slow_score.abs() < cfg.tsmom_min_score)
-    sig = slow_score.where(~disagree, 0.0)
+    return slow_score.where(~disagree, 0.0)
+
+
+def _aligned_tsmom_weights(
+    ohlcv_map: dict[str, pd.DataFrame],
+    cfg: FuturesProConfig,
+) -> pd.DataFrame:
+    closes = pd.DataFrame({k: v["close"] for k, v in ohlcv_map.items()}).sort_index().ffill()
+    rets = closes.pct_change()
+    bar_vol = rets.ewm(span=cfg.vol_span, min_periods=24, adjust=False).std().clip(lower=1e-4)
+    daily_vol = bar_vol * np.sqrt(float(cfg.bars_per_day))
+
+    sig = _aligned_tsmom_score(ohlcv_map, cfg)
 
     n_coins = max(1, closes.shape[1])
     corr_factor = _portfolio_corr_factor(n_coins, cfg)
@@ -473,3 +485,155 @@ def run_futures_pro_backtest(
     """Run full causal Futures Pro backtest with realistic fees, funding, and liquidation checks."""
     weights = generate_futures_pro_weights(ohlcv_map, strategy_cfg)
     return run_futures_portfolio_backtest(ohlcv_map, weights, backtest_cfg)
+
+
+def _supertrend_direction(
+    ohlcv_map: dict[str, pd.DataFrame],
+    cfg: FuturesProConfig,
+    hours: int,
+    mult: float,
+) -> pd.DataFrame:
+    """Raw multi-hour Supertrend direction (+1/-1/0) mapped back to 1h bars."""
+    cl_df = pd.DataFrame({k: v["close"] for k, v in ohlcv_map.items()}).sort_index().ffill()
+    out = pd.DataFrame(0.0, index=cl_df.index, columns=cl_df.columns)
+    epoch = pd.Timestamp("1970-01-01", tz=cl_df.index.tz)
+
+    for coin in cl_df.columns:
+        df1 = ohlcv_map[coin][["open", "high", "low", "close"]].sort_index()
+        bucket = (df1.index - epoch) // pd.Timedelta(hours=hours)
+        grp = df1.groupby(bucket)
+        end_ts = pd.Series(df1.index, index=df1.index).groupby(bucket).last()
+        agg = pd.DataFrame(
+            {
+                "high": grp["high"].max(),
+                "low": grp["low"].min(),
+                "close": grp["close"].last(),
+                "cnt": grp["close"].count(),
+                "end_ts": end_ts,
+            }
+        )
+        agg = agg[agg["cnt"] == hours].set_index("end_ts")
+        if len(agg) > cfg.st_max_buckets:
+            agg = agg.iloc[-cfg.st_max_buckets:]
+        hi = agg["high"].to_numpy(dtype=float)
+        lo = agg["low"].to_numpy(dtype=float)
+        cl = agg["close"].to_numpy(dtype=float)
+        if len(cl) <= cfg.st_atr_window + 2:
+            continue
+
+        pc = np.roll(cl, 1)
+        pc[0] = cl[0]
+        tr = np.maximum(hi - lo, np.maximum(np.abs(hi - pc), np.abs(lo - pc)))
+        atr = pd.Series(tr).rolling(cfg.st_atr_window, min_periods=cfg.st_atr_window).mean()
+        atr_arr = atr.to_numpy(dtype=float)
+        hl2 = 0.5 * (hi + lo)
+        up = hl2 + mult * atr_arr
+        dn = hl2 - mult * atr_arr
+
+        st = np.zeros(len(cl), dtype=float)
+        f_up = np.copy(up)
+        f_dn = np.copy(dn)
+        for i in range(cfg.st_atr_window + 1, len(cl)):
+            f_up[i] = up[i] if (up[i] < f_up[i - 1] or cl[i - 1] > f_up[i - 1]) else f_up[i - 1]
+            f_dn[i] = dn[i] if (dn[i] > f_dn[i - 1] or cl[i - 1] < f_dn[i - 1]) else f_dn[i - 1]
+            if st[i - 1] <= 0:
+                st[i] = 1.0 if cl[i] > f_up[i] else -1.0
+            else:
+                st[i] = -1.0 if cl[i] < f_dn[i] else 1.0
+
+        s1 = pd.Series(st, index=agg.index).reindex(cl_df.index, method="ffill").fillna(0.0)
+        out[coin] = s1
+
+    return out
+
+
+def _chandelier_direction(
+    ohlcv_map: dict[str, pd.DataFrame],
+    cfg: FuturesProConfig,
+) -> pd.DataFrame:
+    """Raw Chandelier Donchian position (+1/-1/0) without inverse-vol sizing."""
+    closes = pd.DataFrame({k: v["close"] for k, v in ohlcv_map.items()}).sort_index().ffill()
+    highs = pd.DataFrame({k: v["high"] for k, v in ohlcv_map.items()}).sort_index().ffill()
+    lows = pd.DataFrame({k: v["low"] for k, v in ohlcv_map.items()}).sort_index().ffill()
+
+    prior_hi = highs.shift(1).rolling(cfg.donchian_window, min_periods=cfg.donchian_window).max()
+    prior_lo = lows.shift(1).rolling(cfg.donchian_window, min_periods=cfg.donchian_window).min()
+
+    prev_c = closes.shift(1)
+    tr = np.maximum(highs - lows, np.maximum((highs - prev_c).abs(), (lows - prev_c).abs()))
+    atr = tr.rolling(cfg.atr_window, min_periods=cfg.atr_window).mean()
+
+    c_mat = closes.to_numpy(dtype=float)
+    hi_mat = prior_hi.to_numpy(dtype=float)
+    lo_mat = prior_lo.to_numpy(dtype=float)
+    atr_mat = atr.to_numpy(dtype=float)
+
+    n_rows, n_cols = c_mat.shape
+    out = np.zeros((n_rows, n_cols), dtype=float)
+    pos = np.zeros(n_cols, dtype=float)
+    ext = np.zeros(n_cols, dtype=float)
+
+    warmup = max(cfg.donchian_window, cfg.atr_window) + 1
+    for t in range(warmup, n_rows):
+        for j in range(n_cols):
+            p = c_mat[t, j]
+            a = atr_mat[t, j]
+            if np.isnan(p) or np.isnan(a):
+                continue
+            if pos[j] == 0.0:
+                if p > hi_mat[t, j]:
+                    pos[j] = 1.0
+                    ext[j] = p
+                elif p < lo_mat[t, j]:
+                    pos[j] = -1.0
+                    ext[j] = p
+            elif pos[j] > 0.0:
+                ext[j] = max(ext[j], p)
+                if p <= ext[j] - cfg.atr_mult * a:
+                    pos[j] = 0.0
+                    ext[j] = 0.0
+            elif pos[j] < 0.0:
+                ext[j] = min(ext[j], p)
+                if p >= ext[j] + cfg.atr_mult * a:
+                    pos[j] = 0.0
+                    ext[j] = 0.0
+        out[t] = pos
+
+    return pd.DataFrame(out, index=closes.index, columns=closes.columns)
+
+
+def generate_futures_pro_score(
+    ohlcv_map: dict[str, pd.DataFrame],
+    config: FuturesProConfig | None = None,
+) -> pd.DataFrame:
+    """Raw FuturesPro trend signal in [-1, 1], WITHOUT inverse-vol sizing.
+
+    Blends the aligned TSMOM score, the 6h/8h Supertrend direction and the
+    Chandelier Donchian position (the same components as
+    ``generate_futures_pro_weights``) into a single per-coin direction/strength
+    score. The Fusion strategy uses this as its trend factor.
+    """
+    cfg = config or FuturesProConfig()
+    closes = pd.DataFrame({k: v["close"] for k, v in ohlcv_map.items()}).sort_index().ffill()
+
+    tsmom = _aligned_tsmom_score(ohlcv_map, cfg).fillna(0.0)
+    st6 = _supertrend_direction(ohlcv_map, cfg, hours=6, mult=cfg.st_6h_mult)
+    st8 = _supertrend_direction(ohlcv_map, cfg, hours=8, mult=cfg.st_8h_mult)
+    chand = _chandelier_direction(ohlcv_map, cfg)
+
+    score = (
+        cfg.w_tsmom * tsmom
+        + cfg.w_chandelier * chand
+        + cfg.w_supertrend_6h * st6
+        + cfg.w_supertrend_8h * st8
+    )
+
+    if cfg.use_btc_regime_filter:
+        score = _apply_btc_regime_filter(score, closes, cfg)
+
+    warmup = min(
+        len(closes),
+        max(max(cfg.slow_horizons), cfg.mid_confirm_span, cfg.donchian_window, cfg.st_warmup_bars),
+    )
+    score.iloc[:warmup] = 0.0
+    return score.clip(lower=-1.0, upper=1.0)

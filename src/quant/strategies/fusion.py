@@ -17,6 +17,8 @@ passed through a turnover-buffer rebalancer. Output is directly consumable by
 
 from __future__ import annotations
 
+from typing import Literal
+
 import numpy as np
 import pandas as pd
 from pydantic import BaseModel, Field
@@ -28,6 +30,7 @@ from quant.backtest.futures_engine import (
 )
 from quant.strategies.denoise import kalman_filter
 from quant.strategies.futures_alphas import _aligned_panel, _causal_vol
+from quant.strategies.futures_pro import FuturesProConfig, generate_futures_pro_score
 from quant.strategies.regime import RegimeConfig, detect_regime
 
 
@@ -41,6 +44,10 @@ class FusionConfig(BaseModel):
     w_whale: float = Field(default=0.10, ge=0.0, le=1.0)
 
     # --- trend ------------------------------------------------------------
+    # trend_source selects the trend factor: the proven FuturesPro Supertrend+TSMOM
+    # signal (default), or the lighter EMA+momentum score used by early Fusion V1.
+    trend_source: Literal["ema_momentum", "futures_pro"] = "futures_pro"
+    futures_pro: FuturesProConfig = Field(default_factory=FuturesProConfig)
     fast_span: int = Field(default=12, ge=2)
     slow_span: int = Field(default=48, ge=5)
     mom_span: int = Field(default=168, ge=8)
@@ -179,8 +186,13 @@ def generate_fusion_weights(
     cfg = config or FusionConfig()
     closes = _aligned_panel(ohlcv_map, "close")
 
+    trend = (
+        generate_futures_pro_score(ohlcv_map, cfg.futures_pro)
+        if cfg.trend_source == "futures_pro"
+        else _trend_score(closes, cfg)
+    )
     scores: dict[str, pd.DataFrame] = {
-        "trend": _trend_score(closes, cfg),
+        "trend": trend,
         "reversal": _reversal_score(closes, cfg),
         "forecast": _forecast_score(closes, cfg),
     }
