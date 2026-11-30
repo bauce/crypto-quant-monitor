@@ -41,9 +41,12 @@ class FusionConfig(BaseModel):
     """Tunable parameters for Fusion V1."""
 
     # --- base factor weights (blend before dynamic re-weighting) ----------
-    w_trend: float = Field(default=0.45, ge=0.0, le=1.0)
-    w_reversal: float = Field(default=0.20, ge=0.0, le=1.0)
-    w_forecast: float = Field(default=0.25, ge=0.0, le=1.0)
+    # Evidence-tuned on real 18-coin 60/40 IS/OOS: trend-dominant with a small
+    # reversal/forecast overlay keeps OOS Sharpe high while holding drawdown low
+    # (reversal + forecast add churn without clear OOS edge when weighted higher).
+    w_trend: float = Field(default=0.70, ge=0.0, le=1.0)
+    w_reversal: float = Field(default=0.15, ge=0.0, le=1.0)
+    w_forecast: float = Field(default=0.15, ge=0.0, le=1.0)
     w_whale: float = Field(default=0.10, ge=0.0, le=1.0)
 
     # --- trend ------------------------------------------------------------

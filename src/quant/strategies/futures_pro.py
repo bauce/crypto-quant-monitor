@@ -264,33 +264,17 @@ def _chandelier_donchian_weights(
     cfg: FuturesProConfig,
 ) -> pd.DataFrame:
     closes = pd.DataFrame({k: v["close"] for k, v in ohlcv_map.items()}).sort_index().ffill()
-    highs = pd.DataFrame({k: v["high"] for k, v in ohlcv_map.items()}).sort_index().ffill()
-    lows = pd.DataFrame({k: v["low"] for k, v in ohlcv_map.items()}).sort_index().ffill()
-
     rets = closes.pct_change()
     bar_vol = rets.ewm(span=cfg.vol_span, min_periods=24, adjust=False).std().clip(lower=1e-4)
     daily_vol = bar_vol * np.sqrt(float(cfg.bars_per_day))
 
-    prior_hi = highs.shift(1).rolling(cfg.donchian_window, min_periods=cfg.donchian_window).max()
-    prior_lo = lows.shift(1).rolling(cfg.donchian_window, min_periods=cfg.donchian_window).min()
-
-    prev_c = closes.shift(1)
-    tr = np.maximum(
-        highs - lows,
-        np.maximum((highs - prev_c).abs(), (lows - prev_c).abs()),
-    )
-    atr = tr.rolling(cfg.atr_window, min_periods=cfg.atr_window).mean()
-
-    c_mat = closes.to_numpy(dtype=float)
-    hi_mat = prior_hi.to_numpy(dtype=float)
-    lo_mat = prior_lo.to_numpy(dtype=float)
-    atr_mat = atr.to_numpy(dtype=float)
+    direction = _chandelier_direction(ohlcv_map, cfg)
     dvol_mat = daily_vol.to_numpy(dtype=float)
+    dir_mat = direction.to_numpy(dtype=float)
 
-    n_rows, n_cols = c_mat.shape
+    n_rows, n_cols = dir_mat.shape
     w_mat = np.zeros((n_rows, n_cols), dtype=float)
-    pos = np.zeros(n_cols, dtype=float)
-    ext = np.zeros(n_cols, dtype=float)
+    prev_dir = np.zeros(n_cols, dtype=float)
     held_w = np.zeros(n_cols, dtype=float)
 
     corr_factor = _portfolio_corr_factor(n_cols, cfg)
@@ -299,32 +283,18 @@ def _chandelier_donchian_weights(
 
     for t in range(warmup, n_rows):
         for j in range(n_cols):
-            p = c_mat[t, j]
-            a = atr_mat[t, j]
             dv = dvol_mat[t, j]
-            if np.isnan(p) or np.isnan(a) or np.isnan(dv) or dv <= 1e-6:
+            if np.isnan(dv) or dv <= 1e-6:
                 continue
-            if pos[j] == 0.0:
-                if p > hi_mat[t, j]:
-                    pos[j] = 1.0
-                    ext[j] = p
+            d = dir_mat[t, j]
+            if d != prev_dir[j]:
+                if d == 1.0:
                     held_w[j] = min(cfg.max_single_weight, per_coin_tvol / dv)
-                elif p < lo_mat[t, j]:
-                    pos[j] = -1.0
-                    ext[j] = p
+                elif d == -1.0:
                     held_w[j] = -min(cfg.max_single_weight, per_coin_tvol / dv)
-            elif pos[j] > 0.0:
-                ext[j] = max(ext[j], p)
-                if p <= ext[j] - cfg.atr_mult * a:
-                    pos[j] = 0.0
-                    ext[j] = 0.0
+                else:
                     held_w[j] = 0.0
-            elif pos[j] < 0.0:
-                ext[j] = min(ext[j], p)
-                if p >= ext[j] + cfg.atr_mult * a:
-                    pos[j] = 0.0
-                    ext[j] = 0.0
-                    held_w[j] = 0.0
+                prev_dir[j] = d
 
         gross = float(np.sum(np.abs(held_w)))
         if gross > cfg.max_gross_leverage:
@@ -357,59 +327,13 @@ def _supertrend_tf_weights(
     vr = (mkt_v / med_v).clip(lower=1.0)
     brake = np.where(vr > cfg.st_vol_brake_threshold, cfg.st_vol_brake_threshold / vr, 1.0)
 
-    w_1h = pd.DataFrame(0.0, index=cl_df.index, columns=cl_df.columns)
+    s1 = _supertrend_direction(ohlcv_map, cfg, hours, mult)
+
     corr_f = _portfolio_corr_factor(cl_df.shape[1], cfg)
     per_tvol = cfg.st_target_daily_vol / max(1.0, corr_f)
-    epoch = pd.Timestamp("1970-01-01", tz=cl_df.index.tz)
-
+    w_1h = pd.DataFrame(0.0, index=cl_df.index, columns=cl_df.columns)
     for coin in cl_df.columns:
-        df1 = ohlcv_map[coin][["open", "high", "low", "close"]].sort_index()
-        bucket = (df1.index - epoch) // pd.Timedelta(hours=hours)
-        grp = df1.groupby(bucket)
-        end_ts = pd.Series(df1.index, index=df1.index).groupby(bucket).last()
-        agg = pd.DataFrame(
-            {
-                "high": grp["high"].max(),
-                "low": grp["low"].min(),
-                "close": grp["close"].last(),
-                "cnt": grp["close"].count(),
-                "end_ts": end_ts,
-            }
-        )
-        agg = agg[agg["cnt"] == hours].set_index("end_ts")
-        # Bound the stateful Supertrend recursion to the most recent buckets so the
-        # signal does not silently depend on arbitrarily old history (which also
-        # keeps live (tail(2000)) and full-history backtests consistent).
-        if len(agg) > cfg.st_max_buckets:
-            agg = agg.iloc[-cfg.st_max_buckets:]
-        hi = agg["high"].to_numpy(dtype=float)
-        lo = agg["low"].to_numpy(dtype=float)
-        cl = agg["close"].to_numpy(dtype=float)
-        if len(cl) <= cfg.st_atr_window + 2:
-            continue
-
-        pc = np.roll(cl, 1)
-        pc[0] = cl[0]
-        tr = np.maximum(hi - lo, np.maximum(np.abs(hi - pc), np.abs(lo - pc)))
-        atr = pd.Series(tr).rolling(cfg.st_atr_window, min_periods=cfg.st_atr_window).mean()
-        atr_arr = atr.to_numpy(dtype=float)
-        hl2 = 0.5 * (hi + lo)
-        up = hl2 + mult * atr_arr
-        dn = hl2 - mult * atr_arr
-
-        st = np.zeros(len(cl), dtype=float)
-        f_up = np.copy(up)
-        f_dn = np.copy(dn)
-        for i in range(cfg.st_atr_window + 1, len(cl)):
-            f_up[i] = up[i] if (up[i] < f_up[i - 1] or cl[i - 1] > f_up[i - 1]) else f_up[i - 1]
-            f_dn[i] = dn[i] if (dn[i] > f_dn[i - 1] or cl[i - 1] < f_dn[i - 1]) else f_dn[i - 1]
-            if st[i - 1] <= 0:
-                st[i] = 1.0 if cl[i] > f_up[i] else -1.0
-            else:
-                st[i] = -1.0 if cl[i] < f_dn[i] else 1.0
-
-        s1 = pd.Series(st, index=agg.index).reindex(cl_df.index, method="ffill").fillna(0.0)
-        w_1h[coin] = (s1 * (per_tvol / dv[coin])).clip(
+        w_1h[coin] = (s1[coin] * (per_tvol / dv[coin])).clip(
             -cfg.max_single_weight, cfg.max_single_weight
         ).fillna(0.0)
 
@@ -419,6 +343,7 @@ def _supertrend_tf_weights(
     if cfg.use_btc_regime_filter:
         w_1h = _apply_btc_regime_filter(w_1h, cl_df, cfg)
 
+    epoch = pd.Timestamp("1970-01-01", tz=cl_df.index.tz)
     epoch_hours = ((cl_df.index - epoch) // pd.Timedelta(hours=1)).to_numpy(dtype=np.int64)
     arr = w_1h.to_numpy(dtype=float)
     out = np.zeros_like(arr)
