@@ -2498,6 +2498,27 @@ class DashboardState:
 
             repair_msgs: list[str] = []
             for drift in report.drifts:
+                if drift.drift_type == "ORPHAN_EXCHANGE":
+                    # Exchange position no strategy expects (e.g. left behind by a
+                    # paused strategy): close it reduce-only. Short -> buy, long -> sell.
+                    side = "sell" if drift.actual_qty > 0 else "buy"
+                    target_sym = f"{drift.symbol}:USDT"
+                    try:
+                        with self._exchange_io_lock:
+                            self._exchange.create_order(
+                                target_sym,
+                                "market",
+                                side,
+                                abs(drift.actual_qty),
+                                None,
+                                {"reduceOnly": True},
+                            )
+                        repair_msgs.append(
+                            f"已平掉孤儿仓 {drift.symbol} {drift.actual_qty:+.4f} 币"
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        repair_msgs.append(f"平掉孤儿仓 {drift.symbol} 失败: {exc}")
+                    continue
                 if drift.drift_type != "QTY_OR_SIDE_DRIFT" or drift.symbol not in running_syms:
                     continue
                 delta = round(drift.expected_qty - drift.actual_qty, 4)

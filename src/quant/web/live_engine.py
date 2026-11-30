@@ -30,6 +30,11 @@ DUST_NOTIONAL_USD = 10.0
 # cancels/replaces its own protective orders (multi-strategy same-symbol safety).
 STOP_ORDER_ID_PREFIX = "qfl"
 
+# How often to re-check protective stop orders and re-place any that are missing
+# (a -4045 "max stop order" failure leaves a leg unhedged until the next rebalance;
+# this periodic pass self-heals it without waiting for a rebalance).
+STOP_RECONCILE_INTERVAL_SEC = 180.0
+
 # ema-cross-btc anti-churn gates (bar-mirror on 12mo 1h BTC, live-faithful run:
 # stops 410 -> 94, turnover 2981x -> 2312x, total return -99.5% -> -91.2%;
 # raw signal edge is ~zero, so every saved round-trip is pure fee bleed avoided).
@@ -277,7 +282,10 @@ class LiveStrategyEngine:
         self._symbols = list(symbols)
         self._ticks: dict[str, deque[float]] = {s: deque(maxlen=180) for s in symbols}
         self._logs: deque[LiveLogRecord] = deque(maxlen=80)
-        self._lock = threading.Lock()
+        # Reentrant: protective-stop reconciliation runs under this lock and its
+        # on_error -> _push_notice re-enters self._lock (same thread), which a plain
+        # Lock would deadlock on.
+        self._lock = threading.RLock()
         self.testnet_order_enabled: bool = True
         self.use_maker_orders: bool = True
         self.hard_stop_enabled: bool = True
@@ -290,6 +298,7 @@ class LiveStrategyEngine:
         self._on_maker_attempt_callback: Callable[[dict], None] | None = None
         self._exchange_io_lock: threading.Lock | None = None
         self.last_order_error: str | None = None
+        self._last_stop_reconcile_ts: float = 0.0
         self.market_type: Literal["spot", "future"] = "future"
         self.leverage: int = 3
         self._fee_rate: float = 0.0005  # 0.05% Binance USDT-M VIP0 taker fee
@@ -916,6 +925,68 @@ class LiveStrategyEngine:
             pts = list(self._ticks.get(symbol, ()))
         return compute_tech_indicators(pts)
 
+    def _has_protective_stop(self, exchange: ccxt.Exchange, symbol: str, tag: str) -> bool:
+        """True if the exchange already holds a STOP order tagged for ``tag`` on ``symbol``."""
+        try:
+            with (self._exchange_io_lock or nullcontext()):
+                orders = exchange.fetch_open_orders(symbol) or []
+        except Exception:  # noqa: BLE001
+            return False
+        for o in orders:
+            o_type = str(o.get("type") or "").upper()
+            if "STOP" not in o_type and "TAKE_PROFIT" not in o_type:
+                continue
+            info = o.get("info") or {}
+            cid = str(o.get("clientOrderId") or info.get("clientOrderId") or "")
+            if cid.startswith(tag):
+                return True
+        return False
+
+    def _reconcile_stop_orders_locked(
+        self,
+        exchange: ccxt.Exchange | None,
+        can_send: bool,
+    ) -> None:
+        """Re-place missing protective hard-stops for the multi-leg trend strategies.
+
+        A hard-stop placement that failed earlier (e.g. -4045 max-stop-order limit)
+        would otherwise leave a leg unhedged until the next rebalance. This periodic
+        pass re-checks each leg's symbol for a matching tagged stop and re-places it.
+        """
+        if not can_send or not self.hard_stop_enabled or exchange is None:
+            return
+        for s in self._strategies:
+            if s.status != "running" or s.allocated_capital <= 0:
+                continue
+            if s.id not in ("futures-pro-v4", "fusion-pro"):
+                continue
+            legs = getattr(s, "pro_legs", None) or {}
+            if not legs:
+                continue
+            tag = self._stop_tag_for(s.id)
+            for sym, (qty, entry_p) in list(legs.items()):
+                if abs(qty) < 1e-8 or entry_p <= 0.0:
+                    continue
+                if self._has_protective_stop(exchange, sym, tag):
+                    continue
+                entry_side = "sell" if qty < 0 else "buy"
+                close_side = "buy" if qty < 0 else "sell"
+
+                def _on_stop_err(reason: str, _s: str = sym, _c: str = close_side) -> None:
+                    self._handle_stop_alert(_s, _c.upper(), reason)
+
+                self._place_hard_stop_order(
+                    exchange,
+                    sym,
+                    entry_side,
+                    abs(qty),
+                    entry_p,
+                    0.18,
+                    exchange_lock=self._exchange_io_lock,
+                    stop_order_tag=tag,
+                    on_error=_on_stop_err,
+                )
+
     def on_market_tick(
         self,
         prices: dict[str, float],
@@ -1016,6 +1087,15 @@ class LiveStrategyEngine:
                 self._settle_perp_funding_locked(s, prices, funding_rates_pct or {}, bucket)
                 # Refresh summary immediately if this tick opened/closed a trade
                 self._sync_position_summary(s, prices)
+
+            # 3. Self-heal protective stops: re-place any missing hard-stop orders
+            #    (e.g. after a -4045 max-stop-order failure) on a slow cadence so a
+            #    leg never runs unhedged until the next rebalance.
+            if can_send_testnet_order:
+                now_mono = time.monotonic()
+                if now_mono - self._last_stop_reconcile_ts >= STOP_RECONCILE_INTERVAL_SEC:
+                    self._last_stop_reconcile_ts = now_mono
+                    self._reconcile_stop_orders_locked(exchange, can_send_testnet_order)
 
     def _settle_perp_funding_locked(
         self,
