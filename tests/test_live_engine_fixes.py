@@ -434,3 +434,92 @@ def test_dust_threshold_shared_and_annotated() -> None:
     actual2 = [_P("SOL/USDT", "LONG", 1.0)]  # $100
     rep2 = PositionReconciler().reconcile(strategies, actual2, {"SOL/USDT": 100.0})
     assert [d.drift_type for d in rep2.drifts] == ["ORPHAN_EXCHANGE"]
+
+
+# ---------------------------------------------------------------- leverage-change flattening
+
+
+class _FlatExchange:
+    """Records dispatched orders; set_leverage can be told to fail like Binance's
+    'position already open' rejection."""
+
+    def __init__(self, lev_fail: bool = False) -> None:
+        self.lev_fail = lev_fail
+        self.orders: list[tuple[str, str, object, dict | None]] = []
+        self.leverage_calls: list[tuple[int, str]] = []
+
+    def set_leverage(self, lev: int, sym: str) -> None:
+        self.leverage_calls.append((lev, sym))
+        if self.lev_fail:
+            raise RuntimeError("-4028: No need to change leverage")
+
+    def create_order(self, sym, order_type, side, amount, price=None, params=None):  # type: ignore[no-untyped-def]
+        self.orders.append((sym, side, amount, params))
+        return {
+            "id": f"o{len(self.orders)}",
+            "status": "closed",
+            "average": 100.0,
+            "price": 100.0,
+            "filled": amount,
+            "remaining": 0.0,
+            "fee": {"cost": 0.05},
+        }
+
+
+def test_flatten_all_positions_closes_ledger_without_pausing() -> None:
+    engine = LiveStrategyEngine(SYMS)
+    engine.market_type = "future"
+    engine.testnet_order_enabled = True
+    single = next(s for s in engine.strategies if s.id == "ema-cross-btc")
+    pro = next(s for s in engine.strategies if s.id == "futures-pro-v4")
+    single.status = "running"
+    single.pos_side = 1
+    single.pos_symbol = "BTC/USDT"
+    single.pos_qty = 0.01
+    single.entry_price = 95.0
+    pro.status = "running"
+    pro.pro_legs = {"ETH/USDT": (0.5, 100.0), "SOL/USDT": (-2.0, 100.0)}
+
+    prices = {sym: 100.0 for sym in SYMS}
+    ex = _FlatExchange()
+    closed = engine.flatten_all_positions(prices, exchange=ex, is_sandbox=True)
+
+    assert closed == 2
+    assert single.pos_side == 0 and single.pos_qty == 0.0
+    assert pro.pro_legs == {}
+    # Positions flattened but strategies stay running (unlike 一键全平 stop-all).
+    assert single.status == "running" and pro.status == "running"
+    assert _wait_until(lambda: len(ex.orders) >= 3)
+    assert all((p or {}).get("reduceOnly") is True for _, _, _, p in ex.orders)
+
+
+def test_flatten_all_positions_demo_mode_leaves_exchange_untouched() -> None:
+    engine = LiveStrategyEngine(SYMS)
+    s = next(x for x in engine.strategies if x.id == "breakout-btc")
+    s.pos_side = -1
+    s.pos_symbol = "BTC/USDT"
+    s.pos_qty = 0.02
+    s.entry_price = 105.0
+    closed = engine.flatten_all_positions({sym: 100.0 for sym in SYMS}, exchange=None)
+    assert closed == 1
+    assert s.pos_side == 0
+
+
+def test_set_leverage_failure_surfaces_notice_and_still_fills() -> None:
+    notices: list[str] = []
+    ex = _FlatExchange(lev_fail=True)
+    status = LiveStrategyEngine._dispatch_testnet_order(
+        ex,
+        True,
+        "BTC/USDT",
+        "BUY",
+        0.01,
+        market_type="future",
+        leverage=3,
+        ref_price=100.0,
+        sync_exec=True,
+        on_notice=notices.append,
+    )
+    assert status == "FILLED"
+    assert len(ex.orders) == 1
+    assert any("杠杆" in n and "-4028" in n for n in notices)

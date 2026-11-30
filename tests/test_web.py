@@ -2878,3 +2878,133 @@ def test_notify_async_throttles_only_after_successful_send() -> None:
     cfg_tg = RiskConfig(webhook_url="123456:ABCdefGHIjklMNOpqrstUVWxyz12345", telegram_chat_id="")
     assert n2.notify_async(cfg_tg, "k3", "t", "m") is False
     assert "Chat ID" in n2.last_error
+
+
+# ------------------------------------------------------------------ 杠杆变更自动平仓 (A) + 提示
+
+
+class _FakeFlatBinance:
+    """Duck-typed ccxt.binance stand-in for connect() flows (no network)."""
+
+    def __init__(self, params: dict) -> None:
+        self.orders: list[tuple[str, str, object]] = []
+        self.canceled: list[tuple[str, str]] = []
+
+    def enable_demo_trading(self, flag: bool) -> None:
+        pass
+
+    def fetch_balance(self) -> dict:
+        return {}
+
+    def load_markets(self) -> dict:
+        return {}
+
+    def set_position_mode(self, dual: bool) -> None:
+        pass
+
+    def set_leverage(self, lev: int, sym: str) -> None:
+        pass
+
+    def fetch_open_orders(self, params: dict | None = None) -> list:
+        return []
+
+    def fetch_positions(self) -> list:
+        # Leftover ghost position from a previous leverage change
+        return [{"contracts": 0.02, "side": "long", "symbol": "SOL/USDT:USDT"}]
+
+    def cancel_order(self, order_id: str, sym: str) -> None:
+        self.canceled.append((order_id, sym))
+
+    def create_order(self, sym, otype, side, amt, price=None, params=None):  # type: ignore[no-untyped-def]  # noqa: ANN001, ANN001
+        self.orders.append((sym, side, params))
+        return {
+            "id": "x1",
+            "status": "closed",
+            "average": 100.0,
+            "price": 100.0,
+            "filled": amt,
+            "remaining": 0.0,
+            "fee": {"cost": 0.01},
+        }
+
+
+def _open_btc_ledger(state: DashboardState) -> None:
+    s = next(x for x in state._engine.strategies if x.id == "ema-cross-btc")
+    s.status = "running"
+    s.pos_side = 1
+    s.pos_symbol = "BTC/USDT"
+    s.pos_qty = 0.01
+    s.entry_price = 95.0
+
+
+def test_connect_flatten_flag_closes_stale_positions(monkeypatch: pytest.MonkeyPatch) -> None:
+    import ccxt
+
+    monkeypatch.setattr(ccxt, "binance", _FakeFlatBinance)
+    state = _demo_state()
+    _open_btc_ledger(state)
+    resp = state.connect(
+        ConnectRequest(
+            exchange_id="binance",
+            market_type="future",
+            leverage=5,
+            api_key="k",
+            api_secret="s",
+            sandbox=True,
+            remember=False,
+            flatten_on_leverage_change=True,
+        )
+    )
+    assert resp.connected
+    assert "杠杆" in resp.notice and "1 个策略仓位" in resp.notice
+    assert state._last_error is None
+    # The ghost SOL position left on the exchange is swept too (sandbox reduceOnly).
+    closed_syms = [o[0] for o in state._exchange.orders]
+    assert "SOL/USDT:USDT" in closed_syms
+
+
+def test_connect_without_flatten_flag_keeps_exchange_untouched(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ccxt
+
+    monkeypatch.setattr(ccxt, "binance", _FakeFlatBinance)
+    state = _demo_state()
+    _open_btc_ledger(state)
+    resp = state.connect(
+        ConnectRequest(
+            exchange_id="binance",
+            market_type="future",
+            leverage=5,
+            api_key="k",
+            api_secret="s",
+            sandbox=True,
+            remember=False,
+        )
+    )
+    assert resp.notice == ""
+    assert state._exchange.orders == []
+
+
+def test_connect_real_account_flatten_flag_is_read_only_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ccxt
+
+    monkeypatch.setattr(ccxt, "binance", _FakeFlatBinance)
+    state = _demo_state()
+    _open_btc_ledger(state)
+    resp = state.connect(
+        ConnectRequest(
+            exchange_id="binance",
+            market_type="future",
+            leverage=5,
+            api_key="k",
+            api_secret="s",
+            sandbox=False,
+            remember=False,
+            flatten_on_leverage_change=True,
+        )
+    )
+    assert "实盘为只读" in resp.notice
+    assert state._exchange.orders == []

@@ -380,9 +380,8 @@ class LiveStrategyEngine:
             except Exception:  # noqa: BLE001
                 pass
 
-    def _handle_stop_alert(self, symbol: str, side: str, reason: str) -> None:
-        """Protective-stop placement/cancel failure: alert only, never touch trade logs."""
-        msg = f"{side} {symbol} 保护性止损单异常: {reason}"
+    def _push_notice(self, msg: str) -> None:
+        """Alert-only surface (webhook + panel banner); never touches trade logs."""
         with self._lock:
             self.last_order_error = msg
         cb = self._on_order_error_callback
@@ -391,6 +390,10 @@ class LiveStrategyEngine:
                 cb(msg)
             except Exception:  # noqa: BLE001
                 pass
+
+    def _handle_stop_alert(self, symbol: str, side: str, reason: str) -> None:
+        """Protective-stop placement/cancel failure: alert only, never touch trade logs."""
+        self._push_notice(f"{side} {symbol} 保护性止损单异常: {reason}")
 
     def _volatility_slip_mult(self, symbol: str) -> float:
         """Scale slippage dynamically up to 3.0x when short-term range expands."""
@@ -656,6 +659,35 @@ class LiveStrategyEngine:
                         self._close_position_locked(s, prices[s.pos_symbol], exchange, can_send)
                 s.status = "running" if running else "paused"
                 s.last_updated = _now_hms()
+
+    def flatten_all_positions(
+        self,
+        prices: dict[str, float],
+        exchange: ccxt.Exchange | None = None,
+        is_sandbox: bool = False,
+    ) -> int:
+        """Market-close every ledger position WITHOUT pausing strategies.
+
+        Used by the leverage-change flow: the reconnect would otherwise reset the
+        strategy ledger (leaving exchange positions orphaned), so old positions are
+        flattened here while the ledger still knows about them. Returns the number
+        of strategies whose positions were closed.
+        """
+        closed = 0
+        with self._lock:
+            can_send = exchange is not None and is_sandbox and self.testnet_order_enabled
+            for s in self._strategies:
+                if s.pro_legs:
+                    self._close_all_pro_legs_locked(s, prices, exchange, can_send)
+                    closed += 1
+                elif s.id == "funding-btc" and s.pos_side != 0:
+                    self._close_funding_carry_locked(s, prices, exchange, can_send)
+                    closed += 1
+                elif s.pos_side != 0 and s.pos_symbol and s.pos_symbol in prices:
+                    self._close_position_locked(s, prices[s.pos_symbol], exchange, can_send)
+                    closed += 1
+                s.last_updated = _now_hms()
+        return closed
 
     def sync_capital_pool(self, available_capital: float) -> None:
         """Sync paused or flat strategies with available funds; keep active positions frozen."""
@@ -1237,6 +1269,7 @@ class LiveStrategyEngine:
                 stop_position_qty=post_qty,
                 exchange_lock=self._exchange_io_lock,
                 on_order_error=self._handle_order_error,
+                on_notice=self._push_notice,
                 on_exec_fail=on_fail_cb,
                 on_alert=self._handle_stop_alert,
                 stop_order_tag=self._stop_tag_for(s.id),
@@ -1319,6 +1352,7 @@ class LiveStrategyEngine:
                 reduce_only=True,
                 exchange_lock=self._exchange_io_lock,
                 on_order_error=self._handle_order_error,
+                on_notice=self._push_notice,
                 on_exec_fail=on_fail_cb,
                 stop_order_tag=self._stop_tag_for(s.id),
             )
@@ -2216,6 +2250,7 @@ class LiveStrategyEngine:
             on_fill=on_fill_spot,
             exchange_lock=self._exchange_io_lock,
             on_order_error=self._handle_order_error,
+            on_notice=self._push_notice,
             on_exec_fail=on_fail_spot,
         )
         self._record_log_locked(
@@ -2252,6 +2287,7 @@ class LiveStrategyEngine:
             on_fill=on_fill_perp,
             exchange_lock=self._exchange_io_lock,
             on_order_error=self._handle_order_error,
+            on_notice=self._push_notice,
             on_exec_fail=on_fail_perp,
             stop_order_tag=self._stop_tag_for(s.id),
         )
@@ -2338,6 +2374,7 @@ class LiveStrategyEngine:
             on_fill=on_fill_spot,
             exchange_lock=self._exchange_io_lock,
             on_order_error=self._handle_order_error,
+            on_notice=self._push_notice,
             on_exec_fail=on_fail_spot,
         )
         self._record_log_locked(
@@ -2375,6 +2412,7 @@ class LiveStrategyEngine:
             reduce_only=True,
             exchange_lock=self._exchange_io_lock,
             on_order_error=self._handle_order_error,
+            on_notice=self._push_notice,
             on_exec_fail=on_fail_perp,
             stop_order_tag=self._stop_tag_for(s.id),
         )
@@ -2582,6 +2620,7 @@ class LiveStrategyEngine:
             stop_position_qty=qty,
             exchange_lock=self._exchange_io_lock,
             on_order_error=self._handle_order_error,
+            on_notice=self._push_notice,
             on_exec_fail=on_fail_cb,
             on_alert=self._handle_stop_alert,
             stop_order_tag=self._stop_tag_for(s.id),
@@ -2661,6 +2700,7 @@ class LiveStrategyEngine:
             reduce_only=True,
             exchange_lock=self._exchange_io_lock,
             on_order_error=self._handle_order_error,
+            on_notice=self._push_notice,
             on_exec_fail=on_fail_cb,
             stop_order_tag=self._stop_tag_for(s.id),
         )
@@ -2781,6 +2821,7 @@ class LiveStrategyEngine:
             reduce_only=(side_str == "SELL"),
             exchange_lock=self._exchange_io_lock,
             on_order_error=self._handle_order_error,
+            on_notice=self._push_notice,
             on_exec_fail=on_fail_cb,
             stop_order_tag=self._stop_tag_for(s.id),
         )
@@ -3068,6 +3109,7 @@ class LiveStrategyEngine:
         on_order_error: Callable[[str, str, str], None] | None = None,
         on_exec_fail: Callable[[], None] | None = None,
         on_alert: Callable[[str, str, str], None] | None = None,
+        on_notice: Callable[[str], None] | None = None,
         stop_order_tag: str = "",
     ) -> Literal["FILLED", "SIMULATED", "FAILED"]:
         """Execute Sandbox/Testnet order with Maker Post-Only, hard stop & fill backfill."""
@@ -3276,8 +3318,17 @@ class LiveStrategyEngine:
                     try:
                         with _ex_lock():
                             exchange.set_leverage(leverage, order_symbol)
-                    except Exception:  # noqa: BLE001
-                        pass
+                    except Exception as exc:  # noqa: BLE001
+                        # Position may already be open at another leverage: the fill
+                        # still executes, but the panel must show why sizing differs.
+                        if on_notice is not None:
+                            try:
+                                on_notice(
+                                    f"{order_symbol} 交易所杠杆设为 {leverage}x 失败"
+                                    f"（持仓实际杠杆可能不一致，可先平仓后重试）: {exc}"
+                                )
+                            except Exception:  # noqa: BLE001
+                                pass
 
                 if order_style != "maker_post_only":
                     # FIX(裸仓): do NOT cancel the protective STOP before the close

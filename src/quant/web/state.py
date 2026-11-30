@@ -146,6 +146,11 @@ class ConnectRequest(BaseModel):
     proxy: str | None = Field(default=None, description="Optional HTTP/HTTPS proxy URL")
     sandbox: bool = Field(default=True, description="Use exchange testnet/demo environment")
     remember: bool = Field(default=True, description="Persist credentials locally with 0600 perms")
+    flatten_on_leverage_change: bool = Field(
+        default=False,
+        description="User-confirmed: market-close all strategy/leftover positions "
+        "before the reconnect wipes the strategy ledger (sandbox futures only)",
+    )
 
 
 class ConnectionStatus(BaseModel):
@@ -176,6 +181,7 @@ class ConnectionStatus(BaseModel):
     risk_tripped: bool = False
     risk_reason: str = ""
     maker_fill_rate_pct: float = 0.0
+    notice: str = Field(default="", description="One-shot info banner from the last connect()")
 
 
 class DatabaseSettingsRequest(BaseModel):
@@ -393,6 +399,7 @@ class DashboardState:
         self._api_secret: str = ""
         self._passphrase: str = ""
         self._last_error: str | None = None
+        self._connect_notice: str = ""
         self._exchange: ccxt.Exchange | None = None
 
         # Public market data client cache (no API key needed for real-time tickers)
@@ -592,6 +599,8 @@ class DashboardState:
 
     def connect(self, req: ConnectRequest) -> ConnectionStatus:
         """Store API credentials in memory/disk and verify connectivity with ccxt."""
+        prev_leverage = self._leverage
+        self._connect_notice = ""
         self._exchange_id = req.exchange_id
         self._market_type = req.market_type
         self._leverage = req.leverage
@@ -680,6 +689,31 @@ class DashboardState:
                             f"提示: 自动切换单向持仓模式未完成 ({err_txt})，"
                             "请确认账户非双向持仓或先平仓"
                         )
+
+            # Leverage-change flattening (user-confirmed). The reset below wipes the
+            # strategy ledger while exchange positions remain, which used to orphan
+            # them: close ledger legs first, then sweep the leftover exchange book.
+            if req.flatten_on_leverage_change and self._market_type == "future":
+                if self._sandbox:
+                    n_ledger = self._engine.flatten_all_positions(
+                        self._prices, exchange=ex, is_sandbox=True
+                    )
+                    closed_syms, canceled, errs = self._flatten_exchange_book(ex)
+                    parts = [f"杠杆 {prev_leverage}x→{req.leverage}x: 已平掉 {n_ledger} 个策略仓位"]
+                    if closed_syms:
+                        parts.append(f"另平掉 {len(closed_syms)} 个交易所遗留持仓")
+                    if canceled:
+                        parts.append(f"撤销 {canceled} 笔挂单")
+                    if errs:
+                        parts.append(f"部分操作异常: {'; '.join(errs[:3])}")
+                    self._connect_notice = "；".join(parts)
+                    if errs:
+                        self._last_error = f"杠杆变更自动平仓异常: {'; '.join(errs)}"
+                else:
+                    self._connect_notice = (
+                        f"杠杆 {prev_leverage}x→{req.leverage}x: 实盘为只读模式，"
+                        "未自动平仓，旧持仓将脱离策略管理，请手动处理"
+                    )
 
             # Cleanly reset live account history, risk baseline & strategy PnL upon fresh connection
             self._live_equity_history.clear()
@@ -784,6 +818,77 @@ class DashboardState:
         self._invalidate_snapshot_cache()
         return [_to_strategy_item(s) for s in self._engine.strategies]
 
+    def _flatten_exchange_book(
+        self, exchange: ccxt.Exchange
+    ) -> tuple[list[str], int, list[str]]:
+        """Cancel all open orders, then market-close every position on the exchange.
+
+        Sandbox/testnet only (callers enforce). Returns (closed_symbols,
+        canceled_orders, errors).
+        """
+        closed_positions: list[str] = []
+        close_errors: list[str] = []
+        canceled_orders = 0
+        self._resetting = True
+        try:
+            with self._exchange_io_lock:
+                self._refresh_open_orders(exchange)
+                for o in list(self._live_open_orders):
+                    target_sym = (
+                        f"{o.symbol}:USDT"
+                        if self._market_type == "future" and ":" not in o.symbol
+                        else o.symbol
+                    )
+                    try:
+                        exchange.cancel_order(o.order_id, target_sym)
+                        canceled_orders += 1
+                    except Exception as exc:  # noqa: BLE001
+                        close_errors.append(f"撤单 {o.symbol}#{o.order_id}: {exc}")
+
+                if self._market_type == "future" and hasattr(exchange, "fetch_positions"):
+                    raw_positions: list[dict[str, object]] = []
+                    for attempt in range(2):
+                        try:
+                            raw_positions = exchange.fetch_positions() or []
+                            break
+                        except Exception as exc:  # noqa: BLE001
+                            if attempt == 0:
+                                time.sleep(0.5)
+                            else:
+                                close_errors.append(f"读取持仓失败: {exc}")
+
+                    for p in raw_positions:
+                        contracts = float(p.get("contracts") or 0.0)
+                        if abs(contracts) <= 1e-8:
+                            continue
+                        side_raw = str(p.get("side") or "").lower()
+                        is_short = side_raw == "short" or contracts < 0
+                        close_side = "buy" if is_short else "sell"
+                        raw_sym = str(p.get("symbol") or "")
+                        if not raw_sym:
+                            continue
+                        try:
+                            exchange.create_order(
+                                raw_sym,
+                                "market",
+                                close_side,
+                                abs(contracts),
+                                None,
+                                {"reduceOnly": True},
+                            )
+                            closed_positions.append(raw_sym.replace(":USDT", ""))
+                        except Exception as exc1:  # noqa: BLE001
+                            try:
+                                exchange.create_order(
+                                    raw_sym, "market", close_side, abs(contracts)
+                                )
+                                closed_positions.append(raw_sym.replace(":USDT", ""))
+                            except Exception as exc2:  # noqa: BLE001
+                                close_errors.append(f"平仓 {raw_sym}: {exc2 or exc1}")
+        finally:
+            self._resetting = False
+        return closed_positions, canceled_orders, close_errors
+
     def close_all_and_reset(self) -> dict[str, object]:
         """Close all sandbox exchange positions & orders, reset PnL/fees/logs, and restart clean."""
         exchange = self._exchange
@@ -792,64 +897,9 @@ class DashboardState:
         canceled_orders = 0
 
         if self._mode == "live" and self._sandbox and exchange is not None:
-            self._resetting = True
-            try:
-                with self._exchange_io_lock:
-                    self._refresh_open_orders(exchange)
-                    for o in list(self._live_open_orders):
-                        target_sym = (
-                            f"{o.symbol}:USDT"
-                            if self._market_type == "future" and ":" not in o.symbol
-                            else o.symbol
-                        )
-                        try:
-                            exchange.cancel_order(o.order_id, target_sym)
-                            canceled_orders += 1
-                        except Exception as exc:  # noqa: BLE001
-                            close_errors.append(f"撤单 {o.symbol}#{o.order_id}: {exc}")
-
-                    if self._market_type == "future" and hasattr(exchange, "fetch_positions"):
-                        raw_positions: list[dict[str, object]] = []
-                        for attempt in range(2):
-                            try:
-                                raw_positions = exchange.fetch_positions() or []
-                                break
-                            except Exception as exc:  # noqa: BLE001
-                                if attempt == 0:
-                                    time.sleep(0.5)
-                                else:
-                                    close_errors.append(f"读取持仓失败: {exc}")
-
-                        for p in raw_positions:
-                            contracts = float(p.get("contracts") or 0.0)
-                            if abs(contracts) <= 1e-8:
-                                continue
-                            side_raw = str(p.get("side") or "").lower()
-                            is_short = side_raw == "short" or contracts < 0
-                            close_side = "buy" if is_short else "sell"
-                            raw_sym = str(p.get("symbol") or "")
-                            if not raw_sym:
-                                continue
-                            try:
-                                exchange.create_order(
-                                    raw_sym,
-                                    "market",
-                                    close_side,
-                                    abs(contracts),
-                                    None,
-                                    {"reduceOnly": True},
-                                )
-                                closed_positions.append(raw_sym.replace(":USDT", ""))
-                            except Exception as exc1:  # noqa: BLE001
-                                try:
-                                    exchange.create_order(
-                                        raw_sym, "market", close_side, abs(contracts)
-                                    )
-                                    closed_positions.append(raw_sym.replace(":USDT", ""))
-                                except Exception as exc2:  # noqa: BLE001
-                                    close_errors.append(f"平仓 {raw_sym}: {exc2 or exc1}")
-            finally:
-                self._resetting = False
+            closed_positions, canceled_orders, close_errors = self._flatten_exchange_book(
+                exchange
+            )
 
         self._engine.reset(clear_ticks=False)
         self._live_equity_history.clear()
@@ -1262,6 +1312,7 @@ class DashboardState:
             risk_tripped=risk_st.tripped,
             risk_reason=risk_st.trip_reason,
             maker_fill_rate_pct=self._engine.maker_fill_rate_pct,
+            notice=self._connect_notice,
         )
 
     def _build_public_exchange(self, exchange_id: str) -> ccxt.Exchange:

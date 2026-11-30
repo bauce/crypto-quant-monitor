@@ -7,6 +7,8 @@ let isEditingAlloc = false;
 let latestAvailableCapital = 10000;
 let latestStrategyMaxPct = {};
 let latestStrategies = [];
+let lastConn = null;
+let lastPositionCount = 0;
 let latestMarkets = [];
 let latestLogs = [];
 let tooltipPinned = false;
@@ -212,6 +214,8 @@ function renderSparkline(values, isUp) {
 
 function renderSnapshot(data) {
   const conn = data.connection;
+  lastConn = conn;
+  lastPositionCount = (data.positions || []).length;
   const badge = document.getElementById("mode-badge");
   if (conn.mode === "live" && conn.connected) {
     const typeLbl = conn.market_type === "future" ? `永续合约(${conn.leverage}x)` : "现货";
@@ -1000,11 +1004,33 @@ document.getElementById("api-form").addEventListener("submit", async (e) => {
       sandbox: document.getElementById("sandbox").checked,
       remember: document.getElementById("remember").checked,
     };
-    await fetch("/api/connect", {
+    // A+C: leverage change while old positions exist → confirm auto-flatten first.
+    payload.flatten_on_leverage_change = false;
+    const openCount = lastPositionCount;
+    if (
+      lastConn &&
+      lastConn.connected &&
+      payload.market_type === "future" &&
+      payload.sandbox &&
+      lastConn.leverage !== payload.leverage &&
+      openCount > 0
+    ) {
+      payload.flatten_on_leverage_change = confirm(
+        `杠杆 ${lastConn.leverage}x → ${payload.leverage}x\n\n` +
+          `检测到 ${openCount} 个存量仓位。重连会重置策略台账，旧仓位将脱离策略管理。\n\n` +
+          `「确定」= 先自动市价平掉全部旧仓位（含遗留持仓与挂单），再以新杠杆连接\n` +
+          `「取消」= 保留旧仓位继续连接（需自行手动平仓）`,
+      );
+    }
+    const res = await fetch("/api/connect", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
+    const connResult = await res.json().catch(() => null);
+    if (connResult && connResult.notice) {
+      alert(connResult.notice);
+    }
     await fetchSnapshot();
   } finally {
     btn.disabled = false;
