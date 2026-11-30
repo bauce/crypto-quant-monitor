@@ -572,3 +572,48 @@ def test_software_hard_stop_closes_leg_without_exchange_stop_order() -> None:
     assert "BTC/USDT" not in pro.pro_legs, "software stop must close the short leg"
     assert pro.pro_stop_cooldowns.get("BTC/USDT", (0, 0))[0] == -1
     assert any(c[1] == "buy" for c in created), "should have bought to cover the short"
+
+
+def test_reconcile_4045_force_closes_leg() -> None:
+    """On -4045 (max stop orders) the reconcile force-closes the leg with a market order."""
+    calls: list[tuple[str, str]] = []
+
+    class _CapExchange:
+        def set_leverage(self, lev: int, sym: str) -> None:
+            pass
+
+        def amount_to_precision(self, sym: str, amt: float) -> str:
+            return f"{amt:.4f}"
+
+        def price_to_precision(self, sym: str, p: float) -> str:
+            return f"{p:.2f}"
+
+        def fetch_open_orders(self, sym=None):  # type: ignore[no-untyped-def]
+            return []
+
+        def cancel_order(self, oid: str, sym: str) -> dict[str, str]:
+            return {"id": oid}
+
+        def create_order(
+            self, sym, order_type, side, amount, price=None, params=None
+        ):  # type: ignore[no-untyped-def]
+            calls.append((order_type, side))
+            if order_type == "STOP_MARKET":
+                raise RuntimeError('binance {"code":-4045,"msg":"Reach max stop order limit."}')
+            return {"id": "o1", "status": "closed", "average": 9900.0, "filled": amount}
+
+    engine = LiveStrategyEngine(SYMS)
+    engine.use_maker_orders = False
+    pro = next(s for s in engine.strategies if s.id == "futures-pro-v4")
+    pro.status = "running"
+    pro.allocated_capital = 10_000.0
+    pro.pro_legs["BTC/USDT"] = (-1.0, 10000.0)
+
+    prices = {s: 100.0 for s in SYMS}
+    prices["BTC/USDT"] = 9900.0  # below the 18% stop, so software stop stays quiet
+    engine._reconcile_stop_orders_locked(_CapExchange(), True, prices)  # type: ignore[arg-type]
+    time.sleep(0.05)
+
+    assert "BTC/USDT" not in pro.pro_legs, "leg must be force-closed on -4045"
+    assert any(c[0] == "market" and c[1] == "buy" for c in calls), "should buy to cover"
+    assert pro.pro_stop_cooldowns.get("BTC/USDT", (0, 0))[0] == -1

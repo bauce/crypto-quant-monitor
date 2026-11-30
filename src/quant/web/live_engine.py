@@ -951,15 +951,19 @@ class LiveStrategyEngine:
         self,
         exchange: ccxt.Exchange | None,
         can_send: bool,
+        prices: dict[str, float],
     ) -> None:
         """Re-place missing protective hard-stops for the multi-leg trend strategies.
 
         A hard-stop placement that failed earlier (e.g. -4045 max-stop-order limit)
         would otherwise leave a leg unhedged until the next rebalance. This periodic
         pass re-checks each leg's symbol for a matching tagged stop and re-places it.
+        On -4045 (per-symbol algo-order cap) it force-closes the leg instead, since
+        it cannot be hedged.
         """
         if not can_send or not self.hard_stop_enabled or exchange is None:
             return
+        now = time.monotonic()
         for s in self._strategies:
             if s.status != "running" or s.allocated_capital <= 0:
                 continue
@@ -986,7 +990,7 @@ class LiveStrategyEngine:
                     # failures must not spam the notification bot every 3 minutes.
                     self.last_order_error = f"{_c.upper()} {_s} 保护性止损单异常: {reason}"
 
-                self._place_hard_stop_order(
+                result = self._place_hard_stop_order(
                     exchange,
                     fut_sym,
                     entry_side,
@@ -997,6 +1001,19 @@ class LiveStrategyEngine:
                     stop_order_tag=tag,
                     on_error=_on_stop_err,
                 )
+                if result == "failed:4045":
+                    # Cannot hedge this leg (per-symbol stop-order cap reached):
+                    # close it immediately with a reduce-only market order and block
+                    # instant re-entry for 15 min.
+                    self._close_single_pro_leg_locked(
+                        s,
+                        sym,
+                        prices,
+                        exchange,
+                        can_send,
+                        note=f"止损单超限(-4045)，已市价全平 {sym}",
+                    )
+                    s.pro_stop_cooldowns[sym] = (-1 if qty < 0 else 1, now + 900.0)
 
     def on_market_tick(
         self,
@@ -1106,7 +1123,7 @@ class LiveStrategyEngine:
                 now_mono = time.monotonic()
                 if now_mono - self._last_stop_reconcile_ts >= STOP_RECONCILE_INTERVAL_SEC:
                     self._last_stop_reconcile_ts = now_mono
-                    self._reconcile_stop_orders_locked(exchange, can_send_testnet_order)
+                    self._reconcile_stop_orders_locked(exchange, can_send_testnet_order, prices)
 
     def _settle_perp_funding_locked(
         self,
@@ -1446,6 +1463,92 @@ class LiveStrategyEngine:
         if stopped_dirs:
             s.last_trade_mono = now
 
+    def _close_single_pro_leg_locked(
+        self,
+        s: RuntimeStrategy,
+        sym: str,
+        prices: dict[str, float],
+        exchange: ccxt.Exchange | None,
+        send_order: bool,
+        note: str = "",
+    ) -> None:
+        """Close one pro-leg with a reduce-only market order and sync the ledger."""
+        signed_qty, entry_p = s.pro_legs.get(sym, (0.0, 0.0))
+        cur_p = prices.get(sym, entry_p)
+        if cur_p <= 0 or abs(signed_qty) <= 1e-8:
+            return
+        slip_bps = self._estimate_slip_bps(sym)
+        slip_ratio = slip_bps / 10_000.0
+        side_str: Literal["BUY", "SELL"] = "SELL" if signed_qty > 0 else "BUY"
+        exec_p = (
+            cur_p * (1.0 - slip_ratio) if signed_qty > 0 else cur_p * (1.0 + slip_ratio)
+        )
+        gross_pnl = signed_qty * (exec_p - entry_p)
+        notional = abs(signed_qty) * exec_p
+        fee = notional * self._fee_rate
+        s.realized_pnl += gross_pnl
+        s.fees_paid += fee
+        s.trades_count += 1
+        s.pro_legs.pop(sym, None)
+
+        def _rollback_close(
+            _s: RuntimeStrategy = s,
+            _sym: str = sym,
+            _qty: float = signed_qty,
+            _ep: float = entry_p,
+            _pnl: float = gross_pnl,
+            _fee: float = fee,
+        ) -> None:
+            with self._lock:
+                _s.pro_legs[_sym] = (_qty, _ep)
+                _s.realized_pnl -= _pnl
+                _s.fees_paid = max(0.0, _s.fees_paid - _fee)
+                _s.trades_count = max(0, _s.trades_count - 1)
+
+        on_fill_cb, on_fail_cb = self._guarded_fill(_rollback_close)
+        eff_lev = self.leverage if self.market_type == "future" else 1
+        status = self._dispatch_testnet_order(
+            exchange,
+            send_order,
+            sym,
+            side_str,
+            abs(signed_qty),
+            self.market_type,
+            eff_lev,
+            cancel_stop_orders=True,
+            order_qty_scale=self.order_qty_scale,
+            on_fill=on_fill_cb,
+            reduce_only=True,
+            exchange_lock=self._exchange_io_lock,
+            on_order_error=self._handle_order_error,
+            on_notice=self._push_notice,
+            on_exec_fail=on_fail_cb,
+            stop_order_tag=self._stop_tag_for(s.id),
+        )
+        self._record_log_locked(
+            LiveLogRecord(
+                timestamp=format_md_hms(),
+                strategy_id=s.id,
+                strategy_name=s.name,
+                symbol=sym,
+                side=side_str,
+                price=round(exec_p, 4),
+                signal_price=round(cur_p, 4),
+                qty=round(abs(signed_qty), 5),
+                notional_usdt=round(notional, 2),
+                fee=round(fee, 4),
+                fee_rate_pct=round(self._fee_rate * 100.0, 3),
+                slippage_usdt=round(notional * slip_ratio, 4),
+                slippage_bps=slip_bps,
+                realized_pnl=round(gross_pnl - fee, 2),
+                order_type="MARKET",
+                status=status,
+            )
+        )
+        s.last_trade_mono = time.monotonic()
+        if note:
+            self._push_notice(note)
+
     def _close_all_pro_legs_locked(
         self,
         s: RuntimeStrategy,
@@ -1453,77 +1556,8 @@ class LiveStrategyEngine:
         exchange: ccxt.Exchange | None,
         send_order: bool,
     ) -> None:
-        for sym, (signed_qty, entry_p) in list(s.pro_legs.items()):
-            cur_p = prices.get(sym, entry_p)
-            if cur_p <= 0 or abs(signed_qty) <= 1e-8:
-                continue
-            slip_bps = self._estimate_slip_bps(sym)
-            slip_ratio = slip_bps / 10_000.0
-            side_str: Literal["BUY", "SELL"] = "SELL" if signed_qty > 0 else "BUY"
-            exec_p = (
-                cur_p * (1.0 - slip_ratio) if signed_qty > 0 else cur_p * (1.0 + slip_ratio)
-            )
-            gross_pnl = signed_qty * (exec_p - entry_p)
-            notional = abs(signed_qty) * exec_p
-            fee = notional * self._fee_rate
-            s.realized_pnl += gross_pnl
-            s.fees_paid += fee
-            s.trades_count += 1
-
-            def _rollback_close(
-                _s: RuntimeStrategy = s,
-                _sym: str = sym,
-                _qty: float = signed_qty,
-                _ep: float = entry_p,
-                _pnl: float = gross_pnl,
-                _fee: float = fee,
-            ) -> None:
-                with self._lock:
-                    _s.pro_legs[_sym] = (_qty, _ep)
-                    _s.realized_pnl -= _pnl
-                    _s.fees_paid = max(0.0, _s.fees_paid - _fee)
-                    _s.trades_count = max(0, _s.trades_count - 1)
-
-            on_fill_cb, on_fail_cb = self._guarded_fill(_rollback_close)
-            eff_lev = self.leverage if self.market_type == "future" else 1
-            status = self._dispatch_testnet_order(
-                exchange,
-                send_order,
-                sym,
-                side_str,
-                abs(signed_qty),
-                self.market_type,
-                eff_lev,
-                cancel_stop_orders=True,
-                order_qty_scale=self.order_qty_scale,
-                on_fill=on_fill_cb,
-                reduce_only=True,
-                exchange_lock=self._exchange_io_lock,
-                on_order_error=self._handle_order_error,
-                on_notice=self._push_notice,
-                on_exec_fail=on_fail_cb,
-                stop_order_tag=self._stop_tag_for(s.id),
-            )
-            self._record_log_locked(
-                LiveLogRecord(
-                    timestamp=format_md_hms(),
-                    strategy_id=s.id,
-                    strategy_name=s.name,
-                    symbol=sym,
-                    side=side_str,
-                    price=round(exec_p, 4),
-                    signal_price=round(cur_p, 4),
-                    qty=round(abs(signed_qty), 5),
-                    notional_usdt=round(notional, 2),
-                    fee=round(fee, 4),
-                    fee_rate_pct=round(self._fee_rate * 100.0, 3),
-                    slippage_usdt=round(notional * slip_ratio, 4),
-                    slippage_bps=slip_bps,
-                    realized_pnl=round(gross_pnl - fee, 2),
-                    order_type="MARKET",
-                    status=status,
-                )
-            )
+        for sym in list(s.pro_legs.keys()):
+            self._close_single_pro_leg_locked(s, sym, prices, exchange, send_order)
         s.pro_legs.clear()
         s.unrealized_pnl = 0.0
         s.last_trade_mono = time.monotonic()
@@ -3226,11 +3260,15 @@ class LiveStrategyEngine:
         exchange_lock: threading.Lock | None = None,
         stop_order_tag: str = "",
         on_error: Callable[[str], None] | None = None,
-    ) -> None:
-        """Place exchange-side STOP_MARKET reduceOnly protective order."""
+    ) -> str:
+        """Place exchange-side STOP_MARKET reduceOnly protective order.
+
+        Returns ``"placed"`` on success, ``"skipped"`` when there is nothing to
+        do, or ``"failed:4045"`` / ``"failed:other"`` when both attempts failed.
+        """
         fmt_qty = LiveStrategyEngine._format_order_qty(exchange, order_symbol, qty)
         if fmt_qty <= 1e-6 or ref_price <= 0.0 or stop_loss_pct <= 0.0:
-            return
+            return "skipped"
         # Only replace OUR previous protective stop for this symbol (multi-strategy
         # same-symbol safety); failures are alerted, never silent.
         LiveStrategyEngine._cancel_symbol_stop_orders(
@@ -3269,6 +3307,7 @@ class LiveStrategyEngine:
                 exchange.create_order(
                     order_symbol, "STOP_MARKET", close_side, fmt_qty, None, params_full
                 )
+            return "placed"
         except Exception as exc:  # noqa: BLE001
             try:
                 with ctx:
@@ -3280,9 +3319,15 @@ class LiveStrategyEngine:
                         None,
                         params_basic,
                     )
+                return "placed"
             except Exception as exc2:  # noqa: BLE001
                 if on_error is not None:
                     on_error(f"硬止损挂单两次失败: {exc2} (首次: {exc})")
+                return (
+                    "failed:4045"
+                    if ("-4045" in str(exc2) or "-4045" in str(exc))
+                    else "failed:other"
+                )
 
     @staticmethod
     def _dispatch_testnet_order(
