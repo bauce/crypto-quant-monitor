@@ -1108,6 +1108,16 @@ class DashboardState:
     def get_strategy_analytics(self, days: int = 30) -> list[StrategyAttribution]:
         return self._db.get_strategy_analytics(days=days)
 
+    def flush_state(self) -> None:
+        """Persist runtime state and close the DB engine (used before in-place restart).
+
+        Deliberately does NOT stop the worker/WebSocket threads: ``os.execv`` will
+        replace the whole process image anyway, and stopping those threads here can
+        block indefinitely on network teardown.
+        """
+        self._save_runtime_state()
+        self._db.close()
+
     def stop_background_loop(self) -> None:
         """Gracefully stop 7x24 worker, WebSocket streams, SQLite store, and flush state."""
         self._stop_user_ws()

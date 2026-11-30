@@ -219,7 +219,7 @@ def create_app(state: DashboardState | None = None) -> FastAPI:
         def _restart() -> None:
             time.sleep(1.2)
             try:
-                dashboard_state.stop_background_loop()
+                dashboard_state.flush_state()
             except Exception:  # noqa: BLE001
                 pass
             os.execv(sys.executable, [sys.executable, *sys.argv])
