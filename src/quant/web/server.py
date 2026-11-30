@@ -6,6 +6,9 @@ import asyncio
 import base64
 import os
 import secrets
+import sys
+import threading
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -203,6 +206,26 @@ def create_app(state: DashboardState | None = None) -> FastAPI:
         if updated is None:
             raise HTTPException(status_code=404, detail=f"Strategy '{strategy_id}' not found")
         return updated
+
+    @app.post("/api/strategies/{strategy_id}/notify", response_model=StrategyItem)
+    def toggle_strategy_notify(strategy_id: str) -> StrategyItem:
+        updated = dashboard_state.toggle_strategy_notify(strategy_id)
+        if updated is None:
+            raise HTTPException(status_code=404, detail=f"Strategy '{strategy_id}' not found")
+        return updated
+
+    @app.post("/api/system/restart")
+    def restart_system() -> dict[str, object]:
+        def _restart() -> None:
+            time.sleep(1.2)
+            try:
+                dashboard_state.stop_background_loop()
+            except Exception:  # noqa: BLE001
+                pass
+            os.execv(sys.executable, [sys.executable, *sys.argv])
+
+        threading.Thread(target=_restart, daemon=True).start()
+        return {"ok": True, "detail": "正在重启后端服务（约 2 秒后生效）…"}
 
     @app.post("/api/strategies/{strategy_id}/allocation", response_model=StrategyItem)
     def update_strategy_allocation(strategy_id: str, req: AllocationRequest) -> StrategyItem:

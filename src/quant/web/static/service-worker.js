@@ -5,7 +5,7 @@
  * loads and the dashboard shows its offline/connection error banner.
  */
 
-const CACHE_NAME = "quant-monitor-shell-v1";
+const CACHE_NAME = "quant-monitor-shell-v2";
 const SHELL_ASSETS = [
   "/",
   "/static/styles.css",
@@ -58,17 +58,21 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Static assets: cache-first.
+  // Static assets: cache-first, keyed without the cache-busting query string.
   event.respondWith(
-    caches.match(req).then((cached) => {
-      if (cached) return cached;
-      return fetch(req).then((resp) => {
-        if (resp && resp.status === 200 && resp.type === "basic") {
-          const copy = resp.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
-        }
-        return resp;
+    (() => {
+      const cacheKey = new URL(req.url);
+      cacheKey.search = "";
+      return caches.match(cacheKey).then((cached) => {
+        if (cached) return cached;
+        return fetch(req).then((resp) => {
+          if (resp && resp.status === 200 && resp.type === "basic") {
+            const copy = resp.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(cacheKey, copy));
+          }
+          return resp;
+        });
       });
-    })
+    })()
   );
 });

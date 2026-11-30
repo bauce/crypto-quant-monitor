@@ -226,9 +226,10 @@
               </label>
               <div class="btn-group">
                 <button type="submit" class="btn btn-primary btn-sm">测试并保存</button>
+                <button type="button" id="btn-restart-server" class="btn btn-outline btn-sm" title="保存数据库配置后重启后端，使新数据库生效">重启后端服务</button>
               </div>
             </div>
-            <span class="meta-text" style="color:#94a3b8;">保存后写入 db_config.json，需重启服务生效</span>
+            <span class="meta-text" style="color:#94a3b8;">保存后写入 db_config.json，再点击「重启后端服务」使新数据库生效</span>
           </div>
         </form>
         <div id="db-feedback" class="meta-text" style="margin-top:8px;"></div>
@@ -482,6 +483,6 @@
   </nav>
 
   <div id="log-tooltip" class="log-tooltip hidden"></div>
-  <script src="/static/app.js?v=18"></script>
+  <script src="/static/app.js?v=19"></script>
 </body>
 </html>

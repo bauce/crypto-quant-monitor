@@ -488,9 +488,16 @@ function renderStrategyCards() {
               ${running ? "运行中" : "已暂停"}
             </span>
           </div>
-          <button class="btn btn-outline btn-sm" onclick="toggleStrategy('${s.id}')">
-            ${running ? "暂停平仓" : "启动追击"}
-          </button>
+          <div class="btn-group">
+            <button class="btn btn-outline btn-sm" onclick="toggleStrategy('${s.id}')">
+              ${running ? "暂停平仓" : "启动追击"}
+            </button>
+            <button
+              class="btn btn-ghost btn-sm"
+              title="${s.notify_enabled ? "该策略成交会推送通知，点击关闭" : "该策略成交推送已关闭，点击开启"}"
+              onclick="toggleStrategyNotify('${s.id}')"
+            >${s.notify_enabled ? "🔔" : "🔕"}</button>
+          </div>
         </div>
         <div class="strategy-metrics">
           <span>标的: <strong>${s.symbol}</strong></span>
@@ -584,6 +591,15 @@ async function toggleStrategy(strategyId) {
   });
   await fetchSnapshot();
 }
+
+async function toggleStrategyNotify(strategyId) {
+  await fetch(`/api/strategies/${encodeURIComponent(strategyId)}/notify`, {
+    method: "POST",
+  });
+  await fetchSnapshot();
+}
+
+window.toggleStrategyNotify = toggleStrategyNotify;
 
 async function cancelOrder(orderId, symbol) {
   await fetch(
@@ -1199,6 +1215,34 @@ if (dbForm) {
 }
 
 window.switchSettingsTab = switchSettingsTab;
+
+const restartBtn = document.getElementById("btn-restart-server");
+if (restartBtn) {
+  restartBtn.addEventListener("click", async () => {
+    if (
+      !confirm("重启后端服务？重启期间监控台会短暂断线（约 2 秒），策略状态与持仓会自动恢复。")
+    ) {
+      return;
+    }
+    const fb = document.getElementById("db-feedback");
+    restartBtn.disabled = true;
+    restartBtn.textContent = "重启中...";
+    try {
+      await fetch("/api/system/restart", { method: "POST" });
+      if (fb) {
+        fb.textContent = "✅ 正在重启后端服务… 请稍候刷新页面。";
+        fb.style.color = "#10b981";
+      }
+    } catch (err) {
+      if (fb) {
+        fb.textContent = "❌ 重启请求失败（服务可能已在重启）";
+        fb.style.color = "#f43f5e";
+      }
+      restartBtn.disabled = false;
+      restartBtn.textContent = "重启后端服务";
+    }
+  });
+}
 
 document.body.dataset.activeView = activeMobileView;
 fetchSnapshot();

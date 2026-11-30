@@ -212,6 +212,8 @@ class RuntimeStrategy:
     funding_income_total: float = 0.0
     # True when the delta-neutral spot hedge leg is open (long spot + short perp)
     carry_spot_leg: bool = False
+    # Per-strategy trade webhook toggle (grid strategies can be very chatty)
+    notify_enabled: bool = True
 
     @property
     def total_pnl(self) -> float:
@@ -472,6 +474,16 @@ class LiveStrategyEngine:
                         s.status = "paused"
                     else:
                         s.status = "running"
+                    s.last_updated = _now_hms()
+                    return s
+        return None
+
+    def toggle_notify(self, strategy_id: str) -> RuntimeStrategy | None:
+        """Toggle per-strategy trade webhook notifications on/off."""
+        with self._lock:
+            for s in self._strategies:
+                if s.id == strategy_id:
+                    s.notify_enabled = not s.notify_enabled
                     s.last_updated = _now_hms()
                     return s
         return None
@@ -1170,6 +1182,7 @@ class LiveStrategyEngine:
                         "entry_funding_bucket": s.entry_funding_bucket,
                         "funding_income_total": s.funding_income_total,
                         "carry_spot_leg": s.carry_spot_leg,
+                        "notify_enabled": s.notify_enabled,
                         "pro_legs": {
                             sym: [float(qty), float(ep)]
                             for sym, (qty, ep) in s.pro_legs.items()
@@ -1251,6 +1264,7 @@ class LiveStrategyEngine:
                     s.entry_funding_bucket = int(item.get("entry_funding_bucket") or 0)
                     s.funding_income_total = float(item.get("funding_income_total") or 0.0)
                     s.carry_spot_leg = bool(item.get("carry_spot_leg") or False)
+                    s.notify_enabled = bool(item.get("notify_enabled", True))
                     raw_legs = item.get("pro_legs")
                     s.pro_legs = {}
                     if isinstance(raw_legs, dict):

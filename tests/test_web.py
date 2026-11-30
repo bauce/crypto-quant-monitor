@@ -110,6 +110,26 @@ def test_toggle_and_bulk_aggressive_controls() -> None:
     assert r_missing.status_code == 404
 
 
+def test_strategy_notify_toggle_and_persistence() -> None:
+    state = _demo_state()
+    client = TestClient(create_app(state))
+
+    snap = client.get("/api/snapshot").json()
+    by_id = {s["id"]: s for s in snap["strategies"]}
+    assert by_id["grid-eth"]["notify_enabled"] is True
+
+    r = client.post("/api/strategies/grid-eth/notify")
+    assert r.status_code == 200
+    assert r.json()["notify_enabled"] is False
+
+    # Persisted across a state round-trip (snapshot reflects the toggle)
+    snap2 = client.get("/api/snapshot").json()
+    assert {s["id"]: s for s in snap2["strategies"]}["grid-eth"]["notify_enabled"] is False
+
+    r2 = client.post("/api/strategies/grid-eth/notify")
+    assert r2.json()["notify_enabled"] is True
+
+
 def test_live_engine_tracks_market_surge_and_opens_positions() -> None:
     state = _demo_state()
     base = {sym: 100.0 for sym in DEFAULT_SYMBOLS}

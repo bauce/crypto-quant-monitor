@@ -228,6 +228,7 @@ class StrategyItem(BaseModel):
     position_summary: str = "空仓待命"
     signal_summary: str
     last_updated: str
+    notify_enabled: bool = True
 
 
 class AllocationRequest(BaseModel):
@@ -320,6 +321,7 @@ def _to_strategy_item(s: RuntimeStrategy) -> StrategyItem:
         position_summary=s.position_summary,
         signal_summary=s.signal_summary,
         last_updated=s.last_updated,
+        notify_enabled=s.notify_enabled,
     )
 
 
@@ -701,6 +703,13 @@ class DashboardState:
             self._invalidate_snapshot_cache()
         return _to_strategy_item(updated) if updated else None
 
+    def toggle_strategy_notify(self, strategy_id: str) -> StrategyItem | None:
+        updated = self._engine.toggle_notify(strategy_id)
+        if updated:
+            self._save_runtime_state()
+            self._invalidate_snapshot_cache()
+        return _to_strategy_item(updated) if updated else None
+
     def set_all_aggressive(self, running: bool) -> list[StrategyItem]:
         self._engine.set_all_aggressive(
             running, self._prices, exchange=self._exchange, is_sandbox=self._sandbox
@@ -927,7 +936,7 @@ class DashboardState:
             )
 
     def _on_engine_trade(self, rec: LiveLogRecord) -> None:
-        """Persist executed trades to SQLite and emit optional Webhook notification."""
+        """Persist executed trades to the database and emit optional Webhook notification."""
         if rec.status == "FILLED":
             self._account_dirty = True
         try:
@@ -950,9 +959,18 @@ class DashboardState:
 
         cfg = self._risk_guard.config
         if cfg.notify_trades and cfg.webhook_url.strip():
+            strat = next((s for s in self._engine.strategies if s.id == rec.strategy_id), None)
+            if strat is not None and not strat.notify_enabled:
+                return
+            if rec.realized_pnl is not None and rec.realized_pnl > 0:
+                icon = "🟢"
+            elif rec.realized_pnl is not None and rec.realized_pnl < 0:
+                icon = "🔴"
+            else:
+                icon = "⚪"
             pnl_txt = f" · 结算 {rec.realized_pnl:+.2f}U" if rec.realized_pnl is not None else ""
             msg = (
-                f"[{rec.strategy_name}] {rec.side} {rec.symbol}\n"
+                f"{icon} [{rec.strategy_name}] {rec.side} {rec.symbol}\n"
                 f"价格: ${rec.price:,.4f} | 名义金额: ${rec.notional_usdt:,.2f} | "
                 f"类型: {rec.order_type}{pnl_txt}"
             )
