@@ -24,6 +24,7 @@ dependencies = [
 [dependency-groups]
 dev = [
     "jupyterlab>=4.2.0",
+    "optuna>=5.1.0",
     "pytest>=8.3.0",
     "ruff>=0.7.0",
 ]

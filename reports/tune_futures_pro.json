@@ -1,0 +1,132 @@
+{
+ "folds": [
+  {
+   "fold": 1,
+   "train_score": 0.3928673882052033,
+   "oos_tuned": 0.09574752709918521,
+   "oos_default": 0.021282749921125887,
+   "best_params": {
+    "tsmom_min_score": 0.2764277473506348,
+    "donchian_window": 144,
+    "atr_mult": 6.381365662431269,
+    "target_daily_vol": 0.024192199235463445,
+    "max_gross_leverage": 1.8615456283507101,
+    "max_single_weight": 1.0471242355776913,
+    "rebalance_every": 30,
+    "turnover_buffer": 0.13775594386438406,
+    "w_tsmom": 0.14108725583735388,
+    "w_chandelier": 0.13586386637786113,
+    "w_supertrend_6h": 0.12777794065905904,
+    "w_supertrend_8h": 0.5929210188742583,
+    "st_target_daily_vol": 0.02447834367118138,
+    "stop_cooldown_bars": 0
+   }
+  },
+  {
+   "fold": 2,
+   "train_score": 0.5478804124736382,
+   "oos_tuned": -0.059362624066417236,
+   "oos_default": -0.20274457877754992,
+   "best_params": {
+    "tsmom_min_score": 0.42044852733789007,
+    "donchian_window": 672,
+    "atr_mult": 3.133274396486856,
+    "target_daily_vol": 0.024668102683623603,
+    "max_gross_leverage": 2.1824122047622416,
+    "max_single_weight": 1.447860292955691,
+    "rebalance_every": 66,
+    "turnover_buffer": 0.06357460372820367,
+    "w_tsmom": 0.00848857034475961,
+    "w_chandelier": 0.07391906779652543,
+    "w_supertrend_6h": 0.16153484569178028,
+    "w_supertrend_8h": 0.40024408812962964,
+    "st_target_daily_vol": 0.009152301322687916,
+    "stop_cooldown_bars": 36
+   }
+  },
+  {
+   "fold": 3,
+   "train_score": -0.3593758264891424,
+   "oos_tuned": 0.04952039260647334,
+   "oos_default": 0.14047123953308316,
+   "best_params": {
+    "tsmom_min_score": 0.4033649150283598,
+    "donchian_window": 240,
+    "atr_mult": 5.058289134800418,
+    "target_daily_vol": 0.012665940303734477,
+    "max_gross_leverage": 1.81204424429778,
+    "max_single_weight": 1.3915548212876971,
+    "rebalance_every": 72,
+    "turnover_buffer": 0.11302817111045374,
+    "w_tsmom": 0.354114678703434,
+    "w_chandelier": 0.1059544192779323,
+    "w_supertrend_6h": 0.16147365158428773,
+    "w_supertrend_8h": 0.13576138967360937,
+    "st_target_daily_vol": 0.009216224726773114,
+    "stop_cooldown_bars": 24
+   }
+  },
+  {
+   "fold": 4,
+   "train_score": -0.5166664791275573,
+   "oos_tuned": 0.1072540838255105,
+   "oos_default": 0.14825513197243168,
+   "best_params": {
+    "tsmom_min_score": 0.40063355560625247,
+    "donchian_window": 384,
+    "atr_mult": 5.70837145065239,
+    "target_daily_vol": 0.0221003951244993,
+    "max_gross_leverage": 2.5452897476783005,
+    "max_single_weight": 1.311761822423704,
+    "rebalance_every": 48,
+    "turnover_buffer": 0.1122236442692275,
+    "w_tsmom": 0.008031330584621077,
+    "w_chandelier": 0.19701916366052202,
+    "w_supertrend_6h": 0.25871487160892775,
+    "w_supertrend_8h": 0.2540368796378109,
+    "st_target_daily_vol": 0.01462146017759122,
+    "stop_cooldown_bars": 60
+   }
+  },
+  {
+   "fold": 5,
+   "train_score": -0.28526615386687126,
+   "oos_tuned": 0.05169653273362229,
+   "oos_default": 0.1937518994626901,
+   "best_params": {
+    "tsmom_min_score": 0.07800211933820686,
+    "donchian_window": 336,
+    "atr_mult": 3.74969844679048,
+    "target_daily_vol": 0.024577562584613417,
+    "max_gross_leverage": 2.526702623462277,
+    "max_single_weight": 0.7744088229074089,
+    "rebalance_every": 72,
+    "turnover_buffer": 0.13217297101793823,
+    "w_tsmom": 0.016817527934805676,
+    "w_chandelier": 0.08420163643048906,
+    "w_supertrend_6h": 0.1554493660248309,
+    "w_supertrend_8h": 0.21870472311706468,
+    "st_target_daily_vol": 0.02318509169188821,
+    "stop_cooldown_bars": 36
+   }
+  }
+ ],
+ "params_space_trials": 24,
+ "summary": {
+  "oos_tuned": [
+   0.09574752709918521,
+   -0.059362624066417236,
+   0.04952039260647334,
+   0.1072540838255105,
+   0.05169653273362229
+  ],
+  "oos_default": [
+   0.021282749921125887,
+   -0.20274457877754992,
+   0.14047123953308316,
+   0.14825513197243168,
+   0.1937518994626901
+  ],
+  "generated_at": "2026-11-30T11:32:16.706061+00:00"
+ }
+}

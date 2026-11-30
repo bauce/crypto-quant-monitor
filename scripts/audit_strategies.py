@@ -15,6 +15,7 @@ from quant.backtest.futures_engine import (
     verify_extension_invariance,
     verify_zero_lookahead,
 )
+from quant.backtest.monte_carlo import bootstrap_trade_returns
 from quant.strategies.futures_pro import (
     FuturesProConfig,
     generate_futures_pro_weights,
@@ -124,20 +125,37 @@ def audit_fidelity_ablation(u18: dict[str, pd.DataFrame]) -> None:
     )
 
     variants = [
-        ("Baseline (proxy funding, no stops, no constraints)", dict(
+        ("Baseline (proxy funding, no stops, no constraints)", bt_real_taker, dict(
             use_intrabar_stops=False)),
-        ("+ Realized funding", dict(funding_map=funding, use_intrabar_stops=False)),
-        ("+ Realized funding + intrabar Chandelier stops", dict(funding_map=funding)),
-        ("+ Realized funding + stops + listing constraints", dict(
+        ("+ Realized funding", bt_real_taker, dict(
+            funding_map=funding, use_intrabar_stops=False)),
+        ("+ Realized funding + intrabar Chandelier stops", bt_real_taker, dict(
+            funding_map=funding)),
+        ("+ Realized funding + stops + listing constraints", bt_real_taker, dict(
             funding_map=funding, constraints=constraints)),
+        (
+            "+ stops + constraints + 48h stop re-entry cooldown",
+            bt_real_taker.model_copy(update={"stop_cooldown_bars": 48}),
+            dict(funding_map=funding, constraints=constraints),
+        ),
     ]
-    for label, kwargs in variants:
-        res = run_futures_pro_backtest(u18, cfg_cons, bt_real_taker, **kwargs)
+    for label, bcfg, kwargs in variants:
+        res = run_futures_pro_backtest(u18, cfg_cons, bcfg, **kwargs)
         m = res.metrics
+        closed = [t for t in res.trades if t.closed]
+        mc_txt = ""
+        if closed:
+            mc = bootstrap_trade_returns(np.array([t.net_contrib for t in closed]))
+            mc_txt = (
+                f" | MC50 {mc.total_return[1]:+6.1%} "
+                f"[P5 {mc.total_return[0]:+.1%}, P95 {mc.total_return[2]:+.1%}], "
+                f"DD95 {mc.max_drawdown[2]:.0%}, P(loss) {mc.prob_losing:.0%}"
+            )
         print(
-            f"  {label:<52} | Ret {m.total_return:+6.1%}, Sh {m.sharpe_ratio:.2f}, "
+            f"  {label:<55} | Ret {m.total_return:+6.1%}, Sh {m.sharpe_ratio:.2f}, "
             f"DD {m.max_drawdown:.1%}, Liq {m.liquidated}, TO {m.total_turnover:.1f}x, "
-            f"Fund {m.total_funding_pnl:+.2%}, Stops {m.total_stop_exits}"
+            f"Fund {m.total_funding_pnl:+.2%}, Stops {m.total_stop_exits}, "
+            f"Cool {m.total_cooldown_skips}{mc_txt}"
         )
 
 
