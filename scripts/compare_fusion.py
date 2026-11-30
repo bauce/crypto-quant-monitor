@@ -83,15 +83,14 @@ def _fusion(**overrides: object) -> Callable[[dict[str, pd.DataFrame]], pd.DataF
 def build_variants() -> list[tuple[str, Callable[[dict[str, pd.DataFrame]], pd.DataFrame]]]:
     return [
         ("FuturesPro V5", lambda d: generate_futures_pro_weights(d, FuturesProConfig())),
-        ("Fusion V1 (full)", _fusion()),
-        ("Fusion -regime", _fusion(use_regime_filter=False)),
+        ("Fusion V1 (default)", _fusion()),
+        ("Fusion +dynamic", _fusion(use_dynamic_weights=True)),
+        ("Fusion +regime", _fusion(use_regime_filter=True)),
         ("Fusion -forecast", _fusion(w_forecast=0.0)),
         ("Fusion -reversal", _fusion(w_reversal=0.0)),
         ("Fusion -whale", _fusion(w_whale=0.0)),
-        ("Fusion -dynamic", _fusion(use_dynamic_weights=False)),
         ("Fusion trend-only", _fusion(
             w_trend=1.0, w_reversal=0.0, w_forecast=0.0, w_whale=0.0,
-            use_dynamic_weights=False,
         )),
     ]
 

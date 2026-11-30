@@ -61,22 +61,26 @@ class FusionConfig(BaseModel):
     whale_breakout_span: int = Field(default=96, ge=12)
 
     # --- dynamic weighting -------------------------------------------------
-    use_dynamic_weights: bool = Field(default=True)
+    # Dynamic rolling-Sharpe re-weighting overfits in-sample and hurts OOS on real
+    # data, so it defaults OFF. Re-enable only with a dedicated walk-forward check.
+    use_dynamic_weights: bool = Field(default=False)
     perf_window: int = Field(default=336, ge=24)
 
     # --- macro regime filter ----------------------------------------------
-    use_regime_filter: bool = Field(default=True)
+    # The OHLCV-proxy regime was net-negative in backtests; default OFF until real
+    # cross-market data (SPX/DXY/GLD/VIX) is wired in. The machinery stays available.
+    use_regime_filter: bool = Field(default=False)
     regime: RegimeConfig = Field(default_factory=RegimeConfig)
     regime_leverage_floor: float = Field(
         default=0.4, ge=0.0, le=1.0, description="Min leverage multiplier in risk-off."
     )
 
     # --- sizing / rebalancing ---------------------------------------------
-    target_daily_vol: float = Field(default=0.02, gt=0.005, le=0.15)
+    target_daily_vol: float = Field(default=0.015, gt=0.005, le=0.15)
     max_gross_leverage: float = Field(default=1.75, gt=0.5, le=12.0)
     max_single_weight: float = Field(default=0.6, gt=0.1, le=3.0)
     rebalance_every: int = Field(default=24, ge=1)
-    turnover_buffer: float = Field(default=0.06, ge=0.0)
+    turnover_buffer: float = Field(default=0.12, ge=0.0)
     bars_per_day: int = Field(default=24, gt=0)
 
 
