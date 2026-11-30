@@ -8,7 +8,6 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from starlette.websockets import WebSocketDisconnect
 
 from quant.web.database import Database
 from quant.web.live_engine import (
@@ -856,21 +855,34 @@ def test_health_and_optional_dashboard_basic_auth(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setenv("DASHBOARD_USER", "admin")
     monkeypatch.setenv("DASHBOARD_PASSWORD", "secret123")
 
-    # /health stays exempt for cloud liveness probes
+    # /health stays exempt; the dashboard VIEW (GET) is public, mutations are gated.
     assert client.get("/health").status_code == 200
-    assert client.get("/").status_code == 401
-    assert client.get("/api/snapshot").status_code == 401
+    assert client.get("/").status_code == 200
+    assert client.get("/api/snapshot").status_code == 200
 
+    # A state-changing POST (settings/mutation) requires the password.
+    assert client.post("/api/strategies/all/stop").status_code == 401
     bad_tok = base64.b64encode(b"admin:wrong").decode("ascii")
     assert (
-        client.get("/api/snapshot", headers={"Authorization": f"Basic {bad_tok}"}).status_code
+        client.post(
+            "/api/strategies/all/stop", headers={"Authorization": f"Basic {bad_tok}"}
+        ).status_code
         == 401
     )
 
     good_tok = base64.b64encode(b"admin:secret123").decode("ascii")
-    assert client.get("/", headers={"Authorization": f"Basic {good_tok}"}).status_code == 200
     assert (
-        client.get("/api/snapshot", headers={"Authorization": f"Basic {good_tok}"}).status_code
+        client.post(
+            "/api/strategies/all/stop", headers={"Authorization": f"Basic {good_tok}"}
+        ).status_code
+        == 200
+    )
+    # Sensitive settings GET (database config) is also password-gated.
+    assert client.get("/api/settings/database").status_code == 401
+    assert (
+        client.get(
+            "/api/settings/database", headers={"Authorization": f"Basic {good_tok}"}
+        ).status_code
         == 200
     )
 
@@ -1424,18 +1436,13 @@ def test_frontend_websocket_snapshot_stream_and_auth(monkeypatch: pytest.MonkeyP
         assert "pnl" in snap
         assert len(snap["markets"]) == len(DEFAULT_SYMBOLS)
 
+    # The snapshot WS stays public even when DASHBOARD_PASSWORD is set (read-only
+    # dashboard data; no token/basic-auth needed).
     monkeypatch.setenv("DASHBOARD_USER", "admin")
     monkeypatch.setenv("DASHBOARD_PASSWORD", "pw123")
-    with pytest.raises(WebSocketDisconnect):
-        with client.websocket_connect("/ws/snapshot") as ws:
-            ws.receive_json()
-
-    tok = base64.b64encode(b"admin:pw123").decode("ascii")
-    with client.websocket_connect(
-        "/ws/snapshot", headers={"Authorization": f"Basic {tok}"}
-    ) as ws:
-        snap_auth = ws.receive_json()
-        assert snap_auth["pnl"]["total_equity"] > 0
+    with client.websocket_connect("/ws/snapshot") as ws:
+        snap2 = ws.receive_json()
+        assert snap2["pnl"]["total_equity"] > 0
 
 
 def test_account_risk_guard_trips_pauses_strategies_and_formats_webhooks() -> None:
@@ -2765,34 +2772,17 @@ def test_display_tz_falls_back_on_invalid_timezone(
     assert display_tz().utcoffset(None).total_seconds() == 8 * 3600
 
 
-def test_ws_auth_accepts_query_token_and_subprotocol(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_ws_snapshot_is_public(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DASHBOARD_USER", "admin")
     monkeypatch.setenv("DASHBOARD_PASSWORD", "pw123")
     client = TestClient(create_app(_demo_state()))
 
-    with pytest.raises(WebSocketDisconnect):
-        with client.websocket_connect("/ws/snapshot") as ws:
-            ws.receive_json()
-
-    with pytest.raises(WebSocketDisconnect):
-        with client.websocket_connect("/ws/snapshot?token=wrong") as ws:
-            ws.receive_json()
-
-    with client.websocket_connect("/ws/snapshot?token=pw123") as ws:
+    # The snapshot WebSocket only broadcasts read-only dashboard data, so it is
+    # public even when DASHBOARD_PASSWORD is set (no token needed).
+    with client.websocket_connect("/ws/snapshot") as ws:
         snap = ws.receive_json()
         assert snap["connection"]["mode"] == "demo"
-
-    b64 = base64.b64encode(b"admin:pw123").decode("ascii")
-    with client.websocket_connect(
-        "/ws/snapshot", headers={"Sec-WebSocket-Protocol": f"quant-b64-{b64}"}
-    ) as ws:
-        snap2 = ws.receive_json()
-        assert "pnl" in snap2
-
-    with client.websocket_connect(
-        "/ws/snapshot", headers={"Sec-WebSocket-Protocol": "quant-token-pw123"}
-    ) as ws:
-        assert ws.receive_json()["connection"]["mode"] == "demo"
+        assert "pnl" in snap
 
 
 def test_non_ascii_dashboard_password_basic_auth_works(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2801,12 +2791,17 @@ def test_non_ascii_dashboard_password_basic_auth_works(monkeypatch: pytest.Monke
     client = TestClient(create_app(_demo_state()))
 
     good = base64.b64encode("admin:密钥é123".encode()).decode("ascii")
-    good_resp = client.get("/api/snapshot", headers={"Authorization": f"Basic {good}"})
+    good_resp = client.post(
+        "/api/strategies/all/stop", headers={"Authorization": f"Basic {good}"}
+    )
     assert good_resp.status_code == 200
 
     bad = base64.b64encode("admin:密钥é999".encode()).decode("ascii")
     assert (
-        client.get("/api/snapshot", headers={"Authorization": f"Basic {bad}"}).status_code == 401
+        client.post(
+            "/api/strategies/all/stop", headers={"Authorization": f"Basic {bad}"}
+        ).status_code
+        == 401
     )
 
 

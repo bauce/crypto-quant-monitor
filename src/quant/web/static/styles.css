@@ -1088,3 +1088,47 @@ th {
   padding: 0 0 14px;
   border: none;
 }
+
+/* --- password auth modal ------------------------------------------------ */
+.auth-modal {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.55);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 1000;
+}
+.auth-modal-box {
+  background: var(--card-bg, #161a22);
+  border: 1px solid var(--border, #2a2f3a);
+  border-radius: 12px;
+  padding: 20px 22px;
+  width: min(360px, 90vw);
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.5);
+}
+.auth-modal-box h3 {
+  margin: 0 0 6px;
+  font-size: 16px;
+}
+.auth-modal-hint {
+  margin: 0 0 14px;
+  color: var(--muted, #8b93a1);
+  font-size: 13px;
+}
+.auth-modal-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--border, #2a2f3a);
+  background: var(--input-bg, #0f1319);
+  color: inherit;
+  font-size: 14px;
+}
+.auth-modal-actions {
+  display: flex;
+  gap: 10px;
+  justify-content: flex-end;
+  margin-top: 14px;
+}

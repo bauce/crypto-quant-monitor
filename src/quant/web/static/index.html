@@ -485,6 +485,25 @@
   </nav>
 
   <div id="log-tooltip" class="log-tooltip hidden"></div>
-  <script src="/static/app.js?v=22"></script>
+
+  <div id="auth-modal" class="auth-modal hidden">
+    <div class="auth-modal-box">
+      <h3>需要访问密码</h3>
+      <p class="auth-modal-hint">修改设置、资金分配、交易开关等操作需要面板密码。</p>
+      <input
+        type="password"
+        id="auth-password"
+        class="auth-modal-input"
+        placeholder="输入面板密码"
+        autocomplete="current-password"
+      />
+      <div class="auth-modal-actions">
+        <button type="button" id="auth-cancel" class="btn btn-outline">取消</button>
+        <button type="button" id="auth-submit" class="btn btn-primary">确认</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=23"></script>
 </body>
 </html>

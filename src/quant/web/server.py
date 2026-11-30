@@ -37,19 +37,13 @@ STATIC_DIR = Path(__file__).parent / "static"
 
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
+# Read-only dashboard data is public; these GET paths still expose sensitive
+# configuration and are password-gated like the state-changing (POST) endpoints.
+_SENSITIVE_GET_PATHS = frozenset({"/api/settings/database", "/api/orders/orphans/scan"})
+
 
 def _password_enabled() -> bool:
     return bool(os.getenv("DASHBOARD_PASSWORD", "").strip())
-
-
-def _check_password(candidate: str) -> bool:
-    """Constant-time password compare (utf-8 encoded so non-ASCII never raises)."""
-    expected_pw = os.getenv("DASHBOARD_PASSWORD", "").strip()
-    if not expected_pw:
-        return True
-    return secrets.compare_digest(
-        (candidate or "").encode("utf-8"), expected_pw.encode("utf-8")
-    )
 
 
 def _public_bind_warning() -> str:
@@ -63,7 +57,8 @@ def _public_bind_warning() -> str:
     if (host and host not in _LOOPBACK_HOSTS) or (not host and os.getenv("PORT")):
         return (
             "安全警告: 服务疑似监听公网地址且未设置 DASHBOARD_PASSWORD，"
-            "任何人可访问交易面板。请设置环境变量 DASHBOARD_PASSWORD 后重启。"
+            "任何人不仅能查看面板、还能修改设置（API 密钥/数据库/风控/资金分配）。"
+            "请设置环境变量 DASHBOARD_PASSWORD 后重启。"
         )
     return ""
 
@@ -85,37 +80,21 @@ def _is_basic_auth_valid(auth_header: str) -> bool:
     return False
 
 
+def _unauthorized_response() -> Response:
+    return Response(
+        status_code=401,
+        headers={"WWW-Authenticate": 'Basic realm="Quant Monitor"'},
+        content="Unauthorized",
+    )
+
+
 def _ws_auth_result(websocket: WebSocket) -> tuple[bool, str | None]:
     """Authorize a WS handshake; returns (ok, subprotocol_to_echo).
 
-    Browsers cannot set Authorization on WebSocket handshakes unless Basic-auth
-    is cached, so additionally accept the password via `?token=` query param or a
-    `Sec-WebSocket-Protocol` entry (`quant-token-<password>` /
-    `quant-b64-<base64(user:pw)>`), echoing the chosen entry back on accept.
+    The snapshot WebSocket only broadcasts read-only dashboard data (same payload
+    as the public GET /api/snapshot), so it is public like the other GET endpoints.
     """
-    if not _password_enabled():
-        return True, None
-    if _is_basic_auth_valid(websocket.headers.get("Authorization", "")):
-        return True, None
-    token = websocket.query_params.get("token", "")
-    if token and _check_password(token):
-        return True, None
-    for proto in websocket.headers.get("sec-websocket-protocol", "").split(","):
-        p = proto.strip()
-        if not p:
-            continue
-        if p.startswith("quant-token-"):
-            if _check_password(p[len("quant-token-"):]):
-                return True, p
-        elif p.startswith("quant-b64-"):
-            try:
-                decoded = base64.b64decode(p[len("quant-b64-"):]).decode("utf-8")
-                _, _, pw = decoded.partition(":")
-                if _check_password(pw):
-                    return True, p
-            except Exception:  # noqa: BLE001
-                continue
-    return False, None
+    return True, None
 
 
 def create_app(state: DashboardState | None = None) -> FastAPI:
@@ -140,16 +119,25 @@ def create_app(state: DashboardState | None = None) -> FastAPI:
         request: Request,
         call_next: Callable[[Request], Awaitable[Response]],
     ) -> Response:
-        if request.url.path == "/health" or _is_basic_auth_valid(
-            request.headers.get("Authorization", "")
-        ):
+        # /health stays exempt for cloud liveness probes.
+        if request.url.path == "/health":
             return await call_next(request)
 
-        return Response(
-            status_code=401,
-            headers={"WWW-Authenticate": 'Basic realm="Quant Monitor"'},
-            content="Unauthorized",
-        )
+        auth_header = request.headers.get("Authorization", "")
+        # Public read access: GET/HEAD/OPTIONS are open for the dashboard view,
+        # except sensitive settings reads (database config, orphan-order scan).
+        if request.method in ("GET", "HEAD", "OPTIONS"):
+            if request.url.path in _SENSITIVE_GET_PATHS and not _is_basic_auth_valid(
+                auth_header
+            ):
+                return _unauthorized_response()
+            return await call_next(request)
+
+        # Everything else (POST/PUT/DELETE/PATCH) mutates state or settings and
+        # requires the dashboard password when DASHBOARD_PASSWORD is configured.
+        if not _is_basic_auth_valid(auth_header):
+            return _unauthorized_response()
+        return await call_next(request)
 
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 

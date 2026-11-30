@@ -967,7 +967,10 @@ class LiveStrategyEngine:
             for sym, (qty, entry_p) in list(legs.items()):
                 if abs(qty) < 1e-8 or entry_p <= 0.0:
                     continue
-                if self._has_protective_stop(exchange, sym, tag):
+                # pro_legs keys are base symbols ("ETH/USDT"); the exchange order
+                # needs the futures market id ("ETH/USDT:USDT").
+                fut_sym = f"{sym}:USDT" if self.market_type == "future" and ":" not in sym else sym
+                if self._has_protective_stop(exchange, fut_sym, tag):
                     continue
                 entry_side = "sell" if qty < 0 else "buy"
                 close_side = "buy" if qty < 0 else "sell"
@@ -977,7 +980,7 @@ class LiveStrategyEngine:
 
                 self._place_hard_stop_order(
                     exchange,
-                    sym,
+                    fut_sym,
                     entry_side,
                     abs(qty),
                     entry_p,

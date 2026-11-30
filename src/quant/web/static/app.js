@@ -17,6 +17,73 @@ let strategyFilter = "all";
 let equityRange = "live";
 let lastAnalyticsTs = 0;
 
+// --- dashboard password auth (settings/mutations are gated server-side) ------
+let _dashAuthHeader = ""; // "Basic <b64>", in-memory for this session
+
+function _openAuthModal() {
+  return new Promise((resolve) => {
+    const modal = document.getElementById("auth-modal");
+    const input = document.getElementById("auth-password");
+    const submit = document.getElementById("auth-submit");
+    const cancel = document.getElementById("auth-cancel");
+    if (!modal || !input) {
+      resolve(null);
+      return;
+    }
+    modal.classList.remove("hidden");
+    input.value = "";
+    input.focus();
+
+    const cleanup = () => {
+      modal.classList.add("hidden");
+      submit.removeEventListener("click", onSubmit);
+      cancel.removeEventListener("click", onCancel);
+      input.removeEventListener("keydown", onKey);
+    };
+    const onSubmit = () => {
+      cleanup();
+      resolve(input.value);
+    };
+    const onCancel = () => {
+      cleanup();
+      resolve(null);
+    };
+    const onKey = (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        onSubmit();
+      }
+    };
+
+    submit.addEventListener("click", onSubmit);
+    cancel.addEventListener("click", onCancel);
+    input.addEventListener("keydown", onKey);
+  });
+}
+
+function _authFetch(url, options) {
+  const opts = Object.assign({}, options || {});
+  const applyHeader = () => {
+    opts.headers = Object.assign({}, (options && options.headers) || {});
+    if (_dashAuthHeader) opts.headers.Authorization = _dashAuthHeader;
+  };
+  applyHeader();
+  return window._rawFetch(url, opts).then(async (res) => {
+    if (res.status !== 401) return res;
+    _dashAuthHeader = "";
+    const pw = await _openAuthModal();
+    if (pw === null || pw === "") return res;
+    _dashAuthHeader = "Basic " + btoa("admin:" + pw);
+    applyHeader();
+    return window._rawFetch(url, opts);
+  });
+}
+
+if (!window._rawFetch) {
+  window._rawFetch = window.fetch.bind(window);
+  window.fetch = _authFetch;
+}
+
 function escHtml(val) {
   return String(val ?? "")
     .replaceAll("&", "&amp;")
@@ -1209,13 +1276,7 @@ function connectSnapshotWs() {
   }
   if (document.hidden) return;
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  let wsUrl = `${proto}//${location.host}/ws/snapshot`;
-  // Optional fallback for browsers/clients without cached Basic auth:
-  // set localStorage "quant-ws-token" to the dashboard password.
-  try {
-    const wsToken = window.localStorage.getItem("quant-ws-token");
-    if (wsToken) wsUrl += `?token=${encodeURIComponent(wsToken)}`;
-  } catch (_e) {}
+  const wsUrl = `${proto}//${location.host}/ws/snapshot`;
   try {
     const ws = new WebSocket(wsUrl);
     snapshotWs = ws;

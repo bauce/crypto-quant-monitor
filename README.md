@@ -32,8 +32,8 @@ uv sync --dev
 
 | 变量名 | 说明 | 默认值 |
 | :--- | :--- | :--- |
-| `DASHBOARD_PASSWORD` | **强烈建议设置**：启用 HTTP Basic Auth 访问密码保护 | 未设置（关闭鉴权） |
-| `DASHBOARD_USER` | Basic Auth 登录用户名 | `admin` |
+| `DASHBOARD_PASSWORD` | **公网部署强烈建议设置**：为「设置 / 交易修改」操作启用 Basic Auth 密码（面板查看保持公开） | 未设置（所有操作均无鉴权） |
+| `DASHBOARD_USER` | Basic Auth 登录用户名（默认 `admin`） | `admin` |
 | `QUANT_STATE_DIR` | 数据库与策略运行态持久化目录（建议挂载持久化卷） | `.`（镜像内设为 `/data`） |
 | `DATABASE_URL` | 统一关系数据库连接串（SQLite / PostgreSQL / MySQL），也可在网页「设置 → 数据库」里配置 | `sqlite:///<QUANT_STATE_DIR>/quant.db` |
 | `PORT` | 云平台自动注入的监听端口 | `8000` |
@@ -44,4 +44,4 @@ uv sync --dev
 
 1. **选择非美国节点**：Binance 合约行情与交易接口对美国 IP 有限制，部署云平台时请选择 **新加坡（Singapore）、东京（Tokyo）、香港或法兰克福（Frankfurt）** 节点（或在页面「API 配置」中填写代理）。
 2. **挂载 `/data` 持久化卷**：将云平台持久化存储（Volume / Persistent Disk）挂载到 `/data` 并配合 `QUANT_STATE_DIR=/data`，容器重启后你的模拟盘配置和运行状态会自动保留。
-3. **开启密码保护**：公网部署时请务必配置 `DASHBOARD_PASSWORD`，健康检查探针可直接使用免鉴权的 `GET /health`。
+3. **开启密码保护**：公网部署时请务必配置 `DASHBOARD_PASSWORD`。面板**查看**（净值/持仓/日志）保持公开，但**修改设置**（API 密钥、数据库、风控、资金分配、交易开关等写操作）需要输入该密码；健康检查探针可直接使用免鉴权的 `GET /health`。
