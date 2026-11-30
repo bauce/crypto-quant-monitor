@@ -1175,6 +1175,27 @@ async function loadDatabaseSettings() {
   }
 }
 
+function collectDatabasePayload() {
+  return {
+    dialect: document.getElementById("db-dialect").value,
+    host: document.getElementById("db-host").value.trim(),
+    port: Number(document.getElementById("db-port").value) || 0,
+    database: document.getElementById("db-name").value.trim(),
+    user: document.getElementById("db-user").value.trim(),
+    password: document.getElementById("db-password").value,
+    migrate: document.getElementById("db-migrate").checked,
+  };
+}
+
+async function saveDatabaseConfig() {
+  const resp = await fetch("/api/settings/database", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(collectDatabasePayload()),
+  });
+  return await resp.json();
+}
+
 const dbForm = document.getElementById("db-form");
 if (dbForm) {
   dbForm.addEventListener("submit", async (e) => {
@@ -1184,20 +1205,7 @@ if (dbForm) {
     btn.disabled = true;
     btn.textContent = "测试中...";
     try {
-      const resp = await fetch("/api/settings/database", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          dialect: document.getElementById("db-dialect").value,
-          host: document.getElementById("db-host").value.trim(),
-          port: Number(document.getElementById("db-port").value) || 0,
-          database: document.getElementById("db-name").value.trim(),
-          user: document.getElementById("db-user").value.trim(),
-          password: document.getElementById("db-password").value,
-          migrate: document.getElementById("db-migrate").checked,
-        }),
-      });
-      const data = await resp.json();
+      const data = await saveDatabaseConfig();
       if (data.ok) {
         const rows = data.migrated_rows > 0 ? `，已迁移 ${data.migrated_rows} 行数据` : "";
         fb.textContent = `✅ 连接成功，已保存 ${data.url}${rows}（重启服务后生效）`;
@@ -1219,13 +1227,51 @@ window.switchSettingsTab = switchSettingsTab;
 const restartBtn = document.getElementById("btn-restart-server");
 if (restartBtn) {
   restartBtn.addEventListener("click", async () => {
-    if (
-      !confirm("重启后端服务？重启期间监控台会短暂断线（约 2 秒），策略状态与持仓会自动恢复。")
-    ) {
-      return;
-    }
     const fb = document.getElementById("db-feedback");
     restartBtn.disabled = true;
+    restartBtn.textContent = "保存中...";
+
+    // 1. Automatically test-and-save the current database config first.
+    let saveData;
+    try {
+      saveData = await saveDatabaseConfig();
+    } catch (err) {
+      if (fb) {
+        fb.textContent = "❌ 保存数据库配置失败（请检查后端是否在线）";
+        fb.style.color = "#f43f5e";
+      }
+      restartBtn.disabled = false;
+      restartBtn.textContent = "重启后端服务";
+      return;
+    }
+    if (!saveData.ok) {
+      if (fb) {
+        fb.textContent = `❌ 数据库配置无效，未重启: ${saveData.detail}`;
+        fb.style.color = "#f43f5e";
+      }
+      restartBtn.disabled = false;
+      restartBtn.textContent = "重启后端服务";
+      return;
+    }
+
+    // 2. Prompt before restarting.
+    const migrated = saveData.migrated_rows > 0 ? `\n已迁移 ${saveData.migrated_rows} 行数据` : "";
+    if (
+      !confirm(
+        `数据库配置已保存：${saveData.url}${migrated}\n\n确认重启后端服务使新配置生效？` +
+          "重启期间约 2 秒断线，策略状态与持仓会自动恢复。"
+      )
+    ) {
+      if (fb) {
+        fb.textContent = "✅ 数据库配置已保存（未重启，稍后可直接点击「重启后端服务」）";
+        fb.style.color = "#10b981";
+      }
+      restartBtn.disabled = false;
+      restartBtn.textContent = "重启后端服务";
+      return;
+    }
+
+    // 3. Restart.
     restartBtn.textContent = "重启中...";
     try {
       await fetch("/api/system/restart", { method: "POST" });

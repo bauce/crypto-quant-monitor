@@ -58,21 +58,19 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Static assets: cache-first, keyed without the cache-busting query string.
+  // Static assets: network-first, falling back to the cached shell. This keeps the
+  // live dashboard fresh when online while still loading from cache when offline.
+  const cacheKey = new URL(req.url);
+  cacheKey.search = "";
   event.respondWith(
-    (() => {
-      const cacheKey = new URL(req.url);
-      cacheKey.search = "";
-      return caches.match(cacheKey).then((cached) => {
-        if (cached) return cached;
-        return fetch(req).then((resp) => {
-          if (resp && resp.status === 200 && resp.type === "basic") {
-            const copy = resp.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(cacheKey, copy));
-          }
-          return resp;
-        });
-      });
-    })()
+    fetch(req)
+      .then((resp) => {
+        if (resp && resp.status === 200 && resp.type === "basic") {
+          const copy = resp.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(cacheKey, copy));
+        }
+        return resp;
+      })
+      .catch(() => caches.match(cacheKey))
   );
 });
