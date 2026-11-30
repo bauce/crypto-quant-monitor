@@ -34,8 +34,11 @@ uv sync --dev
 | :--- | :--- | :--- |
 | `DASHBOARD_PASSWORD` | **强烈建议设置**：启用 HTTP Basic Auth 访问密码保护 | 未设置（关闭鉴权） |
 | `DASHBOARD_USER` | Basic Auth 登录用户名 | `admin` |
-| `QUANT_STATE_DIR` | API 配置与策略运行态持久化目录（建议挂载持久化卷） | `.`（镜像内设为 `/data`） |
+| `QUANT_STATE_DIR` | 数据库与策略运行态持久化目录（建议挂载持久化卷） | `.`（镜像内设为 `/data`） |
+| `DATABASE_URL` | 统一关系数据库连接串（SQLite / PostgreSQL / MySQL），也可在网页「设置 → 数据库」里配置 | `sqlite:///<QUANT_STATE_DIR>/quant.db` |
 | `PORT` | 云平台自动注入的监听端口 | `8000` |
+
+> 数据统一存进关系数据库（默认 SQLite，可配 PostgreSQL / MySQL）：API 凭证、风控配置、策略运行态、净值曲线与成交记录。网页顶部「⚙️ 设置」面板管理 API / 风控通知 / 数据库三项配置。网页已支持 PWA（可安装到主屏，离线时显示缓存的静态壳）。
 
 ### 重要提示
 

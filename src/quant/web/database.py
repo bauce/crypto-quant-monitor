@@ -1,0 +1,542 @@
+"""Unified relational persistence layer (SQLite / PostgreSQL / MySQL).
+
+The monitoring dashboard previously scattered state across three JSON/SQLite
+files (``.env.api.json``, ``.env.runtime_state.json`` and ``quant_history.db``).
+This module consolidates all of it into a single relational database behind one
+SQLAlchemy Core engine, selected by ``DATABASE_URL`` (or ``db_config.json``).
+
+Supported dialects:
+
+* ``sqlite:///path/to.db``  (default local fallback)
+* ``postgresql+psycopg://user:pass@host:port/db``
+* ``mysql+pymysql://user:pass@host:port/db``
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import threading
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel
+from sqlalchemy import (
+    Column,
+    Float,
+    Index,
+    Integer,
+    MetaData,
+    String,
+    Table,
+    Text,
+    create_engine,
+    delete,
+    insert,
+    select,
+    text,
+    update,
+)
+from sqlalchemy.engine import Engine
+from sqlalchemy.pool import StaticPool
+
+from quant.web.timeutil import display_tz
+
+HistoryRange = Literal["1h", "24h", "7d", "30d"]
+
+_RANGE_SECONDS: dict[str, int] = {
+    "1h": 3600,
+    "24h": 86_400,
+    "7d": 7 * 86_400,
+    "30d": 30 * 86_400,
+}
+
+_DB_CONFIG_FILE = "db_config.json"
+
+_EMPTY_MEMORY_URLS = {"sqlite://", "sqlite:///:memory:"}
+
+
+class HistoryEquityPoint(BaseModel):
+    timestamp: str
+    equity: float
+
+
+class StrategyAttribution(BaseModel):
+    strategy_id: str
+    strategy_name: str
+    trades_count: int
+    closed_trades: int
+    wins: int
+    win_rate_pct: float
+    profit_factor: float
+    total_realized_pnl: float
+    total_fees: float
+    avg_slippage_bps: float
+    maker_ratio_pct: float
+
+
+def resolve_database_url(state_dir: Path | None = None) -> str:
+    """Resolve the active database URL: env -> db_config.json -> sqlite default."""
+    env_url = os.environ.get("DATABASE_URL", "").strip()
+    if env_url:
+        return env_url
+
+    base = (state_dir or Path(os.getenv("QUANT_STATE_DIR", "."))).expanduser()
+    config_path = base / _DB_CONFIG_FILE
+    if config_path.exists():
+        try:
+            data = json.loads(config_path.read_text(encoding="utf-8"))
+            saved = (data.get("database_url") or "").strip()
+            if saved:
+                return saved
+        except Exception:  # noqa: BLE001
+            pass
+
+    return f"sqlite:///{base / 'quant.db'}"
+
+
+def build_database_url(
+    *,
+    dialect: str,
+    host: str,
+    port: int,
+    database: str,
+    user: str,
+    password: str,
+) -> str:
+    """Build a SQLAlchemy URL from the settings-page connection fields."""
+    if dialect == "sqlite":
+        return f"sqlite:///{database or 'quant.db'}"
+    if dialect == "postgresql":
+        driver = "psycopg"
+    elif dialect == "mysql":
+        driver = "pymysql"
+    else:
+        raise ValueError(f"Unsupported database dialect: {dialect}")
+
+    cred = f"{user}:{password}@" if user else ""
+    host_part = host or "127.0.0.1"
+    port_part = int(port) if port else (5432 if dialect == "postgresql" else 3306)
+    return f"{dialect}+{driver}://{cred}{host_part}:{port_part}/{database or 'quant'}"
+
+
+def split_database_url(url: str) -> dict[str, Any]:
+    """Best-effort parse of a SQLAlchemy URL into settings-page fields."""
+    from urllib.parse import unquote, urlsplit
+
+    info: dict[str, Any] = {
+        "url": url,
+        "dialect": "sqlite",
+        "host": "",
+        "port": 0,
+        "database": "",
+        "user": "",
+    }
+    if url.startswith("sqlite"):
+        info["dialect"] = "sqlite"
+        info["database"] = url.split(":///", 1)[-1] if ":///" in url else ""
+        return info
+
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return info
+
+    scheme = parts.scheme.split("+")[0]
+    info["dialect"] = scheme
+    info["host"] = parts.hostname or ""
+    info["port"] = parts.port or (5432 if scheme == "postgresql" else 3306)
+    info["database"] = unquote((parts.path or "/").lstrip("/"))
+    info["user"] = unquote(parts.username or "")
+    return info
+
+
+def test_database_url(url: str) -> str | None:
+    """Probe a database URL with ``SELECT 1``; return an error string, else None."""
+    if url in _EMPTY_MEMORY_URLS:
+        return None
+    if url.startswith("sqlite"):
+        probe = create_engine(url, future=True)
+    else:
+        probe = create_engine(
+            url, pool_pre_ping=True, future=True, connect_args={"connect_timeout": 5}
+        )
+    try:
+        with probe.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        return None
+    except Exception as exc:  # noqa: BLE001
+        return f"{type(exc).__name__}: {exc}"
+    finally:
+        probe.dispose()
+
+
+def save_database_config(state_dir: Path | None, url: str) -> Path:
+    """Persist a new database URL to ``db_config.json`` (takes effect on restart)."""
+    base = (state_dir or Path(os.environ.get("QUANT_STATE_DIR", "."))).expanduser()
+    base.mkdir(parents=True, exist_ok=True)
+    config_path = base / _DB_CONFIG_FILE
+    config_path.write_text(json.dumps({"database_url": url}, indent=2), encoding="utf-8")
+    return config_path
+
+
+class Database:
+    """Thread-safe relational store for settings, runtime state, equity & trades."""
+
+    def __init__(self, url: str) -> None:
+        self.url = url
+        if url in _EMPTY_MEMORY_URLS:
+            engine_kwargs: dict[str, Any] = {
+                "connect_args": {"check_same_thread": False},
+                "poolclass": StaticPool,
+            }
+        else:
+            engine_kwargs = {"pool_pre_ping": True}
+        self._engine: Engine = create_engine(url, future=True, **engine_kwargs)
+        self._lock = threading.Lock()
+        self._last_eq_ts: dict[str, int] = {}
+
+        meta = MetaData()
+        self._settings = Table(
+            "app_settings",
+            meta,
+            Column("key", String(120), primary_key=True),
+            Column("value", Text, nullable=False),
+            Column("updated_at", Integer, nullable=False),
+        )
+        self._runtime = Table(
+            "runtime_state",
+            meta,
+            Column("id", Integer, primary_key=True),
+            Column("payload", Text, nullable=False),
+            Column("updated_at", Integer, nullable=False),
+        )
+        self._equity = Table(
+            "equity_points",
+            meta,
+            Column("ts", Integer, primary_key=True),
+            Column("mode", String(16), primary_key=True),
+            Column("equity", Float, nullable=False),
+            Column("strategy_pnl", Float, nullable=False),
+            Column("total_fees", Float, nullable=False),
+        )
+        self._trades = Table(
+            "trade_records",
+            meta,
+            Column("id", Integer, primary_key=True, autoincrement=True),
+            Column("ts", Integer, nullable=False),
+            Column("strategy_id", String(64), nullable=False),
+            Column("strategy_name", String(160), nullable=False),
+            Column("symbol", String(40), nullable=False),
+            Column("side", String(8), nullable=False),
+            Column("price", Float, nullable=False),
+            Column("signal_price", Float, nullable=False),
+            Column("qty", Float, nullable=False),
+            Column("notional_usdt", Float, nullable=False),
+            Column("fee", Float, nullable=False),
+            Column("slippage_bps", Float, nullable=False),
+            Column("realized_pnl", Float, nullable=True),
+            Column("order_type", String(64), nullable=False),
+            Column("is_maker", Integer, nullable=False),
+        )
+        Index("idx_trades_ts", self._trades.c.ts)
+        Index("idx_trades_sid", self._trades.c.strategy_id, self._trades.c.ts)
+        meta.create_all(self._engine)
+
+    # ------------------------------------------------------------------ settings
+
+    def get_setting(self, key: str, default: Any = None) -> Any:
+        with self._lock:
+            with self._engine.connect() as conn:
+                raw = conn.execute(
+                    select(self._settings.c.value).where(self._settings.c.key == key)
+                ).scalar_one_or_none()
+        return json.loads(raw) if raw is not None else default
+
+    def set_setting(self, key: str, value: Any) -> None:
+        payload = json.dumps(value, ensure_ascii=False)
+        now = int(time.time())
+        with self._lock:
+            with self._engine.begin() as conn:
+                exists = conn.execute(
+                    select(self._settings.c.key).where(self._settings.c.key == key)
+                ).scalar_one_or_none()
+                if exists is not None:
+                    conn.execute(
+                        update(self._settings)
+                        .where(self._settings.c.key == key)
+                        .values(value=payload, updated_at=now)
+                    )
+                else:
+                    conn.execute(
+                        insert(self._settings).values(key=key, value=payload, updated_at=now)
+                    )
+
+    def delete_setting(self, key: str) -> None:
+        with self._lock:
+            with self._engine.begin() as conn:
+                conn.execute(delete(self._settings).where(self._settings.c.key == key))
+
+    # ------------------------------------------------------------- runtime state
+
+    def save_runtime_state(self, payload: dict[str, Any]) -> None:
+        data = json.dumps(payload, ensure_ascii=False)
+        now = int(time.time())
+        with self._lock:
+            with self._engine.begin() as conn:
+                exists = conn.execute(
+                    select(self._runtime.c.id).where(self._runtime.c.id == 1)
+                ).scalar_one_or_none()
+                if exists is not None:
+                    conn.execute(
+                        update(self._runtime)
+                        .where(self._runtime.c.id == 1)
+                        .values(payload=data, updated_at=now)
+                    )
+                else:
+                    conn.execute(
+                        insert(self._runtime).values(id=1, payload=data, updated_at=now)
+                    )
+
+    def load_runtime_state(self) -> dict[str, Any] | None:
+        with self._lock:
+            with self._engine.connect() as conn:
+                raw = conn.execute(
+                    select(self._runtime.c.payload).where(self._runtime.c.id == 1)
+                ).scalar_one_or_none()
+        return json.loads(raw) if raw is not None else None
+
+    # ---------------------------------------------------------------- equity/trades
+
+    def record_equity(
+        self,
+        mode: str,
+        equity: float,
+        strategy_pnl: float,
+        total_fees: float,
+        ts: int | None = None,
+        min_interval_sec: int = 60,
+    ) -> bool:
+        now_s = int(ts if ts is not None else time.time())
+        with self._lock:
+            last = self._last_eq_ts.get(mode, 0)
+            if min_interval_sec > 0 and (now_s - last) < min_interval_sec:
+                return False
+            with self._engine.begin() as conn:
+                exists = conn.execute(
+                    select(self._equity.c.ts).where(
+                        self._equity.c.mode == mode, self._equity.c.ts == now_s
+                    )
+                ).scalar_one_or_none()
+                values = {
+                    "equity": float(equity),
+                    "strategy_pnl": float(strategy_pnl),
+                    "total_fees": float(total_fees),
+                }
+                if exists is not None:
+                    conn.execute(
+                        update(self._equity)
+                        .where(self._equity.c.mode == mode, self._equity.c.ts == now_s)
+                        .values(**values)
+                    )
+                else:
+                    conn.execute(
+                        insert(self._equity).values(ts=now_s, mode=mode, **values)
+                    )
+            self._last_eq_ts[mode] = now_s
+        return True
+
+    def record_trade(
+        self,
+        *,
+        strategy_id: str,
+        strategy_name: str,
+        symbol: str,
+        side: str,
+        price: float,
+        signal_price: float,
+        qty: float,
+        notional_usdt: float,
+        fee: float,
+        slippage_bps: float,
+        realized_pnl: float | None,
+        order_type: str,
+        ts: int | None = None,
+    ) -> None:
+        now_s = int(ts if ts is not None else time.time())
+        ot_up = order_type.upper()
+        is_maker = 1 if ("MAKER" in ot_up or "POST-ONLY" in ot_up) else 0
+        with self._lock:
+            with self._engine.begin() as conn:
+                conn.execute(
+                    insert(self._trades).values(
+                        ts=now_s,
+                        strategy_id=strategy_id,
+                        strategy_name=strategy_name,
+                        symbol=symbol,
+                        side=side,
+                        price=float(price),
+                        signal_price=float(signal_price),
+                        qty=float(qty),
+                        notional_usdt=float(notional_usdt),
+                        fee=float(fee),
+                        slippage_bps=float(slippage_bps),
+                        realized_pnl=float(realized_pnl) if realized_pnl is not None else None,
+                        order_type=order_type,
+                        is_maker=is_maker,
+                    )
+                )
+
+    def get_equity_history(
+        self, mode: str, range_key: HistoryRange = "24h"
+    ) -> list[HistoryEquityPoint]:
+        window = _RANGE_SECONDS.get(range_key, 86_400)
+        cutoff = int(time.time()) - window
+        fmt = "%H:%M" if range_key in ("1h", "24h") else "%m-%d %H:%M"
+        with self._lock:
+            with self._engine.connect() as conn:
+                rows = conn.execute(
+                    select(self._equity.c.ts, self._equity.c.equity)
+                    .where(self._equity.c.mode == mode, self._equity.c.ts >= cutoff)
+                    .order_by(self._equity.c.ts.asc())
+                ).fetchall()
+
+        if len(rows) > 180:
+            step = max(1, len(rows) // 180)
+            sampled = rows[::step]
+            if sampled[-1] != rows[-1]:
+                sampled.append(rows[-1])
+            rows = sampled
+
+        tz = display_tz()
+        out: list[HistoryEquityPoint] = []
+        for ts_val, eq_val in rows:
+            ts_str = (
+                datetime.fromtimestamp(int(ts_val), tz=UTC).astimezone(tz).strftime(fmt)
+            )
+            out.append(HistoryEquityPoint(timestamp=ts_str, equity=round(float(eq_val), 2)))
+        return out
+
+    def get_strategy_analytics(self, days: int = 30) -> list[StrategyAttribution]:
+        cutoff = int(time.time()) - max(1, days) * 86_400
+        with self._lock:
+            with self._engine.connect() as conn:
+                rows = conn.execute(
+                    select(
+                        self._trades.c.strategy_id,
+                        self._trades.c.strategy_name,
+                        self._trades.c.fee,
+                        self._trades.c.slippage_bps,
+                        self._trades.c.realized_pnl,
+                        self._trades.c.is_maker,
+                    )
+                    .where(self._trades.c.ts >= cutoff)
+                    .order_by(self._trades.c.id.asc())
+                ).fetchall()
+
+        agg: dict[str, dict[str, object]] = {}
+        for sid, sname, fee, slip, rpnl, is_maker in rows:
+            entry = agg.setdefault(
+                str(sid),
+                {
+                    "name": str(sname),
+                    "trades": 0,
+                    "closed": 0,
+                    "wins": 0,
+                    "gross_win": 0.0,
+                    "gross_loss": 0.0,
+                    "realized": 0.0,
+                    "fees": 0.0,
+                    "slip_sum": 0.0,
+                    "makers": 0,
+                },
+            )
+            entry["name"] = str(sname)
+            entry["trades"] = int(entry["trades"]) + 1
+            entry["fees"] = float(entry["fees"]) + float(fee or 0.0)
+            entry["slip_sum"] = float(entry["slip_sum"]) + float(slip or 0.0)
+            entry["makers"] = int(entry["makers"]) + int(is_maker or 0)
+            if rpnl is not None:
+                pnl_v = float(rpnl)
+                entry["closed"] = int(entry["closed"]) + 1
+                entry["realized"] = float(entry["realized"]) + pnl_v
+                if pnl_v > 0:
+                    entry["wins"] = int(entry["wins"]) + 1
+                    entry["gross_win"] = float(entry["gross_win"]) + pnl_v
+                elif pnl_v < 0:
+                    entry["gross_loss"] = float(entry["gross_loss"]) + abs(pnl_v)
+
+        result: list[StrategyAttribution] = []
+        for sid, d in agg.items():
+            trades = int(d["trades"])
+            closed = int(d["closed"])
+            wins = int(d["wins"])
+            g_win = float(d["gross_win"])
+            g_loss = float(d["gross_loss"])
+            win_rate = round((wins / closed) * 100.0, 1) if closed > 0 else 0.0
+            if g_loss > 1e-9:
+                pf = round(g_win / g_loss, 2)
+            elif g_win > 0:
+                pf = 99.99
+            else:
+                pf = 0.0
+            result.append(
+                StrategyAttribution(
+                    strategy_id=sid,
+                    strategy_name=str(d["name"]),
+                    trades_count=trades,
+                    closed_trades=closed,
+                    wins=wins,
+                    win_rate_pct=win_rate,
+                    profit_factor=pf,
+                    total_realized_pnl=round(float(d["realized"]), 2),
+                    total_fees=round(float(d["fees"]), 4),
+                    avg_slippage_bps=round(float(d["slip_sum"]) / trades, 2) if trades > 0 else 0.0,
+                    maker_ratio_pct=round((int(d["makers"]) / trades) * 100.0, 1)
+                    if trades > 0
+                    else 0.0,
+                )
+            )
+        result.sort(key=lambda r: (r.total_realized_pnl, r.trades_count), reverse=True)
+        return result
+
+    def clear_all(self) -> None:
+        with self._lock:
+            with self._engine.begin() as conn:
+                conn.execute(delete(self._equity))
+                conn.execute(delete(self._trades))
+            self._last_eq_ts.clear()
+
+    def close(self) -> None:
+        with self._lock:
+            try:
+                self._engine.dispose()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+class HistoryStore:
+    """Backward-compatible wrapper around :class:`Database` for a SQLite file."""
+
+    def __init__(self, db_path: Path) -> None:
+        self._db = Database(f"sqlite:///{db_path}")
+
+    def record_equity(self, *args: Any, **kwargs: Any) -> Any:
+        return self._db.record_equity(*args, **kwargs)
+
+    def record_trade(self, *args: Any, **kwargs: Any) -> Any:
+        return self._db.record_trade(*args, **kwargs)
+
+    def get_equity_history(self, *args: Any, **kwargs: Any) -> Any:
+        return self._db.get_equity_history(*args, **kwargs)
+
+    def get_strategy_analytics(self, *args: Any, **kwargs: Any) -> Any:
+        return self._db.get_strategy_analytics(*args, **kwargs)
+
+    def clear_all(self) -> None:
+        self._db.clear_all()
+
+    def close(self) -> None:
+        self._db.close()

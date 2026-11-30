@@ -1044,3 +1044,47 @@ th {
   gap: 6px;
   flex-wrap: wrap;
 }
+
+/* ---- Unified settings panel (tabs) ---- */
+.settings-card {
+  padding: 0;
+  overflow: hidden;
+}
+.settings-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.02);
+  overflow-x: auto;
+}
+.settings-tab {
+  appearance: none;
+  background: transparent;
+  color: #94a3b8;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  padding: 8px 14px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.settings-tab:hover {
+  color: var(--text);
+}
+.settings-tab.active {
+  color: var(--text);
+  background: rgba(59, 130, 246, 0.14);
+  border-color: var(--accent);
+}
+.settings-tab-pane {
+  padding: 18px;
+}
+.settings-tab-pane.hidden {
+  display: none;
+}
+.settings-tab-pane .card-header {
+  padding: 0 0 14px;
+  border: none;
+}

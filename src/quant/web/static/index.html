@@ -4,8 +4,15 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#0b0f17" />
-  <title>Quant Monitor · 本地量化交易监控台</title>
-  <link rel="stylesheet" href="/static/styles.css?v=10" />
+  <title>Quant Monitor · 量化交易监控台</title>
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" type="image/png" href="/static/icon-192.png" />
+  <link rel="apple-touch-icon" href="/static/icon-192.png" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Quant Monitor" />
+  <link rel="stylesheet" href="/static/styles.css?v=11" />
 </head>
 <body data-active-view="overview">
   <div class="app-shell">
@@ -22,8 +29,7 @@
       <div class="topbar-actions">
         <span id="mode-badge" class="badge badge-demo">演示模式</span>
         <span id="updated-at" class="meta-text">更新于 --:--:--</span>
-        <button id="btn-toggle-risk" class="btn btn-outline">风控/通知</button>
-        <button id="btn-toggle-api" class="btn btn-outline">API 配置</button>
+        <button id="btn-toggle-settings" class="btn btn-outline">⚙️ 设置</button>
         <button id="btn-refresh" class="btn btn-primary">立即刷新</button>
       </div>
     </header>
@@ -31,141 +37,196 @@
     <!-- Error / Notice Banner -->
     <div id="error-banner" class="alert-banner hidden"></div>
 
-    <!-- API Configuration Panel (Hidden by default) -->
-    <section id="api-panel" class="card api-card hidden">
-      <div class="card-header">
-        <div>
-          <h2>交易所 API 连接配置</h2>
-          <p class="hint">勾选「记住配置」后会以 <code>0600</code> 权限保存至本机 <code>.env.api.json</code>（已加入 .gitignore），重启服务自动重连。模拟盘支持真实 API 下单；实盘连接自动锁定只读安全保护。</p>
-        </div>
-        <span id="masked-key-display" class="meta-text"></span>
+    <!-- Unified Settings Panel (tabs: API / 风控通知 / 数据库) -->
+    <section id="settings-panel" class="card settings-card hidden">
+      <div class="settings-tabs" role="tablist" aria-label="设置">
+        <button type="button" class="settings-tab active" data-tab="api" onclick="switchSettingsTab('api')">API 配置</button>
+        <button type="button" class="settings-tab" data-tab="risk" onclick="switchSettingsTab('risk')">风控通知</button>
+        <button type="button" class="settings-tab" data-tab="db" onclick="switchSettingsTab('db')">数据库</button>
       </div>
 
-      <form id="api-form" class="api-grid">
-        <label class="field">
-          <span>交易所</span>
-          <select id="exchange-id">
-            <option value="binance">Binance</option>
-            <option value="okx">OKX</option>
-            <option value="bybit">Bybit</option>
-          </select>
-        </label>
-
-        <label class="field">
-          <span>账户类型</span>
-          <select id="market-type">
-            <option value="future" selected>U本位永续合约 (Futures)</option>
-          </select>
-        </label>
-
-        <label class="field">
-          <span>合约杠杆 (1x-20x)</span>
-          <input id="leverage" type="number" min="1" max="20" value="3" />
-        </label>
-
-        <label class="field">
-          <span>API Key</span>
-          <input id="api-key" type="password" placeholder="输入交易所 API Key" autocomplete="off" />
-        </label>
-
-        <label class="field">
-          <span>API Secret</span>
-          <input id="api-secret" type="password" placeholder="输入交易所 API Secret" autocomplete="off" />
-        </label>
-
-        <label class="field">
-          <span>Passphrase（OKX 必填）</span>
-          <input id="passphrase" type="password" placeholder="可选" autocomplete="off" />
-        </label>
-
-        <label class="field">
-          <span>代理地址（可选）</span>
-          <input id="proxy" type="text" placeholder="如 http://127.0.0.1:7890" autocomplete="off" />
-        </label>
-
-        <div class="field field-inline">
-          <div style="display:flex;gap:14px;flex-wrap:wrap;">
-            <label class="checkbox-label">
-              <input id="sandbox" type="checkbox" checked />
-              <span>Testnet / 模拟盘</span>
-            </label>
-            <label class="checkbox-label">
-              <input id="remember" type="checkbox" checked />
-              <span>记住配置（本机保存）</span>
-            </label>
+      <div id="settings-tab-api" class="settings-tab-pane">
+        <div class="card-header">
+          <div>
+            <h2>交易所 API 连接配置</h2>
+            <p class="hint">勾选「记住配置」后会保存到数据库 <code>app_settings</code> 表，重启服务自动重连。模拟盘支持真实 API 下单；实盘连接自动锁定只读安全保护。</p>
           </div>
-          <div class="btn-group">
-            <button type="submit" id="btn-connect" class="btn btn-primary">连接交易所</button>
-            <button type="button" id="btn-disconnect" class="btn btn-ghost">断开并清除保存</button>
-          </div>
+          <span id="masked-key-display" class="meta-text"></span>
         </div>
-      </form>
-    </section>
 
-    <!-- Risk Guard & Webhook Alerts Panel (Hidden by default) -->
-    <section id="risk-panel" class="card api-card hidden">
-      <div class="card-header">
-        <div>
-          <h2>账户级风控熔断与 Webhook 手机通知</h2>
-          <p class="hint">触发单日亏损或总回撤上限时自动熔断并停止新开仓；支持飞书 / 钉钉 / 企业微信 / Telegram 机器人推送。Telegram 可直接填 Bot Token 或 https://api.telegram.org/bot&lt;TOKEN&gt;/sendMessage（需先给 Bot 发 /start）。</p>
-        </div>
-        <div class="btn-group">
-          <span id="risk-status-badge" class="tag up">风控正常</span>
-          <span id="risk-metrics-meta" class="meta-text">今日亏损 0.00% · 总回撤 0.00%</span>
-        </div>
+        <form id="api-form" class="api-grid">
+          <label class="field">
+            <span>交易所</span>
+            <select id="exchange-id">
+              <option value="binance">Binance</option>
+              <option value="okx">OKX</option>
+              <option value="bybit">Bybit</option>
+            </select>
+          </label>
+
+          <label class="field">
+            <span>账户类型</span>
+            <select id="market-type">
+              <option value="future" selected>U本位永续合约 (Futures)</option>
+            </select>
+          </label>
+
+          <label class="field">
+            <span>合约杠杆 (1x-20x)</span>
+            <input id="leverage" type="number" min="1" max="20" value="3" />
+          </label>
+
+          <label class="field">
+            <span>API Key</span>
+            <input id="api-key" type="password" placeholder="输入交易所 API Key" autocomplete="off" />
+          </label>
+
+          <label class="field">
+            <span>API Secret</span>
+            <input id="api-secret" type="password" placeholder="输入交易所 API Secret" autocomplete="off" />
+          </label>
+
+          <label class="field">
+            <span>Passphrase（OKX 必填）</span>
+            <input id="passphrase" type="password" placeholder="可选" autocomplete="off" />
+          </label>
+
+          <label class="field">
+            <span>代理地址（可选）</span>
+            <input id="proxy" type="text" placeholder="如 http://127.0.0.1:7890" autocomplete="off" />
+          </label>
+
+          <div class="field field-inline">
+            <div style="display:flex;gap:14px;flex-wrap:wrap;">
+              <label class="checkbox-label">
+                <input id="sandbox" type="checkbox" checked />
+                <span>Testnet / 模拟盘</span>
+              </label>
+              <label class="checkbox-label">
+                <input id="remember" type="checkbox" checked />
+                <span>记住配置（保存到数据库）</span>
+              </label>
+            </div>
+            <div class="btn-group">
+              <button type="submit" id="btn-connect" class="btn btn-primary">连接交易所</button>
+              <button type="button" id="btn-disconnect" class="btn btn-ghost">断开并清除保存</button>
+            </div>
+          </div>
+        </form>
       </div>
 
-      <form id="risk-form" class="api-grid">
-        <label class="field">
-          <span>单日最大亏损熔断 (%)</span>
-          <input id="risk-max-daily" type="number" step="0.5" min="0.5" max="50" value="3.0" />
-        </label>
-        <label class="field">
-          <span>账户最大总回撤熔断 (%)</span>
-          <input id="risk-max-dd" type="number" step="0.5" min="1.0" max="80" value="10.0" />
-        </label>
-        <label class="field">
-          <span>Webhook 推送地址 / TG Token</span>
-          <input id="risk-webhook-url" type="text" placeholder="可直接填 Bot Token 或 Webhook URL" autocomplete="off" />
-        </label>
-        <label class="field">
-          <span>推送平台</span>
-          <select id="risk-webhook-type">
-            <option value="auto">自动识别</option>
-            <option value="feishu">飞书 Feishu</option>
-            <option value="dingtalk">钉钉 DingTalk</option>
-            <option value="wecom">企业微信 WeCom</option>
-            <option value="telegram">Telegram Bot</option>
-            <option value="generic">通用 JSON</option>
-          </select>
-        </label>
-        <label class="field">
-          <span>Telegram Chat ID (可选)</span>
-          <input id="risk-tg-chat-id" type="text" placeholder="仅 Telegram 必填" autocomplete="off" />
-        </label>
-        <div class="field field-inline">
-          <div style="display:flex;gap:12px;flex-wrap:wrap;">
-            <label class="checkbox-label">
-              <input id="risk-enabled" type="checkbox" checked />
-              <span>启用总风控</span>
-            </label>
-            <label class="checkbox-label">
-              <input id="risk-auto-pause" type="checkbox" checked />
-              <span>熔断后全停策略</span>
-            </label>
-            <label class="checkbox-label">
-              <input id="risk-notify-trades" type="checkbox" checked />
-              <span>成交推送</span>
-            </label>
+      <div id="settings-tab-risk" class="settings-tab-pane hidden">
+        <div class="card-header">
+          <div>
+            <h2>账户级风控熔断与 Webhook 手机通知</h2>
+            <p class="hint">触发单日亏损或总回撤上限时自动熔断并停止新开仓；支持飞书 / 钉钉 / 企业微信 / Telegram 机器人推送。Telegram 可直接填 Bot Token 或 https://api.telegram.org/bot&lt;TOKEN&gt;/sendMessage（需先给 Bot 发 /start）。</p>
           </div>
           <div class="btn-group">
-            <button type="submit" id="btn-save-risk" class="btn btn-primary btn-sm">保存风控</button>
-            <button type="button" id="btn-test-webhook" class="btn btn-outline btn-sm">测试推送</button>
-            <button type="button" id="btn-reset-risk" class="btn btn-ghost btn-sm">解除熔断</button>
+            <span id="risk-status-badge" class="tag up">风控正常</span>
+            <span id="risk-metrics-meta" class="meta-text">今日亏损 0.00% · 总回撤 0.00%</span>
           </div>
         </div>
-      </form>
-      <div id="risk-feedback" class="meta-text" style="margin-top:8px;"></div>
+
+        <form id="risk-form" class="api-grid">
+          <label class="field">
+            <span>单日最大亏损熔断 (%)</span>
+            <input id="risk-max-daily" type="number" step="0.5" min="0.5" max="50" value="3.0" />
+          </label>
+          <label class="field">
+            <span>账户最大总回撤熔断 (%)</span>
+            <input id="risk-max-dd" type="number" step="0.5" min="1.0" max="80" value="10.0" />
+          </label>
+          <label class="field">
+            <span>Webhook 推送地址 / TG Token</span>
+            <input id="risk-webhook-url" type="text" placeholder="可直接填 Bot Token 或 Webhook URL" autocomplete="off" />
+          </label>
+          <label class="field">
+            <span>推送平台</span>
+            <select id="risk-webhook-type">
+              <option value="auto">自动识别</option>
+              <option value="feishu">飞书 Feishu</option>
+              <option value="dingtalk">钉钉 DingTalk</option>
+              <option value="wecom">企业微信 WeCom</option>
+              <option value="telegram">Telegram Bot</option>
+              <option value="generic">通用 JSON</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Telegram Chat ID (可选)</span>
+            <input id="risk-tg-chat-id" type="text" placeholder="仅 Telegram 必填" autocomplete="off" />
+          </label>
+          <div class="field field-inline">
+            <div style="display:flex;gap:12px;flex-wrap:wrap;">
+              <label class="checkbox-label">
+                <input id="risk-enabled" type="checkbox" checked />
+                <span>启用总风控</span>
+              </label>
+              <label class="checkbox-label">
+                <input id="risk-auto-pause" type="checkbox" checked />
+                <span>熔断后全停策略</span>
+              </label>
+              <label class="checkbox-label">
+                <input id="risk-notify-trades" type="checkbox" checked />
+                <span>成交推送</span>
+              </label>
+            </div>
+            <div class="btn-group">
+              <button type="submit" id="btn-save-risk" class="btn btn-primary btn-sm">保存风控</button>
+              <button type="button" id="btn-test-webhook" class="btn btn-outline btn-sm">测试推送</button>
+              <button type="button" id="btn-reset-risk" class="btn btn-ghost btn-sm">解除熔断</button>
+            </div>
+          </div>
+        </form>
+        <div id="risk-feedback" class="meta-text" style="margin-top:8px;"></div>
+      </div>
+
+      <div id="settings-tab-db" class="settings-tab-pane hidden">
+        <div class="card-header">
+          <div>
+            <h2>数据库持久化配置</h2>
+            <p class="hint">当前数据源：<code id="db-current-url">加载中…</code>。API 凭证、风控、运行态、净值与成交记录统一存储于此数据库。</p>
+          </div>
+          <span id="db-env-badge" class="tag">配置来源</span>
+        </div>
+
+        <form id="db-form" class="api-grid">
+          <label class="field">
+            <span>数据库类型</span>
+            <select id="db-dialect">
+              <option value="postgresql">PostgreSQL</option>
+              <option value="mysql">MySQL</option>
+              <option value="sqlite">SQLite（本地文件）</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>主机地址</span>
+            <input id="db-host" type="text" placeholder="localhost" autocomplete="off" />
+          </label>
+          <label class="field">
+            <span>端口</span>
+            <input id="db-port" type="number" placeholder="5432" />
+          </label>
+          <label class="field">
+            <span>数据库名 / SQLite 文件路径</span>
+            <input id="db-name" type="text" placeholder="quant" autocomplete="off" />
+          </label>
+          <label class="field">
+            <span>用户名</span>
+            <input id="db-user" type="text" placeholder="可选" autocomplete="off" />
+          </label>
+          <label class="field">
+            <span>密码</span>
+            <input id="db-password" type="password" placeholder="可选" autocomplete="off" />
+          </label>
+          <div class="field field-inline">
+            <div class="btn-group">
+              <button type="submit" class="btn btn-primary btn-sm">测试并保存</button>
+            </div>
+            <span class="meta-text" style="color:#94a3b8;">保存后写入 db_config.json，需重启服务生效</span>
+          </div>
+        </form>
+        <div id="db-feedback" class="meta-text" style="margin-top:8px;"></div>
+      </div>
     </section>
 
     <!-- KPI Cards: Separated Account MTM vs Strategy Active PnL -->
@@ -415,6 +476,6 @@
   </nav>
 
   <div id="log-tooltip" class="log-tooltip hidden"></div>
-  <script src="/static/app.js?v=17"></script>
+  <script src="/static/app.js?v=18"></script>
 </body>
 </html>

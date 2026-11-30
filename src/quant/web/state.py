@@ -19,6 +19,16 @@ import pandas as pd
 from pydantic import BaseModel, Field
 
 from quant.strategies.futures_pro import FuturesProConfig, generate_futures_pro_weights
+from quant.web.database import (
+    Database,
+    HistoryRange,
+    StrategyAttribution,
+    build_database_url,
+    resolve_database_url,
+    save_database_config,
+    split_database_url,
+    test_database_url,
+)
 from quant.web.live_engine import (
     ExchangeFill,
     LiveLogRecord,
@@ -29,7 +39,6 @@ from quant.web.live_engine import (
 )
 from quant.web.reconciler import PositionReconciler, ReconcileReport
 from quant.web.risk_notify import AccountRiskGuard, RiskConfig, RiskStatus, WebhookNotifier
-from quant.web.storage import HistoryRange, HistoryStore, StrategyAttribution
 from quant.web.timeutil import display_tz, format_hms, format_md_hms, now_epoch_ms
 from quant.web.ws_feed import BinanceUserDataStream, BinanceWebSocketFeed
 
@@ -135,6 +144,25 @@ class ConnectionStatus(BaseModel):
     risk_tripped: bool = False
     risk_reason: str = ""
     maker_fill_rate_pct: float = 0.0
+
+
+class DatabaseSettingsRequest(BaseModel):
+    dialect: Literal["sqlite", "postgresql", "mysql"] = "sqlite"
+    host: str = ""
+    port: int = 0
+    database: str = ""
+    user: str = ""
+    password: str = ""
+
+
+class DatabaseSettings(BaseModel):
+    url: str
+    dialect: str
+    host: str
+    port: int
+    database: str
+    user: str
+    from_env: bool
 
 
 class PnLSummary(BaseModel):
@@ -294,12 +322,6 @@ def _to_strategy_item(s: RuntimeStrategy) -> StrategyItem:
     )
 
 
-_STATE_DIR = Path(os.getenv("QUANT_STATE_DIR", ".")).expanduser()
-DEFAULT_CREDENTIALS_PATH = _STATE_DIR / ".env.api.json"
-DEFAULT_RUNTIME_STATE_PATH = _STATE_DIR / ".env.runtime_state.json"
-DEFAULT_HISTORY_DB_PATH = _STATE_DIR / "quant_history.db"
-
-
 class DashboardState:
     """Single-process state for local quant dashboard with real-time strategy engine."""
 
@@ -307,23 +329,23 @@ class DashboardState:
         self,
         seed: int = 42,
         enable_public_market_fetch: bool = True,
-        credentials_path: Path | None = DEFAULT_CREDENTIALS_PATH,
-        runtime_state_path: Path | None = DEFAULT_RUNTIME_STATE_PATH,
+        database_url: str | None = None,
         auto_load_saved: bool = True,
         enable_background_worker: bool = True,
         worker_interval_sec: float = 1.5,
         enable_ws_feed: bool = True,
-        history_db_path: Path | None = DEFAULT_HISTORY_DB_PATH,
     ) -> None:
         self._rng = random.Random(seed)
         self._enable_public_market_fetch = enable_public_market_fetch
         self._enable_background_worker = enable_background_worker
         self._worker_interval_sec = max(0.05, float(worker_interval_sec))
         self._enable_ws_feed = enable_ws_feed and enable_public_market_fetch
-        self._credentials_path = credentials_path
-        self._runtime_state_path = runtime_state_path
         self._saved_locally = False
         self._runtime_restored = False
+        self._database_url = database_url or resolve_database_url()
+        self._db = Database(self._database_url)
+        if database_url is None:
+            self._migrate_legacy_state()
         self._lock = threading.Lock()
         self._mode: Literal["demo", "live"] = "demo"
         self._exchange_id: str = "binance"
@@ -390,9 +412,6 @@ class DashboardState:
         self._reconciler = PositionReconciler()
         self._last_reconcile_ts: float = 0.0
         self._last_reconcile_report: ReconcileReport | None = None
-        self._history_store: HistoryStore | None = (
-            HistoryStore(history_db_path) if history_db_path is not None else None
-        )
         self._risk_guard = AccountRiskGuard()
         self._notifier = WebhookNotifier(proxy=self._proxy)
         self._user_ws: BinanceUserDataStream | None = None
@@ -440,30 +459,19 @@ class DashboardState:
             self._load_runtime_state()
 
     def _save_runtime_state(self) -> None:
-        """Atomically persist enabled strategies, allocations, positions, and logs to disk."""
-        if self._runtime_state_path is None:
-            return
+        """Persist enabled strategies, allocations, positions, and logs to the database."""
         try:
-            self._runtime_state_path.parent.mkdir(parents=True, exist_ok=True)
             payload = self._engine.export_state()
             payload["risk_guard"] = self._risk_guard.export_state()
-            tmp_path = self._runtime_state_path.with_suffix(".tmp")
-            tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-            os.replace(tmp_path, self._runtime_state_path)
-            try:
-                os.chmod(self._runtime_state_path, 0o600)
-            except OSError:
-                pass
+            self._db.save_runtime_state(payload)
             self._last_runtime_save_ts = time.monotonic()
             self._last_saved_trade_count = sum(s.trades_count for s in self._engine.strategies)
         except Exception:  # noqa: BLE001
             pass
 
     def _load_runtime_state(self) -> None:
-        if self._runtime_state_path is None or not self._runtime_state_path.exists():
-            return
         try:
-            raw = json.loads(self._runtime_state_path.read_text(encoding="utf-8"))
+            raw = self._db.load_runtime_state()
             if isinstance(raw, dict):
                 self._engine.import_state(raw)
                 raw_risk = raw.get("risk_guard")
@@ -478,8 +486,6 @@ class DashboardState:
             self._last_error = f"恢复策略运行状态失败: {exc}"
 
     def _save_credentials(self, req: ConnectRequest) -> None:
-        if self._credentials_path is None:
-            return
         payload = {
             "exchange_id": req.exchange_id,
             "market_type": req.market_type,
@@ -490,33 +496,43 @@ class DashboardState:
             "proxy": req.proxy.strip() if req.proxy and req.proxy.strip() else None,
             "sandbox": req.sandbox,
         }
-        self._credentials_path.parent.mkdir(parents=True, exist_ok=True)
-        self._credentials_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        try:
-            os.chmod(self._credentials_path, 0o600)
-        except OSError:
-            pass
+        self._db.set_setting("api_credentials", payload)
         self._saved_locally = True
 
     def _delete_saved_credentials(self) -> None:
-        if self._credentials_path is not None and self._credentials_path.exists():
-            try:
-                self._credentials_path.unlink()
-            except OSError:
-                pass
+        self._db.delete_setting("api_credentials")
         self._saved_locally = False
 
     def _load_saved_credentials(self) -> None:
-        if self._credentials_path is None or not self._credentials_path.exists():
-            return
         try:
-            raw = json.loads(self._credentials_path.read_text(encoding="utf-8"))
-            req = ConnectRequest(**raw, remember=True)
-            if req.api_key and req.api_secret:
+            raw = self._db.get_setting("api_credentials")
+            if isinstance(raw, dict) and raw.get("api_key") and raw.get("api_secret"):
+                req = ConnectRequest(**raw, remember=True)
                 self._saved_locally = True
                 self.connect(req)
         except Exception as exc:  # noqa: BLE001
-            self._last_error = f"读取本地保存的 API 配置失败: {exc}"
+            self._last_error = f"读取数据库保存的 API 配置失败: {exc}"
+
+    def _migrate_legacy_state(self) -> None:
+        """One-time migration of legacy JSON files (pre-database) into the database."""
+        state_dir = Path(os.environ.get("QUANT_STATE_DIR", ".")).expanduser()
+        cred_file = state_dir / ".env.api.json"
+        if self._db.get_setting("api_credentials") is None and cred_file.exists():
+            try:
+                raw = json.loads(cred_file.read_text(encoding="utf-8"))
+                if isinstance(raw, dict) and raw.get("api_key") and raw.get("api_secret"):
+                    self._db.set_setting("api_credentials", raw)
+            except Exception:  # noqa: BLE001
+                pass
+
+        runtime_file = state_dir / ".env.runtime_state.json"
+        if self._db.load_runtime_state() is None and runtime_file.exists():
+            try:
+                raw = json.loads(runtime_file.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    self._db.save_runtime_state(raw)
+            except Exception:  # noqa: BLE001
+                pass
 
     def connect(self, req: ConnectRequest) -> ConnectionStatus:
         """Store API credentials in memory/disk and verify connectivity with ccxt."""
@@ -787,8 +803,7 @@ class DashboardState:
         self._account_dirty = True
         self._risk_guard.reset_breaker(self._initial_equity if self._mode == "demo" else 0.0)
         self._engine.risk_halted = False
-        if self._history_store is not None:
-            self._history_store.clear_all()
+        self._db.clear_all()
         self._save_runtime_state()
         self._invalidate_snapshot_cache()
         return {
@@ -914,24 +929,23 @@ class DashboardState:
         """Persist executed trades to SQLite and emit optional Webhook notification."""
         if rec.status == "FILLED":
             self._account_dirty = True
-        if self._history_store is not None:
-            try:
-                self._history_store.record_trade(
-                    strategy_id=rec.strategy_id,
-                    strategy_name=rec.strategy_name,
-                    symbol=rec.symbol,
-                    side=rec.side,
-                    price=rec.price,
-                    signal_price=rec.signal_price,
-                    qty=rec.qty,
-                    notional_usdt=rec.notional_usdt,
-                    fee=rec.fee,
-                    slippage_bps=rec.slippage_bps,
-                    realized_pnl=rec.realized_pnl,
-                    order_type=rec.order_type,
-                )
-            except Exception:  # noqa: BLE001
-                pass
+        try:
+            self._db.record_trade(
+                strategy_id=rec.strategy_id,
+                strategy_name=rec.strategy_name,
+                symbol=rec.symbol,
+                side=rec.side,
+                price=rec.price,
+                signal_price=rec.signal_price,
+                qty=rec.qty,
+                notional_usdt=rec.notional_usdt,
+                fee=rec.fee,
+                slippage_bps=rec.slippage_bps,
+                realized_pnl=rec.realized_pnl,
+                order_type=rec.order_type,
+            )
+        except Exception:  # noqa: BLE001
+            pass
 
         cfg = self._risk_guard.config
         if cfg.notify_trades and cfg.webhook_url.strip():
@@ -973,19 +987,45 @@ class DashboardState:
                     level="ALERT",
                     min_interval_sec=30.0,
                 )
-        if self._history_store is not None:
-            try:
-                self._history_store.record_equity(
-                    mode=self._mode,
-                    equity=total_equity,
-                    strategy_pnl=self._engine.total_strategy_pnl,
-                    total_fees=total_fees,
-                )
-            except Exception:  # noqa: BLE001
-                pass
+        try:
+            self._db.record_equity(
+                mode=self._mode,
+                equity=total_equity,
+                strategy_pnl=self._engine.total_strategy_pnl,
+                total_fees=total_fees,
+            )
+        except Exception:  # noqa: BLE001
+            pass
 
     def get_risk_status(self) -> RiskStatus:
         return self._risk_guard.status()
+
+    def get_database_settings(self) -> DatabaseSettings:
+        info = split_database_url(self._database_url)
+        return DatabaseSettings(
+            url=self._database_url,
+            dialect=info["dialect"],
+            host=info["host"],
+            port=info["port"],
+            database=info["database"],
+            user=info["user"],
+            from_env=bool(os.environ.get("DATABASE_URL", "").strip()),
+        )
+
+    def update_database_settings(self, req: DatabaseSettingsRequest) -> dict[str, object]:
+        url = build_database_url(
+            dialect=req.dialect,
+            host=req.host,
+            port=req.port,
+            database=req.database,
+            user=req.user,
+            password=req.password,
+        )
+        err = test_database_url(url)
+        if err:
+            return {"ok": False, "detail": err, "url": url}
+        save_database_config(Path(os.environ.get("QUANT_STATE_DIR", ".")), url)
+        return {"ok": True, "url": url, "requires_restart": True}
 
     def update_risk_config(self, cfg: RiskConfig) -> RiskStatus:
         st = self._risk_guard.update_config(cfg)
@@ -1028,19 +1068,14 @@ class DashboardState:
         return self._notifier.send_sync(norm_url, payload, kind=kind)
 
     def get_equity_history(self, range_key: HistoryRange = "24h") -> list[EquityPoint]:
-        if self._history_store is None:
-            pts = self._live_equity_history if self._mode == "live" else self._equity_history
-            return list(pts)
-        rows = self._history_store.get_equity_history(self._mode, range_key)
+        rows = self._db.get_equity_history(self._mode, range_key)
         if not rows:
             pts = self._live_equity_history if self._mode == "live" else self._equity_history
             return list(pts)
         return [EquityPoint(timestamp=r.timestamp, equity=r.equity) for r in rows]
 
     def get_strategy_analytics(self, days: int = 30) -> list[StrategyAttribution]:
-        if self._history_store is None:
-            return []
-        return self._history_store.get_strategy_analytics(days=days)
+        return self._db.get_strategy_analytics(days=days)
 
     def stop_background_loop(self) -> None:
         """Gracefully stop 7x24 worker, WebSocket streams, SQLite store, and flush state."""
@@ -1053,8 +1088,7 @@ class DashboardState:
             t.join(timeout=3.0)
         self._worker_thread = None
         self._save_runtime_state()
-        if self._history_store is not None:
-            self._history_store.close()
+        self._db.close()
 
     def _connection_status(self) -> ConnectionStatus:
         rep = self._last_reconcile_report

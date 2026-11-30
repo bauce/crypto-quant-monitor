@@ -29,11 +29,9 @@ def _demo_state() -> DashboardState:
     return DashboardState(
         seed=1,
         enable_public_market_fetch=False,
-        credentials_path=None,
-        runtime_state_path=None,
+        database_url="sqlite://",
         auto_load_saved=False,
         enable_background_worker=False,
-        history_db_path=None,
     )
 
 
@@ -42,7 +40,7 @@ def test_index_serves_html() -> None:
     resp = client.get("/")
     assert resp.status_code == 200
     assert "Quant Local Monitor" in resp.text
-    assert 'id="api-panel" class="card api-card hidden"' in resp.text
+    assert 'id="settings-panel" class="card settings-card hidden"' in resp.text
     assert 'id="btn-start-all"' in resp.text
 
 
@@ -179,16 +177,14 @@ def test_live_mode_starts_pnl_from_zero_and_does_not_leak_demo_history() -> None
     assert snap.pnl.strategy_pnl == 0.0
 
 
-def test_save_and_delete_credentials_file(tmp_path: Path) -> None:
-    cred_file = tmp_path / ".env.api.json"
+def test_save_and_delete_credentials_in_database(tmp_path: Path) -> None:
+    db_file = tmp_path / "state.db"
     state = DashboardState(
         seed=1,
         enable_public_market_fetch=False,
-        credentials_path=cred_file,
-        runtime_state_path=None,
+        database_url=f"sqlite:///{db_file}",
         auto_load_saved=False,
         enable_background_worker=False,
-        history_db_path=None,
     )
     req = ConnectRequest(
         exchange_id="binance",
@@ -198,12 +194,37 @@ def test_save_and_delete_credentials_file(tmp_path: Path) -> None:
         remember=True,
     )
     state._save_credentials(req)
-    assert cred_file.exists()
     assert state._saved_locally is True
+    assert state._db.get_setting("api_credentials")["api_key"] == "test_key_12345678"
 
     status = state.disconnect()
-    assert not cred_file.exists()
     assert status.saved_locally is False
+    assert state._db.get_setting("api_credentials") is None
+
+
+def test_settings_database_endpoint_and_persistence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("QUANT_STATE_DIR", str(tmp_path))
+    state = _demo_state()
+    client = TestClient(create_app(state))
+
+    d = client.get("/api/settings/database").json()
+    assert d["dialect"] == "sqlite"
+    assert d["url"] == "sqlite://"
+
+    # Save a SQLite file DB: tests connection and writes db_config.json to the state dir.
+    target = tmp_path / "app.db"
+    r = client.post("/api/settings/database", json={"dialect": "sqlite", "database": str(target)})
+    assert r.json()["ok"] is True
+    assert (tmp_path / "db_config.json").exists()
+
+    # A refused connection returns ok=False instead of crashing.
+    r2 = client.post(
+        "/api/settings/database",
+        json={"dialect": "postgresql", "host": "127.0.0.1", "port": 1, "database": "x"},
+    )
+    assert r2.json()["ok"] is False
 
 
 def test_futures_mode_fetches_positions_and_reports_leverage() -> None:
@@ -374,15 +395,14 @@ def test_futures_pro_live_engine_rebalances_and_closes_multi_coin_legs() -> None
 
 
 def test_runtime_state_persists_and_recovers_across_restart(tmp_path: Path) -> None:
-    runtime_file = tmp_path / ".env.runtime_state.json"
+    db_file = tmp_path / "state.db"
+    db_url = f"sqlite:///{db_file}"
     s1 = DashboardState(
         seed=1,
         enable_public_market_fetch=False,
-        credentials_path=None,
-        runtime_state_path=runtime_file,
+        database_url=db_url,
         auto_load_saved=False,
         enable_background_worker=False,
-        history_db_path=None,
     )
     client1 = TestClient(create_app(s1))
     # Enable grid-eth & futures-pro-v4, and update leader-rotation allocation
@@ -396,17 +416,15 @@ def test_runtime_state_persists_and_recovers_across_restart(tmp_path: Path) -> N
     chgs = {sym: 0.5 for sym in DEFAULT_SYMBOLS}
     s1._engine.on_market_tick(prices, chgs, futures_pro_targets={"BTC/USDT": 0.4})
     s1._save_runtime_state()
-    assert runtime_file.exists()
+    assert db_file.exists()
 
-    # Simulate backend restart with a brand-new DashboardState loading from runtime_file
+    # Simulate backend restart with a brand-new DashboardState loading from the same DB
     s2 = DashboardState(
         seed=1,
         enable_public_market_fetch=False,
-        credentials_path=None,
-        runtime_state_path=runtime_file,
+        database_url=db_url,
         auto_load_saved=True,
         enable_background_worker=False,
-        history_db_path=None,
     )
     assert s2._runtime_restored is True
     by_id = {st.id: st for st in s2._engine.strategies}
@@ -754,12 +772,10 @@ def test_background_worker_runs_7x24_via_lifespan_without_snapshot_polls() -> No
     state = DashboardState(
         seed=1,
         enable_public_market_fetch=False,
-        credentials_path=None,
-        runtime_state_path=None,
+        database_url="sqlite://",
         auto_load_saved=False,
         enable_background_worker=True,
         worker_interval_sec=0.05,
-        history_db_path=None,
     )
     with TestClient(create_app(state)) as client:
         time.sleep(0.25)
@@ -1399,21 +1415,19 @@ def test_sqlite_history_store_persists_equity_and_strategy_attribution(tmp_path:
     state = DashboardState(
         seed=1,
         enable_public_market_fetch=False,
-        credentials_path=None,
-        runtime_state_path=None,
+        database_url=f"sqlite:///{db_file}",
         auto_load_saved=False,
         enable_background_worker=False,
-        history_db_path=db_file,
     )
-    assert state._history_store is not None
+    assert state._db is not None
     now_s = int(time.time())
-    state._history_store.record_equity(
+    state._db.record_equity(
         "demo", 20_000.0, 0.0, 0.0, ts=now_s - 7200, min_interval_sec=0
     )
-    state._history_store.record_equity(
+    state._db.record_equity(
         "demo", 20_450.0, 450.0, 2.5, ts=now_s - 60, min_interval_sec=0
     )
-    state._history_store.record_trade(
+    state._db.record_trade(
         strategy_id="futures-pro-v4",
         strategy_name="FuturesPro V5",
         symbol="BTC/USDT",
@@ -1428,7 +1442,7 @@ def test_sqlite_history_store_persists_equity_and_strategy_attribution(tmp_path:
         order_type="LIMIT (Maker-Fill)",
         ts=now_s - 100,
     )
-    state._history_store.record_trade(
+    state._db.record_trade(
         strategy_id="futures-pro-v4",
         strategy_name="FuturesPro V5",
         symbol="ETH/USDT",
@@ -1457,7 +1471,7 @@ def test_sqlite_history_store_persists_equity_and_strategy_attribution(tmp_path:
     assert attr[0]["maker_ratio_pct"] == 50.0
     assert attr[0]["total_realized_pnl"] == 80.0
 
-    # Reset clears SQLite ledger cleanly
+    # Reset clears the relational ledger cleanly
     assert client.post("/api/reset").status_code == 200
     assert client.get("/api/analytics/strategies?days=30").json() == []
     assert isinstance(HistoryStore(db_file), HistoryStore)

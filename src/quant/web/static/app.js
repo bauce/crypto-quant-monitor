@@ -816,11 +816,24 @@ window.closeTooltip = closeTooltip;
 window.setMobileView = setMobileView;
 window.setStrategyFilter = setStrategyFilter;
 
-document.getElementById("btn-toggle-api").addEventListener("click", () => {
-  const panel = document.getElementById("api-panel");
+function switchSettingsTab(tab) {
+  document.querySelectorAll(".settings-tab").forEach((t) => {
+    t.classList.toggle("active", t.dataset.tab === tab);
+  });
+  document.querySelectorAll(".settings-tab-pane").forEach((p) => {
+    p.classList.toggle("hidden", p.id !== `settings-tab-${tab}`);
+  });
+  if (tab === "risk") loadRiskStatus();
+  if (tab === "db") loadDatabaseSettings();
+}
+
+document.getElementById("btn-toggle-settings").addEventListener("click", () => {
+  const panel = document.getElementById("settings-panel");
   const hidden = panel.classList.toggle("hidden");
-  document.getElementById("btn-toggle-api").textContent = hidden ? "API 配置" : "收起配置";
+  document.getElementById("btn-toggle-settings").textContent = hidden ? "⚙️ 设置" : "收起设置";
   if (!hidden) {
+    loadRiskStatus();
+    loadDatabaseSettings();
     panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
   }
 });
@@ -1066,19 +1079,6 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 
-const riskToggleBtn = document.getElementById("btn-toggle-risk");
-if (riskToggleBtn) {
-  riskToggleBtn.addEventListener("click", async () => {
-    const panel = document.getElementById("risk-panel");
-    const hidden = panel.classList.toggle("hidden");
-    riskToggleBtn.textContent = hidden ? "风控/通知" : "收起风控";
-    if (!hidden) {
-      await loadRiskStatus();
-      panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
-    }
-  });
-}
-
 function collectRiskPayload() {
   return {
     enabled: document.getElementById("risk-enabled").checked,
@@ -1137,6 +1137,75 @@ if (resetRiskBtn) {
   });
 }
 
+async function loadDatabaseSettings() {
+  try {
+    const resp = await fetch("/api/settings/database");
+    if (!resp.ok) return;
+    const d = await resp.json();
+    document.getElementById("db-current-url").textContent = d.url || "--";
+    document.getElementById("db-dialect").value = d.dialect || "sqlite";
+    document.getElementById("db-host").value = d.host || "";
+    document.getElementById("db-port").value = d.port || "";
+    document.getElementById("db-name").value = d.database || "";
+    document.getElementById("db-user").value = d.user || "";
+    document.getElementById("db-password").value = "";
+    const badge = document.getElementById("db-env-badge");
+    if (badge) {
+      badge.textContent = d.from_env ? "环境变量 DATABASE_URL" : "db_config.json / 默认";
+      badge.className = d.from_env ? "tag" : "tag up";
+    }
+  } catch (err) {
+    console.warn("load database settings failed", err);
+  }
+}
+
+const dbForm = document.getElementById("db-form");
+if (dbForm) {
+  dbForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fb = document.getElementById("db-feedback");
+    const btn = dbForm.querySelector("button[type=submit]");
+    btn.disabled = true;
+    btn.textContent = "测试中...";
+    try {
+      const resp = await fetch("/api/settings/database", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          dialect: document.getElementById("db-dialect").value,
+          host: document.getElementById("db-host").value.trim(),
+          port: Number(document.getElementById("db-port").value) || 0,
+          database: document.getElementById("db-name").value.trim(),
+          user: document.getElementById("db-user").value.trim(),
+          password: document.getElementById("db-password").value,
+        }),
+      });
+      const data = await resp.json();
+      if (data.ok) {
+        fb.textContent = `✅ 连接成功，已保存 ${data.url}（重启服务后生效）`;
+        fb.style.color = "#10b981";
+        document.getElementById("db-current-url").textContent = data.url;
+      } else {
+        fb.textContent = `❌ 连接失败: ${data.detail}`;
+        fb.style.color = "#f43f5e";
+      }
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "测试并保存";
+    }
+  });
+}
+
+window.switchSettingsTab = switchSettingsTab;
+
 document.body.dataset.activeView = activeMobileView;
 fetchSnapshot();
 connectSnapshotWs();
+
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("/service-worker.js").catch((err) => {
+      console.warn("service worker registration failed", err);
+    });
+  });
+}

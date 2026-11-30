@@ -22,6 +22,8 @@ from quant.web.state import (
     ConnectRequest,
     DashboardSnapshot,
     DashboardState,
+    DatabaseSettings,
+    DatabaseSettingsRequest,
     EquityPoint,
     StrategyItem,
 )
@@ -86,6 +88,21 @@ def create_app(state: DashboardState | None = None) -> FastAPI:
     def index() -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html")
 
+    @app.get("/manifest.webmanifest", include_in_schema=False)
+    def manifest() -> FileResponse:
+        return FileResponse(
+            STATIC_DIR / "manifest.webmanifest", media_type="application/manifest+json"
+        )
+
+    @app.get("/service-worker.js", include_in_schema=False)
+    def service_worker() -> FileResponse:
+        # no-cache so an updated service worker is picked up on reload.
+        return FileResponse(
+            STATIC_DIR / "service-worker.js",
+            media_type="application/javascript",
+            headers={"Cache-Control": "no-cache"},
+        )
+
     @app.get("/api/snapshot", response_model=DashboardSnapshot)
     def get_snapshot() -> DashboardSnapshot:
         return dashboard_state.get_snapshot()
@@ -115,6 +132,14 @@ def create_app(state: DashboardState | None = None) -> FastAPI:
     @app.post("/api/risk/reset", response_model=RiskStatus)
     def reset_risk_breaker() -> RiskStatus:
         return dashboard_state.reset_risk_breaker()
+
+    @app.get("/api/settings/database", response_model=DatabaseSettings)
+    def get_database_settings() -> DatabaseSettings:
+        return dashboard_state.get_database_settings()
+
+    @app.post("/api/settings/database")
+    def update_database_settings(req: DatabaseSettingsRequest) -> dict[str, object]:
+        return dashboard_state.update_database_settings(req)
 
     @app.post("/api/notifications/test")
     def test_notification() -> dict[str, object]:

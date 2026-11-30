@@ -13,12 +13,14 @@ __pycache__/
 .env
 .env.*
 !.env.example
+db_config.json
 
 # Cached market data & generated plots
 data/raw/
 outputs/
 *.parquet
 *.png
+!src/quant/web/static/icon-*.png
 *.db
 *.db-wal
 *.db-shm
