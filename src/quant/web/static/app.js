@@ -689,6 +689,59 @@ async function cancelOrder(orderId, symbol) {
 
 window.cancelOrder = cancelOrder;
 
+async function scanOrphanOrders() {
+  const meta = document.getElementById("orphan-scan-meta");
+  const btn = document.getElementById("orphan-scan-btn");
+  if (!meta || !btn) return;
+  btn.disabled = true;
+  meta.textContent = "正在扫描交易所挂单…";
+  try {
+    const res = await fetch("/api/orders/orphans/scan");
+    const data = await res.json();
+    if (!data.ok) {
+      meta.textContent = `⚠ ${data.error || "扫描失败"}`;
+      return;
+    }
+    const orphans = data.orphans || [];
+    if (orphans.length === 0) {
+      meta.textContent = `已扫描 ${data.checked} 笔挂单，未发现孤儿条件单`;
+      return;
+    }
+    const listing = orphans
+      .map(
+        (o) =>
+          `• ${o.symbol} ${o.side} ${o.order_type} @${o.stop_price} 数量${o.amount} #${o.order_id}（${o.reason}）`
+      )
+      .join("\n");
+    if (!confirm(`检测到 ${orphans.length} 张孤儿条件单：\n\n${listing}\n\n确认一键撤销这些条件单？`)) {
+      meta.textContent = `发现 ${orphans.length} 张孤儿条件单，已取消撤销操作`;
+      return;
+    }
+    const cleaned = await fetch("/api/orders/orphans/cleanup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        orders: orphans.map((o) => ({ order_id: o.order_id, symbol: o.symbol })),
+      }),
+    });
+    const cj = await cleaned.json();
+    if (cj.error) {
+      meta.textContent = `⚠ ${cj.error}`;
+    } else {
+      const errPart = cj.errors && cj.errors.length ? `，${cj.errors.length} 笔异常` : "";
+      meta.textContent = `已撤销 ${cj.canceled} 张孤儿条件单${errPart}`;
+      if (cj.errors && cj.errors.length) console.warn("孤儿单清理异常:", cj.errors);
+    }
+    await fetchSnapshot();
+  } catch (e) {
+    meta.textContent = `⚠ 扫描请求失败: ${e}`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+window.scanOrphanOrders = scanOrphanOrders;
+
 function startAllocEdit() {
   isEditingAlloc = true;
 }

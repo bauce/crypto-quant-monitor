@@ -338,6 +338,8 @@
       <div class="card-header">
         <h2>交易所当前挂单 (Open Orders)</h2>
         <span id="open-orders-meta" class="meta-text">重启后自动从交易所找回未成交挂单</span>
+        <button class="btn btn-outline btn-sm" id="orphan-scan-btn" onclick="scanOrphanOrders()">🧹 检测孤儿条件单</button>
+        <span id="orphan-scan-meta" class="meta-text"></span>
       </div>
       <div tabindex="0" role="region" aria-label="交易所当前挂单" class="table-wrap">
         <table id="open-orders-table" class="sticky-table sticky-first-col mobile-cards-table">

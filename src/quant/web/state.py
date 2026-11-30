@@ -33,6 +33,7 @@ from quant.web.database import (
     test_database_url,
 )
 from quant.web.live_engine import (
+    STOP_ORDER_ID_PREFIX,
     ExchangeFill,
     LiveLogRecord,
     LiveStrategyEngine,
@@ -319,6 +320,39 @@ class OpenOrderItem(BaseModel):
     status: str
     timestamp: str
     timestamp_ms: int = 0
+
+
+# Conditional (algo) order types the exchange counts against its per-symbol
+# stop-order quota (Binance -4045 "Reach max stop order limit").
+ALGO_ORDER_TYPES = frozenset(
+    {
+        "STOP",
+        "STOP_MARKET",
+        "TAKE_PROFIT",
+        "TAKE_PROFIT_MARKET",
+        "TRAILING_STOP_MARKET",
+    }
+)
+
+
+class OrphanOrderItem(BaseModel):
+    order_id: str
+    symbol: str
+    side: str
+    order_type: str
+    client_order_id: str
+    stop_price: float
+    amount: float
+    reason: str
+
+
+class OrphanOrderRef(BaseModel):
+    order_id: str
+    symbol: str
+
+
+class OrphanCleanupRequest(BaseModel):
+    orders: list[OrphanOrderRef]
 
 
 class DashboardSnapshot(BaseModel):
@@ -2268,6 +2302,150 @@ class DashboardState:
         except Exception as exc:  # noqa: BLE001
             self._last_error = f"撤单失败 ({symbol} #{order_id}): {exc}"
             return False
+
+    @staticmethod
+    def _base_symbol(sym: str) -> str:
+        head = str(sym or "").split(":")[0]
+        return head if "/" in head else f"{head}/USDT"
+
+    def _protected_stop_tags(self) -> dict[str, set[str]]:
+        """symbol -> stop-order tags that legitimately have open orders.
+
+        A qfl-* conditional order is NOT an orphan only while the owning
+        strategy still holds a position on that exact symbol.
+        """
+        keep: dict[str, set[str]] = {}
+        for s in self._engine.strategies:
+            held: set[str] = set(s.pro_legs)
+            if s.pos_side != 0:
+                held.add(s.pos_symbol or s.symbol)
+            tag = LiveStrategyEngine._stop_tag_for(s.id)
+            for sym in held:
+                keep.setdefault(self._base_symbol(sym), set()).add(tag)
+        return keep
+
+    def _fetch_all_open_orders(self, exchange: ccxt.Exchange) -> list[dict[str, object]]:
+        try:
+            with self._exchange_io_lock:
+                raw = exchange.fetch_open_orders()
+                return list(raw or [])
+        except Exception:  # noqa: BLE001
+            pass
+        raw_orders: list[dict[str, object]] = []
+        with self._exchange_io_lock:
+            for sym in DEFAULT_SYMBOLS:
+                target = f"{sym}:USDT" if self._market_type == "future" else sym
+                try:
+                    raw_orders.extend(exchange.fetch_open_orders(target) or [])
+                except Exception:  # noqa: BLE001
+                    continue
+        return raw_orders
+
+    def scan_orphan_stop_orders(self) -> dict[str, object]:
+        """List open conditional orders that no longer correspond to a live
+        panel position (un-tagged, or tagged to a strategy flat on that symbol).
+
+        Purely read-only, allowed on any connected exchange (real accounts too)
+        so the operator can inspect before cleaning via the sandbox path.
+        """
+        exchange = self._exchange
+        if exchange is None or self._mode != "live":
+            return {"ok": False, "error": "未连接交易所，无法扫描挂单", "orphans": []}
+        raw_orders = self._fetch_all_open_orders(exchange)
+        keep = self._protected_stop_tags()
+        orphans: list[dict[str, object]] = []
+        for o in raw_orders:
+            otype = str(o.get("type") or "").upper()
+            if otype not in ALGO_ORDER_TYPES:
+                continue
+            info = o.get("info") if isinstance(o.get("info"), dict) else {}
+            cid = str(
+                o.get("clientOrderId")
+                or info.get("clientOrderId")
+                or info.get("origClientOrderId")
+                or ""
+            )
+            base = self._base_symbol(str(o.get("symbol") or ""))
+            owned = cid.startswith(STOP_ORDER_ID_PREFIX) and any(
+                cid.startswith(f"{tag}-") for tag in keep.get(base, ())
+            )
+            if owned:
+                continue
+            reason = (
+                "非面板挂单（无 qfl- 前缀）"
+                if not cid.startswith(STOP_ORDER_ID_PREFIX)
+                else "对应仓位已平/不存在（残留保护单）"
+            )
+            stop_price = info.get("stopPrice") or o.get("price") or 0.0
+            try:
+                stop_price_f = round(float(stop_price), 6)
+            except (TypeError, ValueError):
+                stop_price_f = 0.0
+            orphans.append(
+                OrphanOrderItem(
+                    order_id=str(o.get("id") or ""),
+                    symbol=base,
+                    side=str(o.get("side") or "").upper(),
+                    order_type=otype,
+                    client_order_id=cid,
+                    stop_price=stop_price_f,
+                    amount=round(float(o.get("amount") or 0.0), 6),
+                    reason=reason,
+                ).model_dump()
+            )
+        return {"ok": True, "checked": len(raw_orders), "orphans": orphans}
+
+    def cleanup_orphan_stop_orders(
+        self, refs: list[dict[str, str]]
+    ) -> dict[str, object]:
+        """Cancel operator-confirmed orphan conditional orders.
+
+        Re-scans server-side so a stale UI list can never cancel an order that
+        has become protected (position reopened) in the meantime.
+        """
+        exchange = self._exchange
+        if exchange is None or self._mode != "live":
+            return {"ok": False, "error": "未连接交易所", "canceled": 0, "errors": []}
+        if not self._sandbox:
+            return {
+                "ok": False,
+                "error": "实盘只读模式禁止批量撤单，请切换到 Testnet 沙箱或在交易所操作",
+                "canceled": 0,
+                "errors": [],
+            }
+        scan = self.scan_orphan_stop_orders()
+        if not scan.get("ok"):
+            return {"ok": False, "error": scan.get("error"), "canceled": 0, "errors": []}
+        live_orphans = {
+            f"{o['order_id']}|{o['symbol']}" for o in scan["orphans"]  # type: ignore[index]
+        }
+        canceled = 0
+        errors: list[str] = []
+        with self._exchange_io_lock:
+            for ref in refs:
+                oid = str(ref.get("order_id") or "")
+                sym = str(ref.get("symbol") or "")
+                if not oid or not sym:
+                    continue
+                if f"{oid}|{sym}" not in live_orphans:
+                    errors.append(f"{sym} #{oid} 已非孤儿单（成交/撤销/仓位恢复），跳过")
+                    continue
+                target = (
+                    f"{sym}:USDT" if self._market_type == "future" and ":" not in sym else sym
+                )
+                try:
+                    exchange.cancel_order(oid, target)
+                    canceled += 1
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"撤销失败 {sym} #{oid}: {exc}")
+        if canceled:
+            try:
+                self._refresh_open_orders(exchange)
+            except Exception:  # noqa: BLE001
+                pass
+            self._invalidate_snapshot_cache()
+            self._engine._push_notice(f"🧹 一键清理：已撤销 {canceled} 张孤儿条件单")
+        return {"ok": not errors, "canceled": canceled, "errors": errors}
 
     def _attach_market_indicators(self, markets: list[MarketTicker]) -> list[MarketTicker]:
         for m in markets:

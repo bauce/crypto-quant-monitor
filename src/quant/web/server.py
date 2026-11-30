@@ -28,6 +28,7 @@ from quant.web.state import (
     DatabaseSettings,
     DatabaseSettingsRequest,
     EquityPoint,
+    OrphanCleanupRequest,
     StrategyItem,
 )
 from quant.web.storage import HistoryRange, StrategyAttribution
@@ -278,6 +279,16 @@ def create_app(state: DashboardState | None = None) -> FastAPI:
         if not ok:
             raise HTTPException(status_code=400, detail=f"Failed to cancel order {order_id}")
         return {"ok": True, "order_id": order_id, "symbol": symbol}
+
+    @app.get("/api/orders/orphans/scan")
+    def scan_orphan_orders() -> dict[str, object]:
+        return dashboard_state.scan_orphan_stop_orders()
+
+    @app.post("/api/orders/orphans/cleanup")
+    def cleanup_orphan_orders(req: OrphanCleanupRequest) -> dict[str, object]:
+        return dashboard_state.cleanup_orphan_stop_orders(
+            [o.model_dump() for o in req.orders]
+        )
 
     @app.post("/api/strategies/{strategy_id}/toggle", response_model=StrategyItem)
     def toggle_strategy(strategy_id: str) -> StrategyItem:
