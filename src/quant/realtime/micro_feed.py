@@ -136,6 +136,10 @@ class MicroStructureFeed:
         self._connected = False
         self._last_msg_mono = 0.0
         self._msg_count = 0
+        # Per-stream health: kind -> [message_count, last_mono]. Lets the dashboard
+        # show which subscribed streams are actually delivering (some networks only
+        # relay order-book streams, silently starving aggTrade/kline).
+        self._stream_stats: dict[str, list[float]] = {}
 
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -168,6 +172,27 @@ class MicroStructureFeed:
     def is_connected(self) -> bool:
         with self._lock:
             return self._connected
+
+    def stream_health(self) -> dict[str, dict[str, float]]:
+        """Per-stream message count and seconds since last message (inf if never)."""
+        now = time.monotonic()
+        with self._lock:
+            return {
+                kind: {
+                    "count": int(v[0]),
+                    "age_sec": round(now - v[1], 1) if v[1] > 0 else float("inf"),
+                }
+                for kind, v in self._stream_stats.items()
+            }
+
+    def _note_stream(self, kind: str) -> None:
+        with self._lock:
+            st = self._stream_stats.get(kind)
+            if st is None:
+                self._stream_stats[kind] = [1.0, time.monotonic()]
+            else:
+                st[0] += 1.0
+                st[1] = time.monotonic()
 
     def snapshot(self, max_age_sec: float = 10.0) -> dict[str, MicroSnapshot]:
         """Feature snapshot per symbol; stale symbols (no message in
@@ -203,15 +228,20 @@ class MicroStructureFeed:
 
         if stream:
             if stream.endswith("@aggtrade"):
+                self._note_stream("aggTrade")
                 return self._on_agg_trade(data)
             if "@bookticker" in stream:
+                self._note_stream("bookTicker")
                 return self._on_book_ticker(data)
             if "@depth" in stream:
+                self._note_stream("depth")
                 sym = self._stream_to_sym.get(stream.split("@")[0].upper())
                 return self._on_depth(data, sym)
             if "@forceorder" in stream:
+                self._note_stream("forceOrder")
                 return self._on_force_order(data)
             if "@kline" in stream:
+                self._note_stream("kline")
                 k = data.get("k")
                 return self._on_kline(data, k) if isinstance(k, dict) else False
             return False
