@@ -278,6 +278,22 @@ def create_app(state: DashboardState | None = None) -> FastAPI:
             [o.model_dump() for o in req.orders]
         )
 
+    @app.get("/api/realtime/micro")
+    def realtime_micro() -> dict[str, object]:
+        return dashboard_state.get_micro_snapshot()
+
+    @app.get("/api/realtime/ledger")
+    def realtime_ledger(
+        symbol: str | None = None, source: str | None = None, limit: int = 200
+    ) -> dict[str, object]:
+        return dashboard_state.get_signal_ledger(
+            symbol=symbol, source=source, limit=max(1, min(int(limit), 2000))
+        )
+
+    @app.get("/api/realtime/calibration")
+    def realtime_calibration() -> dict[str, object]:
+        return dashboard_state.get_calibration()
+
     @app.post("/api/strategies/{strategy_id}/toggle", response_model=StrategyItem)
     def toggle_strategy(strategy_id: str) -> StrategyItem:
         updated = dashboard_state.toggle_strategy(strategy_id)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import math
@@ -17,9 +18,12 @@ from typing import Literal
 from urllib.parse import urlsplit, urlunsplit
 
 import ccxt
+import numpy as np
 import pandas as pd
 from pydantic import BaseModel, Field
 
+from quant.realtime.labeling import atr_1m, label_triple_barrier
+from quant.realtime.micro_feed import MicroStructureFeed
 from quant.strategies.fusion import FusionConfig, generate_fusion_weights
 from quant.strategies.futures_pro import FuturesProConfig, generate_futures_pro_weights
 from quant.web.database import (
@@ -489,6 +493,25 @@ class DashboardState:
             if self._enable_ws_feed
             else None
         )
+        # BTC/ETH order-flow microstructure feed (public streams, no keys needed).
+        self._micro_symbols = ["BTC/USDT", "ETH/USDT"]
+        self._micro_feed: MicroStructureFeed | None = (
+            MicroStructureFeed(
+                self._micro_symbols,
+                proxy=self._proxy,
+                on_bar_close=self._on_micro_bar_close,
+            )
+            if self._enable_ws_feed
+            else None
+        )
+        self._micro_bar_buffer: list[dict] = []
+        self._micro_bar_buffer_lock = threading.Lock()
+        self._rt_jobs_lock = threading.Lock()
+        self._last_micro_flush_ts: float = 0.0
+        self._last_ledger_ts: float = 0.0
+        self._last_label_ts: float = 0.0
+        self._last_micro_ledger_bar: dict[str, int] = {}
+        self._last_whale_ledger_bar: dict[str, int] = {}
         self._reconciler = PositionReconciler()
         self._last_reconcile_ts: float = 0.0
         self._last_reconcile_report: ReconcileReport | None = None
@@ -775,6 +798,8 @@ class DashboardState:
 
         if self._ws_feed is not None:
             self._ws_feed.set_proxy(self._proxy)
+        if self._micro_feed is not None:
+            self._micro_feed.set_proxy(self._proxy)
         self._notifier.set_proxy(self._proxy)
         self._stop_user_ws()
         if (
@@ -812,6 +837,8 @@ class DashboardState:
         self._last_error = None
         if self._ws_feed is not None:
             self._ws_feed.set_proxy(None)
+        if self._micro_feed is not None:
+            self._micro_feed.set_proxy(None)
         self._notifier.set_proxy(None)
         self._last_reconcile_report = None
         self._last_reconcile_ts = 0.0
@@ -1015,6 +1042,8 @@ class DashboardState:
         """Start independent 7x24 daemon worker & Binance WebSocket ticker feed."""
         if self._ws_feed is not None:
             self._ws_feed.start()
+        if self._micro_feed is not None:
+            self._micro_feed.start()
         if not self._enable_background_worker or self.is_background_worker_running():
             return
         self._worker_stop_event.clear()
@@ -1313,6 +1342,11 @@ class DashboardState:
                 self._ws_feed.stop()
         except Exception:  # noqa: BLE001
             pass
+        try:
+            if self._micro_feed is not None:
+                self._micro_feed.stop()
+        except Exception:  # noqa: BLE001
+            pass
 
         # 3. Wait for the worker to finish its current step (bounded).
         t = self._worker_thread
@@ -1321,6 +1355,10 @@ class DashboardState:
         self._worker_thread = None
 
         # 4. Always persist state and close the DB.
+        try:
+            self._flush_micro_bars()
+        except Exception:  # noqa: BLE001
+            pass
         try:
             self._save_runtime_state()
         except Exception:  # noqa: BLE001
@@ -1784,6 +1822,233 @@ class DashboardState:
                 self._whale_fetching = False
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    # ------------------------------------------------------- realtime (BTC/ETH)
+
+    def _on_micro_bar_close(self, symbol: str, bar: dict) -> None:
+        """Buffer an enriched closed 1m bar for the worker to flush to the DB."""
+        with self._micro_bar_buffer_lock:
+            self._micro_bar_buffer.append({"symbol": symbol, **bar})
+
+    def _flush_micro_bars(self) -> int:
+        with self._micro_bar_buffer_lock:
+            buf = self._micro_bar_buffer
+            self._micro_bar_buffer = []
+        if not buf:
+            return 0
+        try:
+            return self._db.upsert_micro_bars(buf)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("micro_bars flush failed: %s", exc)
+            return 0
+
+    def _micro_atr(self, symbol: str, entry_ts_ms: int, period: int = 14) -> float:
+        bars = self._db.get_micro_bars(
+            symbol, start_ms=entry_ts_ms - (period + 30) * 60_000, end_ms=entry_ts_ms
+        )
+        if len(bars) < period + 1:
+            return 0.0
+        return atr_1m(pd.DataFrame(bars), period)
+
+    def _run_realtime_jobs(self) -> None:
+        """Throttled microstructure jobs: flush bars, record ledger, label outcomes.
+
+        Runs off the snapshot lock so DB I/O never blocks the dashboard tick."""
+        if self._micro_feed is None:
+            return
+        now = time.monotonic()
+        if not self._rt_jobs_lock.acquire(blocking=False):
+            return
+        try:
+            if now - self._last_micro_flush_ts >= 5.0:
+                self._flush_micro_bars()
+                self._last_micro_flush_ts = now
+            if now - self._last_ledger_ts >= 60.0:
+                self._record_micro_ledger()
+                self._record_whale_ledger()
+                self._last_ledger_ts = now
+            if now - self._last_label_ts >= 120.0:
+                self._label_signal_ledger()
+                self._last_label_ts = now
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("realtime job error: %s", exc)
+        finally:
+            self._rt_jobs_lock.release()
+
+    def _record_micro_ledger(self) -> None:
+        try:
+            snaps = self._micro_feed.snapshot(max_age_sec=10.0)
+        except Exception:  # noqa: BLE001
+            return
+        for sym, s in snaps.items():
+            bar = self._micro_feed.last_closed_bar(sym)
+            if not bar:
+                continue
+            entry_ts = int(bar["ts_ms"])
+            if self._last_micro_ledger_bar.get(sym) == entry_ts:
+                continue
+            direction = s.ema_trend_1m
+            if direction == 0:
+                direction = 1 if s.cvd_usd_60s > 0 else (-1 if s.cvd_usd_60s < 0 else 0)
+            atr = self._micro_atr(sym, entry_ts)
+            try:
+                self._db.record_signal(
+                    ts_ms=entry_ts,
+                    symbol=sym,
+                    source="micro-snapshot",
+                    direction=direction,
+                    score=None,
+                    features=dataclasses.asdict(s),
+                    atr=atr,
+                    k_atr=1.5,
+                    horizon_min=15,
+                )
+                self._last_micro_ledger_bar[sym] = entry_ts
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("micro ledger record failed: %s", exc)
+
+    def _record_whale_ledger(self) -> None:
+        with self._lock:
+            sigs = {k: v for k, v in self._whale_signals.items() if k in self._micro_symbols}
+        for sym, w in sigs.items():
+            direction = 1 if w.tone == "bull" else (-1 if w.tone == "bear" else 0)
+            if direction == 0:
+                continue
+            bar = self._micro_feed.last_closed_bar(sym) if self._micro_feed else None
+            entry_ts = int(bar["ts_ms"]) if bar else int(time.time() * 1000) // 60_000 * 60_000
+            if self._last_whale_ledger_bar.get(sym) == entry_ts:
+                continue
+            atr = self._micro_atr(sym, entry_ts)
+            feats = {
+                "confidence": w.confidence,
+                "tone": w.tone,
+                "cvd_15m": w.whale_net_usd,
+                "taker_buy_ratio": w.taker_buy_ratio,
+                "vol_ratio": w.vol_ratio,
+                "oi_chg_pct": w.oi_chg_pct,
+                "ret_15m_pct": w.ret_15m_pct,
+                "top_ls_delta": w.top_ls_delta,
+                "obi": w.obi,
+                "streak": w.streak,
+                "trend_dir": w.trend_dir,
+            }
+            try:
+                self._db.record_signal(
+                    ts_ms=entry_ts,
+                    symbol=sym,
+                    source="whale-radar",
+                    direction=direction,
+                    score=float(w.confidence),
+                    features=feats,
+                    atr=atr,
+                    k_atr=1.5,
+                    horizon_min=15,
+                )
+                self._last_whale_ledger_bar[sym] = entry_ts
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("whale ledger record failed: %s", exc)
+
+    def _label_signal_ledger(self) -> None:
+        now_ms = int(time.time() * 1000)
+        cutoff = now_ms - (60 + 15) * 60_000
+        try:
+            rows = self._db.get_unlabeled_signals(cutoff, limit=200)
+        except Exception:  # noqa: BLE001
+            return
+        for r in rows:
+            sym = str(r["symbol"])
+            ts = int(r["ts_ms"])
+            bars = self._db.get_micro_bars(
+                sym, start_ms=ts - 40 * 60_000, end_ms=ts + 70 * 60_000
+            )
+            if len(bars) < 20:
+                continue
+            dfi = pd.DataFrame(bars).sort_values("ts_ms").set_index("ts_ms")
+            ms = dfi.index.to_numpy()
+            pos = int(np.searchsorted(ms, ts, side="right")) - 1
+            if pos < 0:
+                continue
+            entry_ts = int(ms[pos])
+            atr = atr_1m(dfi.iloc[: pos + 1], 14)
+            if atr <= 0.0:
+                continue
+            lbl = label_triple_barrier(
+                dfi,
+                entry_ts,
+                atr=atr,
+                k_atr=float(r["k_atr"]),
+                horizon_min=int(r["horizon_min"]),
+            )
+            if lbl is None:
+                continue
+            try:
+                self._db.update_signal_labels(
+                    int(r["id"]),
+                    {
+                        "label": lbl.label,
+                        "label_touched": lbl.touched,
+                        "label_offset_min": lbl.exit_offset_min,
+                        "ret_5m": lbl.ret_5m,
+                        "ret_15m": lbl.ret_15m,
+                        "ret_30m": lbl.ret_30m,
+                        "ret_60m": lbl.ret_60m,
+                    },
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("label update failed: %s", exc)
+
+    def get_micro_snapshot(self) -> dict[str, object]:
+        if self._micro_feed is None:
+            return {"ok": False, "enabled": False, "symbols": []}
+        try:
+            snaps = self._micro_feed.snapshot(max_age_sec=10.0)
+        except Exception:  # noqa: BLE001
+            snaps = {}
+        return {
+            "ok": True,
+            "enabled": True,
+            "connected": self._micro_feed.is_connected(),
+            "symbols": {s: dataclasses.asdict(v) for s, v in snaps.items()},
+        }
+
+    def get_signal_ledger(
+        self, symbol: str | None = None, source: str | None = None, limit: int = 200
+    ) -> dict[str, object]:
+        rows = self._db.get_signal_ledger(
+            symbol=symbol, source=source, labeled_only=False, limit=limit
+        )
+        return {"ok": True, "count": len(rows), "rows": rows}
+
+    def get_calibration(self) -> dict[str, object]:
+        rows = self._db.get_signal_ledger(labeled_only=True, limit=20_000)
+        agg: dict[str, dict[str, float]] = {}
+        for r in rows:
+            direction = r.get("direction")
+            label = r.get("label")
+            if direction in (None, 0) or label is None:
+                continue
+            key = str(r["source"])
+            a = agg.setdefault(key, {"n": 0.0, "hit": 0.0, "ret_sum": 0.0, "ret_n": 0.0})
+            a["n"] += 1
+            if int(label) == int(direction):
+                a["hit"] += 1
+            r15 = r.get("ret_15m")
+            if r15 is not None:
+                a["ret_sum"] += float(r15) * int(direction)
+                a["ret_n"] += 1
+        buckets = []
+        for k, a in agg.items():
+            buckets.append(
+                {
+                    "source": k,
+                    "n": int(a["n"]),
+                    "hit_rate": round(a["hit"] / a["n"], 4) if a["n"] else 0.0,
+                    "avg_dir_ret_15m": (
+                        round(a["ret_sum"] / a["ret_n"], 6) if a["ret_n"] else None
+                    ),
+                }
+            )
+        return {"ok": True, "total_labeled": len(rows), "buckets": buckets}
 
     def _fetch_public_markets(self) -> list[MarketTicker] | None:
         """Fetch real-time public tickers via Binance WebSocket first, with ccxt REST fallback."""
@@ -2653,7 +2918,8 @@ class DashboardState:
             snap = self._step_once_locked()
             with self._snapshot_lock:
                 self._latest_snapshot = snap
-            return snap
+        self._run_realtime_jobs()
+        return snap
 
     def _step_once_locked(self) -> DashboardSnapshot:
         exchange = self._exchange

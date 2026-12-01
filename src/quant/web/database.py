@@ -25,6 +25,7 @@ from urllib.parse import quote_plus
 
 from pydantic import BaseModel
 from sqlalchemy import (
+    BigInteger,
     Column,
     Float,
     Index,
@@ -265,6 +266,53 @@ class Database:
             Column("timeout_sec", Float, nullable=False),
         )
         Index("idx_maker_ts", self._maker_attempts.c.ts)
+        # Closed 1m bars enriched with order-flow aggregates (MicroStructureFeed).
+        self._micro_bars = Table(
+            "micro_bars",
+            meta,
+            Column("symbol", String(40), primary_key=True),
+            Column("ts_ms", BigInteger, primary_key=True),
+            Column("open", Float, nullable=False),
+            Column("high", Float, nullable=False),
+            Column("low", Float, nullable=False),
+            Column("close", Float, nullable=False),
+            Column("volume", Float, nullable=False),
+            Column("quote_volume", Float, nullable=False),
+            Column("taker_buy_base", Float, nullable=False),
+            Column("taker_buy_quote", Float, nullable=False),
+            Column("cvd_usd", Float, nullable=False),
+            Column("big_buy_usd", Float, nullable=False),
+            Column("big_sell_usd", Float, nullable=False),
+            Column("ofi", Float, nullable=False),
+            Column("liq_buy_usd", Float, nullable=False),
+            Column("liq_sell_usd", Float, nullable=False),
+        )
+        # Signal ledger: every recorded directional hypothesis + features, later
+        # labeled with triple-barrier outcomes by a delayed job.
+        self._signal_ledger = Table(
+            "signal_ledger",
+            meta,
+            Column("id", Integer, primary_key=True, autoincrement=True),
+            Column("ts_ms", BigInteger, nullable=False),
+            Column("symbol", String(40), nullable=False),
+            Column("source", String(40), nullable=False),
+            Column("direction", Integer, nullable=False),
+            Column("score", Float, nullable=True),
+            Column("features", Text, nullable=False),
+            Column("atr", Float, nullable=False),
+            Column("k_atr", Float, nullable=False),
+            Column("horizon_min", Integer, nullable=False),
+            Column("labeled", Integer, nullable=False, default=0),
+            Column("label", Integer, nullable=True),
+            Column("label_touched", String(20), nullable=True),
+            Column("label_offset_min", Integer, nullable=True),
+            Column("ret_5m", Float, nullable=True),
+            Column("ret_15m", Float, nullable=True),
+            Column("ret_30m", Float, nullable=True),
+            Column("ret_60m", Float, nullable=True),
+        )
+        Index("idx_ledger_ts", self._signal_ledger.c.ts_ms)
+        Index("idx_ledger_unlabeled", self._signal_ledger.c.labeled, self._signal_ledger.c.ts_ms)
         meta.create_all(self._engine)
 
     # ------------------------------------------------------------------ settings
@@ -441,6 +489,145 @@ class Database:
                     .limit(limit)
                 ).fetchall()
         return [dict(r._mapping) for r in rows]
+
+    # ----------------------------------------------------------- microstructure
+
+    def upsert_micro_bars(self, bars: list[dict[str, Any]]) -> int:
+        """Idempotent write of closed 1m enriched bars keyed by (symbol, ts_ms)."""
+        written = 0
+        cols = (
+            "open", "high", "low", "close", "volume", "quote_volume",
+            "taker_buy_base", "taker_buy_quote", "cvd_usd", "big_buy_usd",
+            "big_sell_usd", "ofi", "liq_buy_usd", "liq_sell_usd",
+        )
+        with self._lock:
+            with self._engine.begin() as conn:
+                for bar in bars:
+                    symbol = str(bar.get("symbol", ""))
+                    ts_ms = int(bar.get("ts_ms") or 0)
+                    if not symbol or ts_ms <= 0:
+                        continue
+                    vals = {c: float(bar.get(c) or 0.0) for c in cols}
+                    exists = conn.execute(
+                        select(self._micro_bars.c.ts_ms).where(
+                            self._micro_bars.c.symbol == symbol,
+                            self._micro_bars.c.ts_ms == ts_ms,
+                        )
+                    ).scalar_one_or_none()
+                    if exists is not None:
+                        conn.execute(
+                            update(self._micro_bars)
+                            .where(
+                                self._micro_bars.c.symbol == symbol,
+                                self._micro_bars.c.ts_ms == ts_ms,
+                            )
+                            .values(**vals)
+                        )
+                    else:
+                        conn.execute(
+                            insert(self._micro_bars).values(
+                                symbol=symbol, ts_ms=ts_ms, **vals
+                            )
+                        )
+                    written += 1
+        return written
+
+    def get_micro_bars(
+        self, symbol: str, start_ms: int | None = None, end_ms: int | None = None
+    ) -> list[dict[str, Any]]:
+        q = select(self._micro_bars).where(self._micro_bars.c.symbol == symbol)
+        if start_ms is not None:
+            q = q.where(self._micro_bars.c.ts_ms >= int(start_ms))
+        if end_ms is not None:
+            q = q.where(self._micro_bars.c.ts_ms <= int(end_ms))
+        q = q.order_by(self._micro_bars.c.ts_ms.asc())
+        with self._lock:
+            with self._engine.connect() as conn:
+                rows = conn.execute(q).fetchall()
+        return [dict(r._mapping) for r in rows]
+
+    def record_signal(
+        self,
+        *,
+        ts_ms: int,
+        symbol: str,
+        source: str,
+        direction: int,
+        score: float | None,
+        features: dict[str, Any],
+        atr: float,
+        k_atr: float = 1.5,
+        horizon_min: int = 15,
+    ) -> None:
+        with self._lock:
+            with self._engine.begin() as conn:
+                conn.execute(
+                    insert(self._signal_ledger).values(
+                        ts_ms=int(ts_ms),
+                        symbol=str(symbol),
+                        source=str(source),
+                        direction=int(direction),
+                        score=float(score) if score is not None else None,
+                        features=json.dumps(features, ensure_ascii=False),
+                        atr=float(atr),
+                        k_atr=float(k_atr),
+                        horizon_min=int(horizon_min),
+                        labeled=0,
+                    )
+                )
+
+    def get_unlabeled_signals(self, cutoff_ts_ms: int, limit: int = 500) -> list[dict[str, Any]]:
+        """Unlabeled rows old enough that their full horizon (+60m rets) has passed."""
+        with self._lock:
+            with self._engine.connect() as conn:
+                rows = conn.execute(
+                    select(self._signal_ledger)
+                    .where(
+                        self._signal_ledger.c.labeled == 0,
+                        self._signal_ledger.c.ts_ms <= int(cutoff_ts_ms),
+                    )
+                    .order_by(self._signal_ledger.c.ts_ms.asc())
+                    .limit(limit)
+                ).fetchall()
+        return [dict(r._mapping) for r in rows]
+
+    def update_signal_labels(self, row_id: int, labels: dict[str, Any]) -> None:
+        with self._lock:
+            with self._engine.begin() as conn:
+                conn.execute(
+                    update(self._signal_ledger)
+                    .where(self._signal_ledger.c.id == int(row_id))
+                    .values(labeled=1, **labels)
+                )
+
+    def get_signal_ledger(
+        self,
+        *,
+        symbol: str | None = None,
+        source: str | None = None,
+        labeled_only: bool = False,
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        q = select(self._signal_ledger)
+        if symbol:
+            q = q.where(self._signal_ledger.c.symbol == symbol)
+        if source:
+            q = q.where(self._signal_ledger.c.source == source)
+        if labeled_only:
+            q = q.where(self._signal_ledger.c.labeled == 1)
+        q = q.order_by(self._signal_ledger.c.ts_ms.desc()).limit(int(limit))
+        with self._lock:
+            with self._engine.connect() as conn:
+                rows = conn.execute(q).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r._mapping)
+            try:
+                d["features"] = json.loads(d.get("features") or "{}")
+            except ValueError:
+                d["features"] = {}
+            out.append(d)
+        return out
 
     def get_equity_history(
         self, mode: str, range_key: HistoryRange = "24h"
@@ -669,6 +856,8 @@ class Database:
                 conn.execute(delete(self._equity))
                 conn.execute(delete(self._trades))
                 conn.execute(delete(self._maker_attempts))
+                conn.execute(delete(self._micro_bars))
+                conn.execute(delete(self._signal_ledger))
             self._last_eq_ts.clear()
 
     def close(self) -> None:

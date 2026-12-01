@@ -1,0 +1,597 @@
+"""Order-flow microstructure feed for BTC/ETH (Binance USDT-M public WebSocket).
+
+Consumes five streams per symbol and maintains rolling in-memory features that
+are causally safe to snapshot at any instant:
+
+- ``aggTrade``      -> taker CVD (1s/5s/60s), large-trade net flow, trade count
+- ``bookTicker``    -> best bid/ask, spread, microprice deviation
+- ``depth20@100ms`` -> L1 order-flow imbalance (OFI), top-20 depth imbalance
+- ``forceOrder``    -> liquidation flow (300s window)
+- ``kline_1m``      -> fixed clock-axis 1m bars + EMA state (replaces tick-EMA)
+
+Design notes:
+- All aggregation is O(window) with lazy evaluation: hot message handlers only
+  append to deques; feature math runs in ``snapshot()`` (called at ~1 Hz).
+- ``on_bar_close`` fires exactly once per closed 1m kline with the enriched bar
+  dict (kline fields + CVD/OFI/liquidation aggregates for that minute), which
+  the dashboard persists for offline triple-barrier labeling.
+- No exchange credentials needed: public market-data streams only.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import threading
+import time
+from collections import deque
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+import aiohttp
+
+MAINNET_WS_BASE = "wss://fstream.binance.com/stream?streams="
+TESTNET_WS_BASE = "wss://stream.binancefuture.com/stream?streams="
+
+_BIG_TRADE_LOOKBACK = 400  # rolling trade count used for the large-trade quantile
+_CVD_WINDOWS = (1.0, 5.0, 60.0)
+_LIQ_WINDOW = 300.0
+_OFI_WINDOW = 60.0
+
+
+@dataclass
+class MicroSnapshot:
+    symbol: str
+    ts_ms: int
+    price: float
+    spread_bps: float
+    microprice_dev_bps: float  # (microprice - mid) / mid, in bps
+    cvd_usd_1s: float
+    cvd_usd_5s: float
+    cvd_usd_60s: float
+    big_net_usd_60s: float
+    trade_count_60s: int
+    ofi_60s: float
+    depth_imbalance: float  # (bid - ask) / (bid + ask) over top-20 USD depth
+    queue_imbalance: float  # L1 bid_size / (bid_size + ask_size)
+    liq_buy_usd_300s: float
+    liq_sell_usd_300s: float
+    ema_fast_1m: float
+    ema_slow_1m: float
+    ema_trend_1m: int  # +1 fast>slow, -1 fast<slow, 0 warmup
+    bars_closed: int
+
+
+@dataclass
+class _SymState:
+    symbol: str
+    # aggTrade: (mono_ts, buy_usd, sell_usd)
+    trades: deque = field(default_factory=lambda: deque(maxlen=20_000))
+    trade_usd_samples: deque = field(
+        default_factory=lambda: deque(maxlen=_BIG_TRADE_LOOKBACK)
+    )
+    # depth: (mono_ts, ofi_cumulative)
+    ofi_points: deque = field(default_factory=lambda: deque(maxlen=4_000))
+    ofi_cum: float = 0.0
+    prev_bid: tuple[float, float] | None = None  # (price, size)
+    prev_ask: tuple[float, float] | None = None
+    depth_imb: float = 0.0
+    queue_imb: float = 0.0
+    # bookTicker
+    best_bid: float = 0.0
+    best_ask: float = 0.0
+    best_bid_sz: float = 0.0
+    best_ask_sz: float = 0.0
+    # forceOrder: (mono_ts, side, usd)
+    liqs: deque = field(default_factory=lambda: deque(maxlen=2_000))
+    # kline_1m
+    cur_bar: dict | None = None
+    closed: deque = field(default_factory=lambda: deque(maxlen=240))
+    last_price: float = 0.0
+    last_mono: float = 0.0
+
+
+def _ema(values: list[float], span: int) -> float:
+    if not values:
+        return 0.0
+    k = 2.0 / (span + 1.0)
+    e = values[0]
+    for v in values[1:]:
+        e = v * k + e * (1.0 - k)
+    return e
+
+
+class MicroStructureFeed:
+    """Threaded WebSocket consumer maintaining rolling microstructure state."""
+
+    def __init__(
+        self,
+        symbols: list[str],
+        proxy: str | None = None,
+        ws_base: str = MAINNET_WS_BASE,
+        on_bar_close: Callable[[str, dict], None] | None = None,
+    ) -> None:
+        self._symbols = list(symbols)
+        self._proxy = proxy.strip() if proxy and proxy.strip() else None
+        self._ws_base = ws_base
+        self._on_bar_close = on_bar_close
+        self._stream_to_sym: dict[str, str] = {
+            s.replace("/", "").upper(): s for s in self._symbols
+        }
+        parts: list[str] = []
+        for s in self._symbols:
+            low = s.replace("/", "").lower()
+            parts += [
+                f"{low}@aggTrade",
+                f"{low}@bookTicker",
+                f"{low}@depth20@100ms",
+                f"{low}@forceOrder",
+                f"{low}@kline_1m",
+            ]
+        self._url = f"{self._ws_base}{'/'.join(parts)}"
+
+        self._lock = threading.Lock()
+        self._states: dict[str, _SymState] = {s: _SymState(s) for s in self._symbols}
+        self._connected = False
+        self._last_msg_mono = 0.0
+        self._msg_count = 0
+
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    # ------------------------------------------------------------------ public
+
+    @property
+    def url(self) -> str:
+        return self._url
+
+    @property
+    def proxy(self) -> str | None:
+        return self._proxy
+
+    def set_proxy(self, proxy: str | None) -> None:
+        clean = proxy.strip() if proxy and proxy.strip() else None
+        if clean == self._proxy:
+            return
+        was_running = self.is_running()
+        if was_running:
+            self.stop()
+        self._proxy = clean
+        if was_running:
+            self.start()
+
+    def is_running(self) -> bool:
+        t = self._thread
+        return t is not None and t.is_alive() and not self._stop_event.is_set()
+
+    def is_connected(self) -> bool:
+        with self._lock:
+            return self._connected
+
+    def snapshot(self, max_age_sec: float = 10.0) -> dict[str, MicroSnapshot]:
+        """Feature snapshot per symbol; stale symbols (no message in
+        max_age_sec) are excluded so they cannot pollute decisions."""
+        now = time.monotonic()
+        out: dict[str, MicroSnapshot] = {}
+        with self._lock:
+            for sym, st in self._states.items():
+                if st.last_mono <= 0.0 or (now - st.last_mono) > max_age_sec:
+                    continue
+                out[sym] = self._snapshot_locked(st, now)
+        return out
+
+    def last_closed_bar(self, symbol: str) -> dict | None:
+        with self._lock:
+            st = self._states.get(symbol)
+            return dict(st.closed[-1]) if st and st.closed else None
+
+    # ----------------------------------------------------------------- ingest
+
+    def ingest_message(self, payload: dict[str, object]) -> bool:
+        """Parse one combined-stream message. Pure state update; safe to call
+        from tests without a live socket.
+
+        Routing prefers the combined-stream ``stream`` name (authoritative); falls
+        back to the payload ``e`` event type when called with a bare data dict."""
+        stream = str(payload.get("stream") or "").lower()
+        raw_data = payload.get("data")
+        data = raw_data if isinstance(raw_data, dict) else payload
+        if not isinstance(data, dict):
+            return False
+        event = str(data.get("e") or "")
+
+        if stream:
+            if stream.endswith("@aggtrade"):
+                return self._on_agg_trade(data)
+            if "@bookticker" in stream:
+                return self._on_book_ticker(data)
+            if "@depth" in stream:
+                sym = self._stream_to_sym.get(stream.split("@")[0].upper())
+                return self._on_depth(data, sym)
+            if "@forceorder" in stream:
+                return self._on_force_order(data)
+            if "@kline" in stream:
+                k = data.get("k")
+                return self._on_kline(data, k) if isinstance(k, dict) else False
+            return False
+
+        # No stream name (bare data dict): dispatch by event / shape.
+        if event == "aggTrade":
+            return self._on_agg_trade(data)
+        if event == "bookTicker":
+            return self._on_book_ticker(data)
+        if event == "forceOrder":
+            return self._on_force_order(data)
+        k = data.get("k")
+        if isinstance(k, dict):
+            return self._on_kline(data, k)
+        if "b" in data or "a" in data or "bids" in data:
+            return self._on_depth(data, self._stream_to_sym.get(str(data.get("s", "")).upper()))
+        return False
+
+    def _sym(self, market_sym: str) -> _SymState | None:
+        return self._states.get(self._stream_to_sym.get(str(market_sym).upper(), ""))
+
+    def _on_agg_trade(self, data: dict) -> bool:
+        st = self._sym(str(data.get("s") or ""))
+        if st is None:
+            return False
+        try:
+            price = float(data.get("p") or 0.0)
+            qty = float(data.get("q") or 0.0)
+        except (TypeError, ValueError):
+            return False
+        if price <= 0.0 or qty <= 0.0:
+            return False
+        usd = price * qty
+        is_buy = not bool(data.get("m", False))  # m=True -> maker buy -> taker sell
+        now = time.monotonic()
+        with self._lock:
+            st.trades.append((now, usd if is_buy else 0.0, 0.0 if is_buy else usd))
+            st.trade_usd_samples.append(usd)
+            st.last_price = price
+            st.last_mono = now
+            self._touch(now)
+        return True
+
+    def _on_book_ticker(self, data: dict) -> bool:
+        st = self._sym(str(data.get("s") or ""))
+        if st is None:
+            return False
+        try:
+            bid = float(data.get("b") or 0.0)
+            ask = float(data.get("a") or 0.0)
+            bid_sz = float(data.get("B") or 0.0)
+            ask_sz = float(data.get("A") or 0.0)
+        except (TypeError, ValueError):
+            return False
+        if bid <= 0.0 or ask <= 0.0 or ask < bid:
+            return False
+        now = time.monotonic()
+        with self._lock:
+            st.best_bid, st.best_ask = bid, ask
+            st.best_bid_sz, st.best_ask_sz = bid_sz, ask_sz
+            st.last_price = (bid + ask) / 2.0
+            st.last_mono = now
+            self._touch(now)
+        return True
+
+    def _on_depth(self, data: dict, sym: str | None) -> bool:
+        # Partial book snapshot/diff: keys may be "b"/"a" (futures) or
+        # "bids"/"asks" (spot-style). Symbol resolved from the stream name.
+        st = self._states.get(str(sym)) if sym else None
+        if st is None:
+            return False
+        bids = data.get("b") or data.get("bids") or []
+        asks = data.get("a") or data.get("asks") or []
+        if not bids or not asks:
+            return False
+        try:
+            bid_p, bid_sz = float(bids[0][0]), float(bids[0][1])
+            ask_p, ask_sz = float(asks[0][0]), float(asks[0][1])
+            bid_usd = sum(float(p) * float(q) for p, q in bids[:20])
+            ask_usd = sum(float(p) * float(q) for p, q in asks[:20])
+        except (TypeError, ValueError, IndexError):
+            return False
+        now = time.monotonic()
+        with self._lock:
+            # L1 OFI (Cont et al.): size deltas attributed by price movement.
+            d = 0.0
+            if st.prev_bid is not None:
+                pb, pbs = st.prev_bid
+                if bid_p > pb:
+                    d += bid_sz
+                elif bid_p == pb:
+                    d += bid_sz - pbs
+                else:
+                    d += -pbs
+            if st.prev_ask is not None:
+                pa, pas = st.prev_ask
+                if ask_p < pa:
+                    d += ask_sz
+                elif ask_p == pa:
+                    d += ask_sz - pas
+                else:
+                    d += -pas
+            st.prev_bid, st.prev_ask = (bid_p, bid_sz), (ask_p, ask_sz)
+            st.ofi_cum += d
+            st.ofi_points.append((now, st.ofi_cum))
+            tot = bid_usd + ask_usd
+            st.depth_imb = (bid_usd - ask_usd) / tot if tot > 0 else 0.0
+            l1 = bid_sz + ask_sz
+            st.queue_imb = bid_sz / l1 if l1 > 0 else 0.5
+            st.last_mono = now
+            self._touch(now)
+        return True
+
+    def _on_force_order(self, data: dict) -> bool:
+        order = data.get("o") if isinstance(data.get("o"), dict) else {}
+        st = self._sym(str(order.get("s") or data.get("s") or ""))
+        if st is None:
+            return False
+        try:
+            price = float(order.get("ap") or order.get("p") or 0.0)
+            qty = float(order.get("q") or order.get("l") or order.get("z") or 0.0)
+        except (TypeError, ValueError):
+            return False
+        if price <= 0.0 or qty <= 0.0:
+            return False
+        side = str(order.get("S") or "").upper()
+        now = time.monotonic()
+        with self._lock:
+            st.liqs.append((now, side, price * qty))
+            st.last_mono = now
+            self._touch(now)
+        return True
+
+    def _on_kline(self, data: dict, k: dict) -> bool:
+        st = self._sym(str(k.get("s") or data.get("s") or ""))
+        if st is None:
+            return False
+        try:
+            bar = {
+                "ts_ms": int(k.get("t") or 0),
+                "open": float(k.get("o") or 0.0),
+                "high": float(k.get("h") or 0.0),
+                "low": float(k.get("l") or 0.0),
+                "close": float(k.get("c") or 0.0),
+                "volume": float(k.get("v") or 0.0),
+                "quote_volume": float(k.get("q") or 0.0),
+                "taker_buy_base": float(k.get("V") or 0.0),
+                "taker_buy_quote": float(k.get("Q") or 0.0),
+            }
+        except (TypeError, ValueError):
+            return False
+        if bar["ts_ms"] <= 0 or bar["close"] <= 0.0:
+            return False
+        closed_bar: dict | None = None
+        now = time.monotonic()
+        with self._lock:
+            if bool(k.get("x")):
+                self._enrich_bar_locked(st, bar)
+                st.closed.append(bar)
+                closed_bar = dict(bar)
+            else:
+                st.cur_bar = bar
+            st.last_price = bar["close"]
+            st.last_mono = now
+            self._touch(now)
+        if closed_bar is not None and self._on_bar_close is not None:
+            try:
+                self._on_bar_close(st.symbol, closed_bar)
+            except Exception:  # noqa: BLE001
+                pass
+        return True
+
+    def _enrich_bar_locked(self, st: _SymState, bar: dict) -> None:
+        """Attach the minute's CVD/OFI/liquidation aggregates to a closing bar."""
+        end_ms = bar["ts_ms"] + 60_000
+        start_ms = bar["ts_ms"]
+        end_mono = time.monotonic()
+        buy = sell = big_buy = big_sell = 0.0
+        thresh = self._big_trade_threshold_locked(st)
+        # Iterate newest-first: stop at the first trade older than the window.
+        # (Forward iteration with `break` zeroed the whole bar whenever any old
+        # trade sat at the head of the deque.)
+        for t_mono, b, s in reversed(st.trades):
+            age = end_mono - t_mono
+            if age < 0.0:
+                continue  # belongs to a later bar
+            if age > 60.0:
+                break
+            buy += b
+            sell += s
+            usd = b + s
+            if usd >= thresh > 0.0:
+                big_buy += b
+                big_sell += s
+        ofi_start = None
+        for t_mono, cum in st.ofi_points:
+            if end_mono - t_mono <= 60.0:
+                ofi_start = cum
+                break
+        liq_buy = liq_sell = 0.0
+        for t_mono, side, usd in st.liqs:
+            if end_mono - t_mono <= 60.0:
+                if side == "BUY":
+                    liq_buy += usd
+                else:
+                    liq_sell += usd
+        bar["cvd_usd"] = round(buy - sell, 2)
+        bar["big_buy_usd"] = round(big_buy, 2)
+        bar["big_sell_usd"] = round(big_sell, 2)
+        bar["ofi"] = round(st.ofi_cum - (ofi_start or st.ofi_cum), 4)
+        bar["liq_buy_usd"] = round(liq_buy, 2)
+        bar["liq_sell_usd"] = round(liq_sell, 2)
+        bar["start_ms"] = start_ms
+        bar["end_ms"] = end_ms
+
+    def _big_trade_threshold_locked(self, st: _SymState) -> float:
+        samples = sorted(st.trade_usd_samples)
+        if len(samples) < 40:
+            return 0.0
+        idx = int(len(samples) * 0.90)
+        return samples[min(idx, len(samples) - 1)]
+
+    def _snapshot_locked(self, st: _SymState, now: float) -> MicroSnapshot:
+        def _cvd(window: float) -> tuple[float, float, float, int]:
+            buy = sell = 0.0
+            n = 0
+            for t_mono, b, s in reversed(st.trades):
+                if now - t_mono > window:
+                    break
+                buy += b
+                sell += s
+                n += 1
+            return buy - sell, buy, sell, n
+
+        cvd1, _, _, _ = _cvd(_CVD_WINDOWS[0])
+        cvd5, _, _, _ = _cvd(_CVD_WINDOWS[1])
+        cvd60, b60, s60, n60 = _cvd(_CVD_WINDOWS[2])
+        thresh = self._big_trade_threshold_locked(st)
+        big_net = 0.0
+        if thresh > 0.0:
+            for t_mono, b, s in reversed(st.trades):
+                if now - t_mono > 60.0:
+                    break
+                if b + s >= thresh:
+                    big_net += b - s
+
+        ofi60 = 0.0
+        for t_mono, cum in st.ofi_points:
+            if now - t_mono <= _OFI_WINDOW:
+                ofi60 = st.ofi_cum - cum
+                break
+
+        liq_buy = liq_sell = 0.0
+        for t_mono, side, usd in st.liqs:
+            if now - t_mono <= _LIQ_WINDOW:
+                if side == "BUY":
+                    liq_buy += usd
+                else:
+                    liq_sell += usd
+
+        spread_bps = 0.0
+        micro_dev = 0.0
+        if st.best_bid > 0.0 and st.best_ask >= st.best_bid:
+            mid = (st.best_bid + st.best_ask) / 2.0
+            spread_bps = (st.best_ask - st.best_bid) / mid * 10_000.0
+            w = st.best_bid_sz + st.best_ask_sz
+            if w > 0.0 and mid > 0.0:
+                micro = (
+                    st.best_bid * st.best_ask_sz + st.best_ask * st.best_bid_sz
+                ) / w
+                micro_dev = (micro - mid) / mid * 10_000.0
+
+        closes = [b["close"] for b in st.closed]
+        ema_f = _ema(closes[-30:], 7) if closes else 0.0
+        ema_s = _ema(closes[-60:], 25) if closes else 0.0
+        trend = 0
+        if ema_f > 0.0 and ema_s > 0.0:
+            trend = 1 if ema_f > ema_s else -1
+
+        return MicroSnapshot(
+            symbol=st.symbol,
+            ts_ms=int(time.time() * 1000),
+            price=st.last_price,
+            spread_bps=round(spread_bps, 3),
+            microprice_dev_bps=round(micro_dev, 3),
+            cvd_usd_1s=round(cvd1, 2),
+            cvd_usd_5s=round(cvd5, 2),
+            cvd_usd_60s=round(cvd60, 2),
+            big_net_usd_60s=round(big_net, 2),
+            trade_count_60s=n60,
+            ofi_60s=round(ofi60, 4),
+            depth_imbalance=round(st.depth_imb, 4),
+            queue_imbalance=round(st.queue_imb, 4),
+            liq_buy_usd_300s=round(liq_buy, 2),
+            liq_sell_usd_300s=round(liq_sell, 2),
+            ema_fast_1m=round(ema_f, 4),
+            ema_slow_1m=round(ema_s, 2),
+            ema_trend_1m=trend,
+            bars_closed=len(closes),
+        )
+
+    def _touch(self, now: float) -> None:
+        self._last_msg_mono = now
+        self._msg_count += 1
+
+    # ------------------------------------------------------------- lifecycle
+
+    def start(self) -> None:
+        if not self._symbols or self.is_running():
+            return
+        self._stop_event.clear()
+        t = threading.Thread(
+            target=self._thread_main, name="quant-micro-feed", daemon=True
+        )
+        self._thread = t
+        t.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        t = self._thread
+        if t is not None and t.is_alive():
+            t.join(timeout=3.0)
+        self._thread = None
+        with self._lock:
+            self._connected = False
+
+    def _thread_main(self) -> None:
+        try:
+            asyncio.run(self._run_loop())
+        except Exception:  # noqa: BLE001
+            with self._lock:
+                self._connected = False
+
+    async def _run_loop(self) -> None:
+        backoff = 1.0
+        timeout = aiohttp.ClientTimeout(total=15.0)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            while not self._stop_event.is_set():
+                try:
+                    async with session.ws_connect(
+                        self._url, proxy=self._proxy, heartbeat=20.0
+                    ) as ws:
+                        with self._lock:
+                            self._connected = True
+                        backoff = 1.0
+                        while not self._stop_event.is_set():
+                            try:
+                                msg = await ws.receive(timeout=1.0)
+                            except TimeoutError:
+                                continue
+                            if msg.type == aiohttp.WSMsgType.TEXT:
+                                try:
+                                    parsed = json.loads(msg.data)
+                                except ValueError:
+                                    continue
+                                if isinstance(parsed, dict):
+                                    self.ingest_message(parsed)
+                            elif msg.type in (
+                                aiohttp.WSMsgType.CLOSED,
+                                aiohttp.WSMsgType.CLOSE,
+                                aiohttp.WSMsgType.ERROR,
+                            ):
+                                break
+                except Exception:  # noqa: BLE001
+                    pass
+                finally:
+                    with self._lock:
+                        self._connected = False
+                if self._stop_event.is_set():
+                    break
+                end_t = time.monotonic() + backoff
+                while not self._stop_event.is_set() and time.monotonic() < end_t:
+                    await asyncio.sleep(0.2)
+                backoff = min(30.0, backoff * 2.0)
+
+
+def is_sane_snapshot(snap: MicroSnapshot) -> bool:
+    """Cheap sanity gate used before persisting/labeling a snapshot."""
+    return (
+        snap.price > 0.0
+        and math.isfinite(snap.cvd_usd_60s)
+        and math.isfinite(snap.ofi_60s)
+    )
