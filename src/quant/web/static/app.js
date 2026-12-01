@@ -1615,6 +1615,7 @@ document.addEventListener(
     if (!el) return;
     if (el.id === "btn-auth" || el.id === "btn-refresh") return;
     if (el.classList.contains("view-only")) return;
+    if (el.closest("#auth-modal")) return;
     e.preventDefault();
     e.stopImmediatePropagation();
   },

@@ -1149,7 +1149,9 @@ body.readonly [onclick] {
 }
 body.readonly #btn-auth,
 body.readonly #btn-refresh,
-body.readonly .view-only {
+body.readonly .view-only,
+body.readonly #auth-modal,
+body.readonly #auth-modal * {
   pointer-events: auto !important;
   opacity: 1;
 }
