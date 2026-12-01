@@ -90,6 +90,9 @@ class _SymState:
     closed: deque = field(default_factory=lambda: deque(maxlen=240))
     last_price: float = 0.0
     last_mono: float = 0.0
+    # Dedup for the WS+REST mixed mode (aggTrade ids / closed-bar timestamps).
+    seen_trade_ids: set = field(default_factory=set)
+    seen_trade_order: deque = field(default_factory=lambda: deque(maxlen=6_000))
 
 
 def _ema(values: list[float], span: int) -> float:
@@ -111,11 +114,21 @@ class MicroStructureFeed:
         proxy: str | None = None,
         ws_base: str = MAINNET_WS_BASE,
         on_bar_close: Callable[[str, dict], None] | None = None,
+        rest_fallback: bool = True,
+        rest_exchange: object | None = None,
     ) -> None:
         self._symbols = list(symbols)
         self._proxy = proxy.strip() if proxy and proxy.strip() else None
         self._ws_base = ws_base
         self._on_bar_close = on_bar_close
+        self._rest_fallback = rest_fallback
+        self._rest_exchange = rest_exchange
+        self._rest_started = False
+        self._rest_thread: threading.Thread | None = None
+        self._rest_stop = threading.Event()
+        self._rest_last_trade_id: dict[str, int] = {}
+        self._rest_last_bar_ts: dict[str, int] = {}
+        self._rest_last_kline_poll = 0.0
         self._stream_to_sym: dict[str, str] = {
             s.replace("/", "").upper(): s for s in self._symbols
         }
@@ -276,8 +289,18 @@ class MicroStructureFeed:
             return False
         usd = price * qty
         is_buy = not bool(data.get("m", False))  # m=True -> maker buy -> taker sell
+        tid = data.get("a")
         now = time.monotonic()
         with self._lock:
+            if tid is not None:
+                tid = int(tid)
+                if tid in st.seen_trade_ids:
+                    return True  # duplicate from the other channel (WS/REST)
+                st.seen_trade_ids.add(tid)
+                st.seen_trade_order.append(tid)
+                if len(st.seen_trade_order) >= 6_000:
+                    oldest = st.seen_trade_order.popleft()
+                    st.seen_trade_ids.discard(oldest)
             st.trades.append((now, usd if is_buy else 0.0, 0.0 if is_buy else usd))
             st.trade_usd_samples.append(usd)
             st.last_price = price
@@ -399,6 +422,13 @@ class MicroStructureFeed:
         now = time.monotonic()
         with self._lock:
             if bool(k.get("x")):
+                # Skip duplicate closed bars (the same bar can arrive via both the
+                # WS kline stream and the REST fallback poller).
+                if st.closed and int(st.closed[-1]["ts_ms"]) >= bar["ts_ms"]:
+                    st.last_price = bar["close"]
+                    st.last_mono = now
+                    self._touch(now)
+                    return True
                 self._enrich_bar_locked(st, bar)
                 st.closed.append(bar)
                 closed_bar = dict(bar)
@@ -558,15 +588,152 @@ class MicroStructureFeed:
         )
         self._thread = t
         t.start()
+        if self._rest_fallback:
+            wd = threading.Thread(
+                target=self._rest_watchdog, name="quant-micro-rest-wd", daemon=True
+            )
+            wd.start()
 
     def stop(self) -> None:
         self._stop_event.set()
+        self._rest_stop.set()
         t = self._thread
         if t is not None and t.is_alive():
             t.join(timeout=3.0)
         self._thread = None
+        rt = self._rest_thread
+        if rt is not None and rt.is_alive():
+            rt.join(timeout=3.0)
+        self._rest_thread = None
+        self._rest_started = False
         with self._lock:
             self._connected = False
+
+    @property
+    def rest_active(self) -> bool:
+        return self._rest_started
+
+    # -------------------------------------------------------- REST fallback
+    #
+    # Some networks only relay the order-book WebSocket streams and silently
+    # starve aggTrade / kline. The watchdog below starts a REST poller after a
+    # grace period so CVD and 1m bars keep flowing regardless.
+
+    def _make_rest_exchange(self):  # noqa: ANN202 - ccxt type is optional
+        import ccxt  # local import: only needed when the fallback kicks in
+
+        params: dict[str, object] = {
+            "enableRateLimit": True,
+            "timeout": 15000,
+            "options": {"defaultType": "future"},
+        }
+        if self._proxy:
+            params["proxies"] = {"http": self._proxy, "https": self._proxy}
+        return ccxt.binance(params)
+
+    def _rest_watchdog(self) -> None:
+        # Give the WS streams a grace period before concluding they are starved.
+        if self._stop_event.wait(60.0):
+            return
+        while not self._stop_event.is_set():
+            try:
+                if not self._rest_started and self.is_connected():
+                    stats = self.stream_health()
+                    agg = stats.get("aggTrade")
+                    kline = stats.get("kline")
+                    starved = (
+                        agg is None
+                        or agg["age_sec"] > 60.0
+                        or kline is None
+                        or kline["age_sec"] > 60.0
+                    )
+                    if starved:
+                        self._start_rest_polling()
+            except Exception:  # noqa: BLE001
+                pass
+            if self._stop_event.wait(30.0):
+                break
+
+    def _start_rest_polling(self) -> None:
+        if self._rest_started:
+            return
+        self._rest_started = True
+        self._rest_stop.clear()
+        t = threading.Thread(
+            target=self._rest_main, name="quant-micro-rest", daemon=True
+        )
+        self._rest_thread = t
+        t.start()
+
+    def _rest_main(self) -> None:
+        try:
+            ex = self._rest_exchange or self._make_rest_exchange()
+        except Exception:  # noqa: BLE001
+            self._rest_started = False
+            return
+        while not self._rest_stop.is_set() and not self._stop_event.is_set():
+            try:
+                for sym in self._symbols:
+                    market = sym.replace("/", "").upper()
+                    self._poll_rest_trades(ex, sym, market)
+                now = time.monotonic()
+                if now - self._rest_last_kline_poll >= 15.0:
+                    self._rest_last_kline_poll = now
+                    for sym in self._symbols:
+                        market = sym.replace("/", "").upper()
+                        self._poll_rest_klines(ex, sym, market)
+            except Exception:  # noqa: BLE001
+                pass
+            self._rest_stop.wait(2.0)
+
+    def _poll_rest_trades(self, ex: object, sym: str, market: str) -> None:
+        rows = ex.fapiPublicGetAggTrades({"symbol": market, "limit": 100}) or []
+        last = self._rest_last_trade_id.get(sym, 0)
+        new_max = last
+        for r in rows:
+            try:
+                tid = int(r.get("a") or 0)
+            except (TypeError, ValueError):
+                continue
+            if tid <= last:
+                continue
+            self._note_stream("restTrades")
+            self._on_agg_trade(
+                {"s": market, "p": r.get("p"), "q": r.get("q"), "m": r.get("m"), "a": tid}
+            )
+            new_max = max(new_max, tid)
+        self._rest_last_trade_id[sym] = new_max
+
+    def _poll_rest_klines(self, ex: object, sym: str, market: str) -> None:
+        rows = ex.fapiPublicGetKlines(
+            {"symbol": market, "interval": "1m", "limit": 3}
+        ) or []
+        cur_min = int(time.time() * 1000) // 60_000 * 60_000
+        last_ts = self._rest_last_bar_ts.get(sym, 0)
+        for r in rows:
+            try:
+                ts = int(r[0])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if ts >= cur_min or ts <= last_ts:
+                continue  # still forming, or already ingested
+            k = {
+                "s": market,
+                "t": ts,
+                "o": r[1],
+                "h": r[2],
+                "l": r[3],
+                "c": r[4],
+                "v": r[5],
+                "q": r[7],
+                "V": r[9],
+                "Q": r[10],
+                "x": True,
+            }
+            self._note_stream("restKlines")
+            self._on_kline({"s": market}, k)
+            last_ts = ts
+        self._rest_last_bar_ts[sym] = last_ts
 
     def _thread_main(self) -> None:
         try:

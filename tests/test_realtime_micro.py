@@ -261,3 +261,73 @@ def test_enriched_bar_old_trades_do_not_zero_cvd() -> None:
     assert closed, "bar close callback must fire"
     # Only the fresh sell (100) counts; the stale buy (200) is out of window.
     assert closed[0]["cvd_usd"] == -100.0
+
+
+# -------------------------------------------------------------- REST fallback
+
+
+def test_agg_trade_dedup_across_channels() -> None:
+    f = _feed()
+    msg = {"stream": "btcusdt@aggTrade",
+           "data": {"e": "aggTrade", "s": "BTCUSDT", "p": "100", "q": "1", "m": False, "a": 42}}
+    assert f.ingest_message(msg)
+    assert f.ingest_message(msg)  # same aggTrade id again (e.g. via REST)
+    snap = f.snapshot()["BTC/USDT"]
+    assert snap.trade_count_60s == 1  # counted once, not twice
+    assert snap.cvd_usd_60s == 100.0
+
+
+def test_closed_bar_dedup_across_channels() -> None:
+    closed: list[dict] = []
+    f = MicroStructureFeed(["BTC/USDT"], on_bar_close=lambda s, b: closed.append(b))
+    base = int(time.time() * 1000) // 60_000 * 60_000
+    msg = {"stream": "btcusdt@kline_1m",
+           "data": {"e": "kline", "s": "BTCUSDT",
+                    "k": {"t": base, "o": 100, "h": 101, "l": 99, "c": 100,
+                          "v": "10", "q": "1000", "V": "6", "Q": "600", "x": True}}}
+    assert f.ingest_message(msg)
+    assert f.ingest_message(msg)  # same closed bar again
+    assert len(closed) == 1
+    assert f.snapshot()["BTC/USDT"].bars_closed == 1
+
+
+class _FakeRestExchange:
+    def fapiPublicGetAggTrades(self, params):  # noqa: N802 - ccxt naming
+        return [
+            {"a": 11, "p": "100", "q": "2", "m": False},
+            {"a": 12, "p": "100", "q": "1", "m": True},
+        ]
+
+    def fapiPublicGetKlines(self, params):  # noqa: N802 - ccxt naming
+        old = int(time.time() * 1000) // 60_000 * 60_000 - 120_000  # closed 2 min ago
+        cur = int(time.time() * 1000) // 60_000 * 60_000
+        return [
+            [old, "100", "101", "99", "100.5", "10", 0, "1000", 0, "6", "600", 0],
+            [cur, "100.5", "101", "100", "100.2", "5", 0, "500", 0, "3", "300", 0],
+        ]
+
+
+def test_rest_poll_ingests_trades_and_closed_klines() -> None:
+    closed: list[dict] = []
+    f = MicroStructureFeed(["BTC/USDT"], on_bar_close=lambda s, b: closed.append(b))
+    ex = _FakeRestExchange()
+    f._poll_rest_trades(ex, "BTC/USDT", "BTCUSDT")
+    f._poll_rest_klines(ex, "BTC/USDT", "BTCUSDT")
+
+    snap = f.snapshot()["BTC/USDT"]
+    # buy 200, sell 100 -> net +100
+    assert snap.cvd_usd_60s == 100.0
+    assert snap.trade_count_60s == 2
+    # only the already-closed bar is ingested; the forming bar is skipped
+    assert len(closed) == 1
+    assert closed[0]["quote_volume"] == 1000.0
+    assert closed[0]["taker_buy_quote"] == 600.0
+
+    # Second poll with the same data must not double-count (ids / ts dedup).
+    f._poll_rest_trades(ex, "BTC/USDT", "BTCUSDT")
+    f._poll_rest_klines(ex, "BTC/USDT", "BTCUSDT")
+    assert f.snapshot()["BTC/USDT"].trade_count_60s == 2
+    assert len(closed) == 1
+    health = f.stream_health()
+    assert health["restTrades"]["count"] > 0
+    assert health["restKlines"]["count"] > 0

@@ -2008,6 +2008,7 @@ class DashboardState:
             "ok": True,
             "enabled": True,
             "connected": self._micro_feed.is_connected(),
+            "rest_active": self._micro_feed.rest_active,
             "streams": self._micro_feed.stream_health(),
             "symbols": {s: dataclasses.asdict(v) for s, v in snaps.items()},
         }
