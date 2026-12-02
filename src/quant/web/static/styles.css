@@ -146,8 +146,14 @@ h2 {
   display: flex;
   justify-content: space-between;
   align-items: flex-start;
+  flex-wrap: wrap;
   gap: 12px;
   margin-bottom: 14px;
+}
+
+#open-orders-panel .card-header {
+  flex-wrap: wrap;
+  align-items: center;
 }
 
 .card-header h2 {
@@ -330,7 +336,7 @@ h2 {
 
 .two-col-grid {
   display: grid;
-  grid-template-columns: 1.15fr 1fr;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
   gap: 16px;
 }
 
@@ -788,7 +794,7 @@ th {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .strategy-logs-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .logs-body-shell {
     min-height: min(520px, 65dvh);
@@ -819,7 +825,7 @@ th {
 
 @media (max-width: 980px) {
   .two-col-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -917,7 +923,8 @@ th {
 
   .balances-wrap {
     max-height: none;
-    overflow: visible;
+    overflow-x: auto;
+    overflow-y: visible;
   }
   .logs-body-shell {
     position: static;
@@ -925,12 +932,17 @@ th {
   }
   .logs-wrap {
     position: static;
-    overflow: visible;
+    overflow-x: auto;
+    overflow-y: visible;
   }
 }
 
 /* Mobile Phones (<= 640px): Zero Horizontal Scroll Stacked Cards */
 @media (max-width: 640px) {
+  .balances-wrap,
+  .logs-wrap {
+    overflow: visible;
+  }
   .app-shell {
     padding-top: max(12px, env(safe-area-inset-top, 0px));
     padding-right: max(12px, env(safe-area-inset-right, 0px));
@@ -1168,6 +1180,9 @@ th {
   color: inherit;
   font-size: 14px;
 }
+.auth-modal-username {
+  margin-bottom: 8px;
+}
 .auth-modal-actions {
   display: flex;
   gap: 10px;
@@ -1185,13 +1200,17 @@ body.readonly button,
 body.readonly input,
 body.readonly select,
 body.readonly textarea,
-body.readonly [onclick] {
+body.readonly [onclick],
+body.readonly [data-op] {
   pointer-events: none !important;
   opacity: 0.45;
 }
 body.readonly #btn-auth,
 body.readonly #btn-refresh,
 body.readonly .view-only,
+body.readonly #log-tooltip.tooltip-pinned,
+body.readonly #log-tooltip.tooltip-pinned *,
+body.readonly #log-tooltip .tooltip-close,
 body.readonly #auth-modal,
 body.readonly #auth-modal * {
   pointer-events: auto !important;

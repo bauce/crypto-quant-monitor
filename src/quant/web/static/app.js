@@ -3,7 +3,10 @@ let pollTimer = null;
 let snapshotWs = null;
 let wsReconnectTimer = null;
 let isFetching = false;
+let pendingFetch = false;
+let activeFetchPromise = null;
 let isEditingAlloc = false;
+const editingAllocKeys = new Set();
 let latestAvailableCapital = 10000;
 let latestStrategyMaxPct = {};
 let latestStrategies = [];
@@ -16,11 +19,52 @@ let activeMobileView = "overview";
 let strategyFilter = "all";
 let equityRange = "live";
 let lastAnalyticsTs = 0;
+let lastEquityHistoryTs = 0;
+
+function _syncEditingAlloc() {
+  isEditingAlloc = editingAllocKeys.size > 0;
+}
+
+function startAllocEdit(key = "default") {
+  editingAllocKeys.add(String(key));
+  _syncEditingAlloc();
+}
+
+function endAllocEdit(key = "default") {
+  editingAllocKeys.delete(String(key));
+  _syncEditingAlloc();
+}
+
+function clearAllocSliderEdits() {
+  for (const k of Array.from(editingAllocKeys)) {
+    if (k.startsWith("slider:") || k === "default") {
+      editingAllocKeys.delete(k);
+    }
+  }
+  _syncEditingAlloc();
+}
 
 // --- dashboard password auth (settings/mutations are gated server-side) ------
+let _dashAuthUser = "admin";
 let _dashAuthHeader = ""; // "Basic <b64>", in-memory for this session
 let _authVerified = false; // set true once the password is confirmed good
+let _authStatusLoaded = false; // fail-closed until /api/status succeeds
+let _authStatusFailed = false;
 window._authEnabled = false; // whether DASHBOARD_PASSWORD is configured server-side
+window._statusWarning = ""; // optional public-bind warning from /api/status
+
+function _encodeBasicAuth(user, pw) {
+  const raw = `${user}:${pw}`;
+  if (typeof TextEncoder !== "undefined") {
+    const bytes = new TextEncoder().encode(raw);
+    let bin = "";
+    for (let i = 0; i < bytes.length; i += 1) {
+      bin += String.fromCharCode(bytes[i]);
+    }
+    return "Basic " + btoa(bin);
+  }
+  return "Basic " + btoa(unescape(encodeURIComponent(raw)));
+}
 
 async function _verifyAuthHeader(hdr) {
   try {
@@ -36,6 +80,7 @@ async function _verifyAuthHeader(hdr) {
 function _openAuthModal(showError = false) {
   return new Promise((resolve) => {
     const modal = document.getElementById("auth-modal");
+    const userInput = document.getElementById("auth-username");
     const input = document.getElementById("auth-password");
     const submit = document.getElementById("auth-submit");
     const cancel = document.getElementById("auth-cancel");
@@ -45,7 +90,11 @@ function _openAuthModal(showError = false) {
       return;
     }
     modal.classList.remove("hidden");
-    if (errEl) errEl.classList.toggle("hidden", !showError);
+    if (errEl) {
+      errEl.textContent = "用户名或密码错误，请重试";
+      errEl.classList.toggle("hidden", !showError);
+    }
+    if (userInput) userInput.value = _dashAuthUser || "admin";
     input.value = "";
     input.focus();
 
@@ -53,26 +102,57 @@ function _openAuthModal(showError = false) {
       modal.classList.add("hidden");
       submit.removeEventListener("click", onSubmit);
       cancel.removeEventListener("click", onCancel);
-      input.removeEventListener("keydown", onKey);
+      input.removeEventListener("keydown", onInputKey);
+      if (userInput) userInput.removeEventListener("keydown", onUserKey);
+      document.removeEventListener("keydown", onDocKey, true);
     };
     const onSubmit = () => {
+      if (!input.value) {
+        if (errEl) {
+          errEl.textContent = "请输入面板密码";
+          errEl.classList.remove("hidden");
+        }
+        input.focus();
+        return;
+      }
+      const username = (userInput ? userInput.value.trim() : "") || "admin";
+      const password = input.value;
       cleanup();
-      resolve(input.value);
+      resolve({ username, password });
     };
     const onCancel = () => {
       cleanup();
       resolve(null);
     };
-    const onKey = (e) => {
+    const onInputKey = (e) => {
       if (e.key === "Enter") {
         e.preventDefault();
         onSubmit();
       }
     };
+    const onUserKey = (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        if (input.value) {
+          onSubmit();
+        } else {
+          input.focus();
+        }
+      }
+    };
+    const onDocKey = (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        onCancel();
+      }
+    };
 
     submit.addEventListener("click", onSubmit);
     cancel.addEventListener("click", onCancel);
-    input.addEventListener("keydown", onKey);
+    input.addEventListener("keydown", onInputKey);
+    if (userInput) userInput.addEventListener("keydown", onUserKey);
+    document.addEventListener("keydown", onDocKey, true);
   });
 }
 
@@ -92,11 +172,24 @@ function _authFetch(url, options) {
     _dashAuthHeader = "";
     _authVerified = false;
     _applyAuthState();
-    const pw = await _openAuthModal();
-    if (pw === null || pw === "") return res;
-    _dashAuthHeader = "Basic " + btoa("admin:" + pw);
-    applyHeader();
-    return window._rawFetch(url, opts);
+    let creds = await _openAuthModal();
+    while (creds && creds.password) {
+      const user = (creds.username || "").trim() || "admin";
+      _dashAuthUser = user;
+      _dashAuthHeader = _encodeBasicAuth(user, creds.password);
+      _authVerified = true;
+      applyHeader();
+      const retryRes = await window._rawFetch(url, opts);
+      if (retryRes.status !== 401) {
+        _applyAuthState();
+        return retryRes;
+      }
+      _dashAuthHeader = "";
+      _authVerified = false;
+      _applyAuthState();
+      creds = await _openAuthModal(true);
+    }
+    return res;
   });
 }
 
@@ -110,7 +203,8 @@ function escHtml(val) {
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
 }
 
 function fmtLocalTime(tsMs, fallback, mode = "md") {
@@ -131,7 +225,9 @@ function fmtLocalTime(tsMs, fallback, mode = "md") {
 }
 
 function fmtUsd(val) {
-  return Number(val).toLocaleString("en-US", {
+  const n = Number(val);
+  const safe = Number.isFinite(n) ? n : 0;
+  return safe.toLocaleString("en-US", {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   });
@@ -139,12 +235,14 @@ function fmtUsd(val) {
 
 function fmtSigned(val, suffix = "") {
   const num = Number(val);
-  const sign = num > 0 ? "+" : "";
-  return `${sign}${num.toFixed(2)}${suffix}`;
+  const safe = Number.isFinite(num) ? num : 0;
+  const sign = safe > 0 ? "+" : "";
+  return `${sign}${safe.toFixed(2)}${suffix}`;
 }
 
 function fmtVolume(val) {
-  const v = Number(val);
+  const raw = Number(val);
+  const v = Number.isFinite(raw) ? raw : 0;
   if (v >= 1e9) return `${(v / 1e9).toFixed(2)}B <span class="unit">USDT</span>`;
   if (v >= 1e6) return `${(v / 1e6).toFixed(1)}M <span class="unit">USDT</span>`;
   if (v >= 1e3) return `${(v / 1e3).toFixed(1)}K <span class="unit">USDT</span>`;
@@ -155,40 +253,46 @@ const STABLE_ASSETS = new Set(["USDT", "USDC", "FDUSD", "TUSD", "BUSD", "USD"]);
 
 function fmtCoinQty(val, asset) {
   const num = Number(val);
+  const safeAsset = escHtml(asset);
   if (!Number.isFinite(num) || Math.abs(num) < 1e-8) {
-    return `0 <span class="unit">${asset}</span>`;
+    return `0 <span class="unit">${safeAsset}</span>`;
   }
   const maxFrac = STABLE_ASSETS.has(asset) ? 2 : Math.abs(num) >= 100 ? 2 : 4;
   const formatted = num.toLocaleString("en-US", {
     minimumFractionDigits: STABLE_ASSETS.has(asset) ? 2 : 0,
     maximumFractionDigits: maxFrac,
   });
-  return `${formatted} <span class="unit">${asset}</span>`;
+  return `${formatted} <span class="unit">${safeAsset}</span>`;
 }
 
 let equityChartPoints = [];
 
 function renderEquityChart(points) {
   const svg = document.getElementById("equity-chart");
-  if (!points || points.length < 2) {
+  if (!svg) return;
+  const safePts = Array.isArray(points) ? points : [];
+  if (safePts.length < 2) {
     svg.innerHTML = "";
     equityChartPoints = [];
     return;
   }
-  equityChartPoints = points;
+  equityChartPoints = safePts;
 
   const w = 640;
   const h = 220;
   const padX = 12;
   const padY = 18;
-  const vals = points.map((p) => p.equity);
+  const vals = safePts.map((p) => {
+    const n = Number(p && p.equity);
+    return Number.isFinite(n) ? n : 0;
+  });
   const minV = Math.min(...vals);
   const maxV = Math.max(...vals);
   const span = Math.max(maxV - minV, 1e-6);
 
-  const coords = points.map((p, idx) => {
-    const x = padX + (idx / (points.length - 1)) * (w - padX * 2);
-    const y = h - padY - ((p.equity - minV) / span) * (h - padY * 2);
+  const coords = vals.map((v, idx) => {
+    const x = padX + (idx / (vals.length - 1)) * (w - padX * 2);
+    const y = h - padY - ((v - minV) / span) * (h - padY * 2);
     return [x, y];
   });
 
@@ -211,7 +315,7 @@ function renderEquityChart(points) {
     <text x="${padX + 4}" y="${h - padY - 4}" fill="#94a3b8" font-size="11">$${fmtUsd(minV)}</text>
     <line id="eq-crosshair" x1="0" y1="${padY}" x2="0" y2="${h - padY}" stroke="#64748b" stroke-width="1" stroke-dasharray="3 3" opacity="0" />
     <circle id="eq-dot" r="4" fill="#e2e8f0" stroke="#0b0f17" stroke-width="1.5" opacity="0" />
-    <rect x="${padX}" y="${padY}" width="${w - padX * 2}" height="${h - padY * 2}" fill="transparent" onmousemove="equityChartHover(event)" onmouseleave="equityChartLeave()" />
+    <rect x="${padX}" y="${padY}" width="${w - padX * 2}" height="${h - padY * 2}" fill="transparent" data-equity-hover="1" />
   `;
 }
 
@@ -300,14 +404,32 @@ function renderSparkline(values, isUp) {
   return `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}"><polyline fill="none" stroke="${color}" stroke-width="1.6" points="${pts}" /></svg>`;
 }
 
+function _syncErrorBanner(conn) {
+  const errBanner = document.getElementById("error-banner");
+  if (!errBanner) return;
+  if (conn && conn.risk_tripped) {
+    errBanner.textContent = `⛔ 账户风控熔断已触发: ${conn.risk_reason || "未知原因"}（已阻止所有新开仓，请检查仓位或在「风控/通知」中手动解除）`;
+    errBanner.classList.remove("hidden");
+  } else if (conn && conn.last_error) {
+    errBanner.textContent = conn.last_error;
+    errBanner.classList.remove("hidden");
+  } else if (window._statusWarning) {
+    errBanner.textContent = window._statusWarning;
+    errBanner.classList.remove("hidden");
+  } else {
+    errBanner.classList.add("hidden");
+  }
+}
+
 function renderSnapshot(data) {
-  const conn = data.connection;
+  const conn = data.connection || {};
   lastConn = conn;
   lastPositionCount = (data.positions || []).length;
+  const exchangeUpper = String(conn.exchange_id || "").toUpperCase();
   const badge = document.getElementById("mode-badge");
   if (conn.mode === "live" && conn.connected) {
     const typeLbl = conn.market_type === "future" ? `永续合约(${conn.leverage}x)` : "现货";
-    badge.textContent = `${conn.exchange_id.toUpperCase()} ${typeLbl}${conn.sandbox ? "模拟盘" : "实盘"}已连接`;
+    badge.textContent = `${exchangeUpper} ${typeLbl}${conn.sandbox ? "模拟盘" : "实盘"}已连接`;
     badge.className = "badge badge-live";
   } else {
     badge.textContent = "演示模式 (实时大盘影子跟单)";
@@ -327,75 +449,76 @@ function renderSnapshot(data) {
     : "";
 
   const orderBtn = document.getElementById("btn-testnet-order");
-  if (conn.mode === "live" && !conn.sandbox) {
-    orderBtn.textContent = "实盘只读保护中";
-    orderBtn.disabled = true;
-  } else {
-    orderBtn.disabled = false;
-    orderBtn.textContent = `模拟盘API发单: ${conn.testnet_auto_order ? "开启" : "关闭"}`;
+  if (orderBtn) {
+    if (conn.mode === "live" && !conn.sandbox) {
+      orderBtn.textContent = "实盘只读保护中";
+      orderBtn.disabled = true;
+    } else {
+      orderBtn.disabled = _isLocked();
+      orderBtn.textContent = `模拟盘API发单: ${conn.testnet_auto_order ? "开启" : "关闭"}`;
+    }
   }
 
-  const errBanner = document.getElementById("error-banner");
-  if (conn.risk_tripped) {
-    errBanner.textContent = `⛔ 账户风控熔断已触发: ${conn.risk_reason}（已阻止所有新开仓，请检查仓位或在「风控/通知」中手动解除）`;
-    errBanner.classList.remove("hidden");
-  } else if (conn.last_error) {
-    errBanner.textContent = conn.last_error;
-    errBanner.classList.remove("hidden");
-  } else {
-    errBanner.classList.add("hidden");
-  }
+  _syncErrorBanner(conn);
 
   const makerBadge = document.getElementById("maker-rate-badge");
   if (makerBadge) {
     const rate = Number(conn.maker_fill_rate_pct || 0);
-    makerBadge.textContent = `Maker 实盘成率 ${rate.toFixed(1)}%`;
+    makerBadge.textContent = `Maker 实盘成率 ${(Number.isFinite(rate) ? rate : 0).toFixed(1)}%`;
   }
 
   // KPIs
-  const pnl = data.pnl;
+  const pnl = data.pnl || {};
   latestAvailableCapital = Math.max(0, Number(pnl.available_capital || 0));
   const fmtSignedUsd = (v) => `${Number(v || 0) >= 0 ? "+" : "-"}$${fmtUsd(Math.abs(Number(v || 0)))}`;
   document.getElementById("kpi-equity").textContent = `$${fmtUsd(pnl.total_equity)}`;
+  const totalRetPct = Number(pnl.total_return_pct || 0);
+  const maxDdPct = Number(pnl.max_drawdown_pct || 0);
   const totalRetEl = document.getElementById("kpi-total-ret");
-  totalRetEl.textContent = `历史累计 ${fmtSigned(pnl.total_return_pct, "%")} · MaxDD -${pnl.max_drawdown_pct.toFixed(2)}%`;
-  totalRetEl.className = `kpi-sub mono ${pnl.total_return_pct >= 0 ? "up" : "down"}`;
+  totalRetEl.textContent = `历史累计 ${fmtSigned(totalRetPct, "%")} · MaxDD -${(Number.isFinite(maxDdPct) ? maxDdPct : 0).toFixed(2)}%`;
+  totalRetEl.className = `kpi-sub mono ${totalRetPct >= 0 ? "up" : "down"}`;
 
+  const stratPnl = Number(pnl.strategy_pnl || 0);
   const stratPnlEl = document.getElementById("kpi-strategy-pnl");
-  stratPnlEl.textContent = fmtSignedUsd(pnl.strategy_pnl);
-  stratPnlEl.className = `kpi-value mono ${pnl.strategy_pnl >= 0 ? "up" : "down"}`;
+  stratPnlEl.textContent = fmtSignedUsd(stratPnl);
+  stratPnlEl.className = `kpi-value mono ${stratPnl >= 0 ? "up" : "down"}`;
 
   const stratSubEl = document.getElementById("kpi-strategy-sub");
   if (stratSubEl) {
     const activeCnt = Number(pnl.active_strategies_count || 0);
     const upnl = Number(pnl.strategy_unrealized_pnl || 0);
-    const allPnl = Number(pnl.strategy_pnl_all ?? pnl.strategy_pnl);
-    if (Math.abs(allPnl - pnl.strategy_pnl) >= 0.01) {
+    const allPnl = Number(pnl.strategy_pnl_all ?? stratPnl);
+    if (Math.abs(allPnl - stratPnl) >= 0.01) {
       stratSubEl.textContent = `运行中 ${activeCnt} 个（浮盈 ${fmtSignedUsd(upnl)}）· 含已停 ${fmtSignedUsd(allPnl)}`;
     } else {
       stratSubEl.textContent = `运行中 ${activeCnt} 个 · 账本净盈亏（浮盈 ${fmtSignedUsd(upnl)}）`;
     }
   }
 
+  const dailyPnl = Number(pnl.daily_pnl || 0);
   const dailyPnlEl = document.getElementById("kpi-daily-pnl");
-  dailyPnlEl.textContent = fmtSignedUsd(pnl.daily_pnl);
-  dailyPnlEl.className = `kpi-value mono ${pnl.daily_pnl >= 0 ? "up" : "down"}`;
+  dailyPnlEl.textContent = fmtSignedUsd(dailyPnl);
+  dailyPnlEl.className = `kpi-value mono ${dailyPnl >= 0 ? "up" : "down"}`;
 
   const posUpnl = Number(pnl.positions_unrealized_pnl || 0);
+  const dailyPnlPct = Number(pnl.daily_pnl_pct || 0);
   const dailyPctEl = document.getElementById("kpi-daily-pct");
-  dailyPctEl.textContent = `今日 ${fmtSigned(pnl.daily_pnl_pct, "%")} · 持仓浮盈 ${fmtSignedUsd(posUpnl)}`;
-  dailyPctEl.className = `kpi-sub mono ${pnl.daily_pnl_pct >= 0 ? "up" : "down"}`;
+  dailyPctEl.textContent = `今日 ${fmtSigned(dailyPnlPct, "%")} · 持仓浮盈 ${fmtSignedUsd(posUpnl)}`;
+  dailyPctEl.className = `kpi-sub mono ${dailyPnlPct >= 0 ? "up" : "down"}`;
 
   const leaderEl = document.getElementById("kpi-leader");
   leaderEl.textContent = pnl.market_leader || "--";
-  leaderEl.className = `kpi-value mono ${String(pnl.market_leader).includes("-") ? "down" : "up"}`;
+  leaderEl.className = `kpi-value mono ${String(pnl.market_leader || "").includes("-") ? "down" : "up"}`;
   document.getElementById("kpi-fees").textContent = `累计手续费 $${fmtUsd(pnl.total_fees)}`;
 
   // Equity chart
+  const nowMs = Date.now();
   if (equityRange === "live") {
     renderEquityChart(data.equity_curve);
+  } else if (nowMs - lastEquityHistoryTs > 10000) {
+    lastEquityHistoryTs = nowMs;
+    fetchEquityHistory(equityRange);
   }
-  const nowMs = Date.now();
   if (nowMs - lastAnalyticsTs > 8000) {
     lastAnalyticsTs = nowMs;
     fetchStrategyAttribution();
@@ -417,11 +540,13 @@ function renderSnapshot(data) {
   if (colUpnl) colUpnl.textContent = isLiveFuture ? "持仓浮盈 (USDT)" : "策略浮盈 (USDT)";
 
   const balBody = document.getElementById("balances-body");
-  balBody.innerHTML = data.balances
+  const balances = Array.isArray(data.balances) ? data.balances : [];
+  balBody.innerHTML = balances
     .map((b) => {
+      const safeAsset = escHtml(b.asset);
       const stratPos = Number(b.strategy_pos || 0);
       const usedQty = Number(b.used || 0);
-      let posCell = `<span class="muted-zero">0 <span class="unit">${b.asset}</span></span>`;
+      let posCell = `<span class="muted-zero">0 <span class="unit">${safeAsset}</span></span>`;
       if (!isLiveFuture && Math.abs(stratPos) > 1e-8) {
         const dir = stratPos > 0 ? "多" : "空";
         const cls = stratPos > 0 ? "up" : "down";
@@ -442,7 +567,7 @@ function renderSnapshot(data) {
 
       return `
       <tr>
-        <td class="card-primary" data-label="币种"><strong>${b.asset}</strong></td>
+        <td class="card-primary" data-label="币种"><strong>${safeAsset}</strong></td>
         <td class="num card-accent ${freeCls}" data-label="${freeLbl}">${fmtCoinQty(b.free, b.asset)}</td>
         <td class="num card-span2" data-label="${usedLbl}">${posCell}</td>
         <td class="num" data-label="折合估值">${fmtUsd(b.usd_value)} <span class="unit">USDT</span></td>
@@ -454,10 +579,11 @@ function renderSnapshot(data) {
   // Futures Positions panel (visible in live Futures mode)
   const posPanel = document.getElementById("positions-panel");
   const posBody = document.getElementById("positions-body");
+  const positions = Array.isArray(data.positions) ? data.positions : [];
   if (conn.mode === "live" && conn.market_type === "future") {
     posPanel.classList.remove("hidden");
     document.getElementById("positions-meta").textContent =
-      `${conn.exchange_id.toUpperCase()} U本位永续 · 默认 ${conn.leverage}x 杠杆 · 持仓 ${(data.positions || []).length} 个`;
+      `${exchangeUpper} U本位永续 · 默认 ${conn.leverage}x 杠杆 · 持仓 ${positions.length} 个`;
     const recBadge = document.getElementById("reconcile-badge");
     const recBtn = document.getElementById("btn-reconcile");
     if (recBadge) {
@@ -479,27 +605,32 @@ function renderSnapshot(data) {
       recBadge.title = conn.reconcile_detail || "尚未执行对账";
     }
     if (recBtn) {
-      recBtn.textContent = conn.sandbox ? "仓位对账/修复" : "仅审计对账";
       recBtn.dataset.repair = conn.sandbox ? "1" : "0";
+      if (recBtn.dataset.busy !== "1") {
+        recBtn.textContent = conn.sandbox ? "仓位对账/修复" : "仅审计对账";
+        recBtn.disabled = _isLocked();
+      }
     }
-    if (!data.positions || data.positions.length === 0) {
+    if (positions.length === 0) {
       posBody.innerHTML = `<tr><td colspan="8" style="text-align:center;color:#94a3b8;padding:18px 0;">当前合约账户暂无持仓（策略触发多/空信号后将自动建仓）</td></tr>`;
     } else {
-      posBody.innerHTML = data.positions
+      posBody.innerHTML = positions
         .map((p) => {
           const isLong = p.side === "LONG";
-          const pnlCls = p.unrealized_pnl >= 0 ? "up" : "down";
-          const coin = String(p.symbol).split("/")[0];
+          const posUpnl = Number(p.unrealized_pnl || 0);
+          const pnlCls = posUpnl >= 0 ? "up" : "down";
+          const coin = String(p.symbol || "").split("/")[0];
+          const liqPx = Number(p.liquidation_price || 0);
           return `
           <tr>
-            <td class="card-primary" data-label="合约标的"><strong>${p.symbol}</strong></td>
-            <td data-label="方向 / 杠杆"><span class="${isLong ? "side-buy" : "side-sell"}">${isLong ? "做多 LONG" : "做空 SHORT"}</span> <span class="tag">${p.leverage}x</span></td>
+            <td class="card-primary" data-label="合约标的"><strong>${escHtml(p.symbol)}</strong></td>
+            <td data-label="方向 / 杠杆"><span class="${isLong ? "side-buy" : "side-sell"}">${isLong ? "做多 LONG" : "做空 SHORT"}</span> <span class="tag">${escHtml(p.leverage)}x</span></td>
             <td class="num" data-label="持仓数量">${fmtCoinQty(p.contracts, coin)}</td>
             <td class="num" data-label="开仓均价">${fmtUsd(p.entry_price)} <span class="unit">USDT</span></td>
             <td class="num" data-label="标记价">${fmtUsd(p.mark_price)} <span class="unit">USDT</span></td>
-            <td class="num" data-label="强平价">${p.liquidation_price > 0 ? `${fmtUsd(p.liquidation_price)} <span class="unit">USDT</span>` : "--"}</td>
+            <td class="num" data-label="强平价">${liqPx > 0 ? `${fmtUsd(liqPx)} <span class="unit">USDT</span>` : "--"}</td>
             <td class="num" data-label="保证金">${fmtUsd(p.margin_usdt)} <span class="unit">USDT</span></td>
-            <td class="num card-accent ${pnlCls}" data-label="未实现盈亏">${fmtSigned(p.unrealized_pnl)} <span class="unit">USDT</span></td>
+            <td class="num card-accent ${pnlCls}" data-label="未实现盈亏">${fmtSigned(posUpnl)} <span class="unit">USDT</span></td>
           </tr>`;
         })
         .join("");
@@ -510,8 +641,9 @@ function renderSnapshot(data) {
 
   const ordPanel = document.getElementById("open-orders-panel");
   const ordBody = document.getElementById("open-orders-body");
-  const openOrders = data.open_orders || [];
+  const openOrders = Array.isArray(data.open_orders) ? data.open_orders : [];
   const exchangeLive = conn && conn.mode === "live" && conn.connected;
+  const lockedNow = _isLocked();
   if (openOrders.length > 0 || exchangeLive) {
     ordPanel.classList.remove("hidden");
     document.getElementById("open-orders-meta").textContent =
@@ -522,17 +654,17 @@ function renderSnapshot(data) {
       openOrders.length > 0
         ? openOrders
             .map((o) => {
-              const coin = String(o.symbol).split("/")[0];
+              const coin = String(o.symbol || "").split("/")[0];
               const isBuy = o.side === "BUY";
               return `
         <tr>
           <td class="mono card-accent" data-label="时间">${fmtLocalTime(o.timestamp_ms, o.timestamp)}</td>
-          <td class="card-primary" data-label="标的"><strong>${o.symbol}</strong></td>
-          <td data-label="方向 / 类型"><span class="${isBuy ? "side-buy" : "side-sell"}">${o.side}</span> <span class="tag">${o.order_type}</span></td>
+          <td class="card-primary" data-label="标的"><strong>${escHtml(o.symbol)}</strong></td>
+          <td data-label="方向 / 类型"><span class="${isBuy ? "side-buy" : "side-sell"}">${escHtml(o.side)}</span> <span class="tag">${escHtml(o.order_type)}</span></td>
           <td class="num" data-label="委托价">${fmtUsd(o.price)} <span class="unit">USDT</span></td>
           <td class="num" data-label="委托 / 剩余">${fmtCoinQty(o.amount, coin)} / ${fmtCoinQty(o.remaining, coin)}</td>
-          <td class="num" data-label="状态"><span class="tag">${o.status}</span></td>
-          <td class="num card-span2" data-label="操作"><button class="btn btn-outline btn-sm" data-op onclick="cancelOrder('${o.order_id}', '${o.symbol}')">撤单</button></td>
+          <td class="num" data-label="状态"><span class="tag">${escHtml(o.status)}</span></td>
+          <td class="num card-span2" data-label="操作"><button type="button" class="btn btn-outline btn-sm" data-op data-action="cancel-order" data-order-id="${escHtml(o.order_id)}" data-symbol="${escHtml(o.symbol)}" ${lockedNow ? "disabled" : ""}>撤单</button></td>
         </tr>`;
             })
             .join("")
@@ -542,44 +674,51 @@ function renderSnapshot(data) {
   }
 
   // Markets
-  latestMarkets = data.markets || [];
-  const upCount = latestMarkets.filter((m) => m.change_24h_pct >= 0).length;
+  latestMarkets = Array.isArray(data.markets) ? data.markets : [];
+  const upCount = latestMarkets.filter((m) => Number(m.change_24h_pct || 0) >= 0).length;
   document.getElementById("market-breadth").textContent =
-    `${conn.market_source} · 上涨 ${upCount} / 下跌 ${latestMarkets.length - upCount} · 点击信号可看详情`;
+    `${conn.market_source || "--"} · 上涨 ${upCount} / 下跌 ${latestMarkets.length - upCount} · 点击信号可看详情`;
 
   const mktBody = document.getElementById("markets-body");
   mktBody.innerHTML = latestMarkets
     .map((m, idx) => {
-      const cls = m.change_24h_pct >= 0 ? "up" : "down";
+      const chg = Number(m.change_24h_pct || 0);
+      const fund = Number(m.funding_rate_pct || 0);
+      const priceNum = Number(m.price);
+      const priceText = Number.isFinite(priceNum)
+        ? `$${priceNum.toLocaleString("en-US", { maximumFractionDigits: 4 })}`
+        : "--";
+      const cls = chg >= 0 ? "up" : "down";
       const sigToneCls =
         m.tech_tone === "bull" ? "sig-bull" : m.tech_tone === "bear" ? "sig-bear" : "sig-neutral";
       const whaleToneCls =
         m.whale_tone === "bull" ? "sig-bull" : m.whale_tone === "bear" ? "sig-bear" : "sig-neutral";
       return `
       <tr>
-        <td class="card-primary" data-label="交易对"><strong>${m.symbol}</strong></td>
-        <td class="num card-accent" data-label="最新价">$${m.price.toLocaleString("en-US", { maximumFractionDigits: 4 })}</td>
-        <td class="num ${cls}" data-label="24h 涨跌幅">${fmtSigned(m.change_24h_pct, "%")}</td>
-        <td class="num" data-label="24h 最高 / 最低">${m.high_24h} / ${m.low_24h}</td>
+        <td class="card-primary" data-label="交易对"><strong>${escHtml(m.symbol)}</strong></td>
+        <td class="num card-accent" data-label="最新价">${priceText}</td>
+        <td class="num ${cls}" data-label="24h 涨跌幅">${fmtSigned(chg, "%")}</td>
+        <td class="num" data-label="24h 最高 / 最低">${escHtml(m.high_24h ?? "--")} / ${escHtml(m.low_24h ?? "--")}</td>
         <td class="num" data-label="24h 成交额">${fmtVolume(m.quote_volume_24h)}</td>
-        <td class="num ${m.funding_rate_pct >= 0 ? "up" : "down"}" data-label="资金费率">${fmtSigned(m.funding_rate_pct, "%")}</td>
-        <td class="num" data-label="技术信号"><span class="sig-pill ${sigToneCls}" title="${escHtml(m.tech_detail)}" onclick="showSignalTooltip(event, ${idx}, 'tech')">${escHtml(m.tech_signal || "预热中")}</span></td>
-        <td class="num" data-label="主力流向"><span class="sig-pill ${whaleToneCls}" title="${escHtml(m.whale_detail)}" onclick="showSignalTooltip(event, ${idx}, 'whale')">${escHtml(m.whale_signal || "分析中")}</span></td>
-        <td class="num card-span2 card-spark" data-label="实时走势">${renderSparkline(m.sparkline, m.change_24h_pct >= 0)}</td>
+        <td class="num ${fund >= 0 ? "up" : "down"}" data-label="资金费率">${fmtSigned(fund, "%")}</td>
+        <td class="num" data-label="技术信号"><span class="sig-pill view-only ${sigToneCls}" title="${escHtml(m.tech_detail)}" data-sig-idx="${idx}" data-sig-kind="tech">${escHtml(m.tech_signal || "预热中")}</span></td>
+        <td class="num" data-label="主力流向"><span class="sig-pill view-only ${whaleToneCls}" title="${escHtml(m.whale_detail)}" data-sig-idx="${idx}" data-sig-kind="whale">${escHtml(m.whale_signal || "分析中")}</span></td>
+        <td class="num card-span2 card-spark" data-label="实时走势">${renderSparkline(m.sparkline, chg >= 0)}</td>
       </tr>`;
     })
     .join("");
 
   // Strategies (skip re-rendering while user is dragging a slider or typing an amount)
-  const totalAllocPct = data.strategies.reduce((acc, s) => acc + Number(s.allocation_pct || 0), 0);
-  const runningPct = data.strategies
+  const strategies = Array.isArray(data.strategies) ? data.strategies : [];
+  const totalAllocPct = strategies.reduce((acc, s) => acc + Number(s.allocation_pct || 0), 0);
+  const runningPct = strategies
     .filter((s) => s.status === "running")
     .reduce((acc, s) => acc + Number(s.allocation_pct || 0), 0);
-  const runningUsd = data.strategies
+  const runningUsd = strategies
     .filter((s) => s.status === "running")
     .reduce((acc, s) => acc + Number(s.allocated_capital || 0), 0);
   const pausedPct = Math.max(0, totalAllocPct - runningPct);
-  const pausedUsd = data.strategies
+  const pausedUsd = strategies
     .filter((s) => s.status !== "running")
     .reduce((acc, s) => acc + Number(s.allocated_capital || 0), 0);
   const remainPct = Math.max(0, 100 - totalAllocPct);
@@ -594,7 +733,7 @@ function renderSnapshot(data) {
   allocSumEl.textContent = `${poolLabel}: $${fmtUsd(availCap)} · 运行配额 ${runningPct.toFixed(0)}% ($${fmtUsd(runningUsd)})${pausedPart} · 未分配 ${remainPct.toFixed(0)}% ($${fmtUsd(remainUsd)})`;
   allocSumEl.style.color = remainPct <= 0.1 ? "#f59e0b" : "";
 
-  latestStrategies = data.strategies || [];
+  latestStrategies = strategies;
   latestStrategyMaxPct = {};
   for (const s of latestStrategies) {
     const otherRunningPct = latestStrategies
@@ -609,7 +748,7 @@ function renderSnapshot(data) {
   }
 
   // Execution logs
-  latestLogs = data.logs || [];
+  latestLogs = Array.isArray(data.logs) ? data.logs : [];
   const logsBody = document.getElementById("logs-body");
   if (latestLogs.length === 0) {
     logsBody.innerHTML = `<tr><td colspan="7" style="text-align:center;color:#94a3b8;padding:24px 0;">当前暂无成交记录，启动策略并在满足共振条件后将自动出手...</td></tr>`;
@@ -618,15 +757,17 @@ function renderSnapshot(data) {
       .map((l, idx) => {
         const baseCoin = String(l.symbol || "").split("/")[0] || "";
         const hasPnl = l.realized_pnl !== null && l.realized_pnl !== undefined;
+        const realizedPnl = Number(l.realized_pnl || 0);
         const pnlHtml = hasPnl
-          ? `<span class="${l.realized_pnl >= 0 ? "up" : "down"}">${fmtSigned(l.realized_pnl)} <span class="unit">USDT</span></span>`
+          ? `<span class="${realizedPnl >= 0 ? "up" : "down"}">${fmtSigned(realizedPnl)} <span class="unit">USDT</span></span>`
           : `<span class="muted-zero">开仓</span>`;
+        const logPx = Number(l.price || 0);
         return `
-      <tr class="log-row" onmouseenter="showLogTooltip(event, ${idx})" onmousemove="moveLogTooltip(event)" onmouseleave="hideLogTooltip()" onclick="toggleLogTooltip(event, ${idx})">
+      <tr class="log-row view-only" data-log-idx="${idx}">
         <td class="mono" data-label="成交时间">${fmtLocalTime(l.timestamp_ms, l.timestamp)}</td>
         <td class="card-span2" data-label="所属策略">${escHtml(l.strategy_name)}</td>
-        <td class="card-primary" data-label="标的 / 方向"><strong>${l.symbol}</strong> <span class="${l.side === "BUY" ? "side-buy" : "side-sell"}">${l.side}</span></td>
-        <td class="num" data-label="成交价">${Number(l.price).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 4 })} <span class="unit">USDT</span></td>
+        <td class="card-primary" data-label="标的 / 方向"><strong>${escHtml(l.symbol)}</strong> <span class="${l.side === "BUY" ? "side-buy" : "side-sell"}">${escHtml(l.side)}</span></td>
+        <td class="num" data-label="成交价">${(Number.isFinite(logPx) ? logPx : 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 4 })} <span class="unit">USDT</span></td>
         <td class="num" data-label="成交数量">${fmtCoinQty(l.qty, baseCoin)}</td>
         <td class="num card-accent" data-label="本笔盈亏">${pnlHtml}</td>
         <td class="num" data-label="执行状态">${
@@ -673,18 +814,28 @@ function renderStrategyCards() {
     return;
   }
 
+  const lockedNow = _isLocked();
+  const opDisabledAttr = lockedNow ? "disabled" : "";
+
   stratList.innerHTML = filtered
     .map((s) => {
       const running = s.status === "running";
-      const pnlCls = s.pnl >= 0 ? "up" : "down";
-      const pct = Math.min(100, Math.max(0, Number(s.allocation_pct || 0)));
+      const safeId = escHtml(s.id);
+      const sPnl = Number(s.pnl || 0);
+      const pnlCls = sPnl >= 0 ? "up" : "down";
+      const rawPct = Number(s.allocation_pct || 0);
+      const pct = Math.min(100, Math.max(0, Number.isFinite(rawPct) ? rawPct : 0));
       const maxPct = latestStrategyMaxPct[s.id] ?? 100;
       const maxUsd = Math.round(availCap * (maxPct / 100));
-      const cap = Number(s.allocated_capital || 0);
-      const lockAttr = running ? "disabled" : "";
+      const rawCap = Number(s.allocated_capital || 0);
+      const cap = Number.isFinite(rawCap) ? rawCap : 0;
+      const allocLockAttr = running || lockedNow ? "disabled" : "";
       const lockTitle = running
         ? "策略运行中，资金配额已锁定；点击「暂停平仓」后可调整"
         : `可自由拖动至最高 ${maxPct}%（超出部分自动扣减其他已暂停策略配资）`;
+      const notifyTitle = s.notify_enabled
+        ? "该策略成交会推送通知，点击关闭"
+        : "该策略成交推送已关闭，点击开启";
       const tierBadge =
         s.tier === "aggressive"
           ? `<span class="tag-aggressive">🔥 激进追击</span>`
@@ -694,65 +845,67 @@ function renderStrategyCards() {
         <div class="strategy-top">
           <div class="strategy-title">
             ${tierBadge}
-            <span>${s.name}</span>
+            <span>${escHtml(s.name)}</span>
             <span class="status-pill ${running ? "status-running" : "status-paused"}">
               ${running ? "运行中" : "已暂停"}
             </span>
           </div>
           <div class="btn-group">
-            <button class="btn btn-outline btn-sm" data-op onclick="toggleStrategy('${s.id}')">
+            <button type="button" class="btn btn-outline btn-sm" data-op data-action="toggle-strategy" data-strategy-id="${safeId}" ${opDisabledAttr}>
               ${running ? "暂停平仓" : "启动追击"}
             </button>
             <button
+              type="button"
               class="btn btn-ghost btn-sm"
               data-op
-              title="${s.notify_enabled ? "该策略成交会推送通知，点击关闭" : "该策略成交推送已关闭，点击开启"}"
-              onclick="toggleStrategyNotify('${s.id}')"
+              data-action="toggle-notify"
+              data-strategy-id="${safeId}"
+              title="${escHtml(notifyTitle)}"
+              ${opDisabledAttr}
             >${s.notify_enabled ? "🔔" : "🔕"}</button>
           </div>
         </div>
         <div class="strategy-metrics">
-          <span>标的: <strong>${s.symbol}</strong></span>
-          <span>策略净盈亏: <strong class="mono ${pnlCls}">${fmtSigned(s.pnl)} (${fmtSigned(s.pnl_pct, "%")})</strong></span>
-          <span>成交: <strong class="mono">${s.trades_count} 笔</strong></span>
+          <span>标的: <strong>${escHtml(s.symbol)}</strong></span>
+          <span>策略净盈亏: <strong class="mono ${pnlCls}">${fmtSigned(sPnl)} (${fmtSigned(s.pnl_pct, "%")})</strong></span>
+          <span>成交: <strong class="mono">${Number(s.trades_count || 0)} 笔</strong></span>
         </div>
-        <div class="alloc-row ${running ? "alloc-locked" : ""}" title="${lockTitle}">
+        <div class="alloc-row ${running ? "alloc-locked" : ""}" title="${escHtml(lockTitle)}">
           <span class="alloc-label">分配资金</span>
           ${running ? `<span class="lock-badge">🔒配额锁定</span>` : ""}
           <input
             type="range"
-            id="alloc-slider-${s.id}"
+            id="alloc-slider-${safeId}"
             class="alloc-slider"
             data-op
+            data-alloc-slider
+            data-strategy-id="${safeId}"
+            data-running-locked="${running ? "1" : "0"}"
             min="0"
             max="100"
             step="1"
             value="${pct.toFixed(0)}"
-            ${lockAttr}
-            onpointerdown="startAllocEdit()"
-            onpointercancel="isEditingAlloc = false;"
-            oninput="onAllocSliderInput('${s.id}', this)"
-            onchange="commitAllocPct('${s.id}', this)"
+            ${allocLockAttr}
           />
-          <span id="alloc-pct-${s.id}" class="alloc-pct mono">${pct.toFixed(0)}%</span>
+          <span id="alloc-pct-${safeId}" class="alloc-pct mono">${pct.toFixed(0)}%</span>
           <input
             type="number"
-            id="alloc-amt-${s.id}"
+            id="alloc-amt-${safeId}"
             class="alloc-input mono"
             data-op
+            data-alloc-amt
+            data-strategy-id="${safeId}"
+            data-running-locked="${running ? "1" : "0"}"
             min="0"
             max="${maxUsd}"
             step="100"
             value="${cap.toFixed(0)}"
-            ${lockAttr}
-            onfocus="startAllocEdit()"
-            onblur="commitAllocAmt('${s.id}', this.value)"
-            onkeydown="if(event.key==='Enter'){this.blur();}"
+            ${allocLockAttr}
           />
           <span class="unit">USDT</span>
         </div>
-        <div class="strategy-pos">持仓: ${s.position_summary}</div>
-        <div class="strategy-signal">${s.signal_summary}</div>
+        <div class="strategy-pos">持仓: ${escHtml(s.position_summary ?? "--")}</div>
+        <div class="strategy-signal">${escHtml(s.signal_summary ?? "--")}</div>
       </div>`;
     })
     .join("");
@@ -782,44 +935,86 @@ function setStrategyFilter(filter) {
   renderStrategyCards();
 }
 
-async function fetchSnapshot() {
-  if (isFetching) return;
-  isFetching = true;
+async function _readErrorDetail(res) {
   try {
-    const res = await fetch("/api/snapshot");
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-    renderSnapshot(data);
-  } catch (err) {
-    const errBanner = document.getElementById("error-banner");
-    errBanner.textContent = `无法连接本地后端服务: ${err.message}`;
-    errBanner.classList.remove("hidden");
-  } finally {
-    isFetching = false;
+    const txt = await res.text();
+    if (!txt) return `HTTP ${res.status}`;
+    try {
+      const parsed = JSON.parse(txt);
+      if (parsed && (parsed.detail || parsed.error || parsed.message)) {
+        return String(parsed.detail || parsed.error || parsed.message);
+      }
+    } catch (_e) {}
+    return txt.slice(0, 200);
+  } catch (_e) {
+    return `HTTP ${res.status}`;
   }
 }
 
+function _showBannerError(msg) {
+  const errBanner = document.getElementById("error-banner");
+  if (errBanner) {
+    errBanner.textContent = msg;
+    errBanner.classList.remove("hidden");
+  }
+}
+
+async function fetchSnapshot() {
+  if (isFetching) {
+    pendingFetch = true;
+    return activeFetchPromise;
+  }
+  isFetching = true;
+  activeFetchPromise = (async () => {
+    try {
+      do {
+        pendingFetch = false;
+        const res = await fetch("/api/snapshot");
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        renderSnapshot(data);
+      } while (pendingFetch);
+    } catch (err) {
+      _showBannerError(`无法连接本地后端服务: ${err.message}`);
+    } finally {
+      isFetching = false;
+      pendingFetch = false;
+      activeFetchPromise = null;
+    }
+  })();
+  return activeFetchPromise;
+}
+
 async function toggleStrategy(strategyId) {
-  await fetch(`/api/strategies/${encodeURIComponent(strategyId)}/toggle`, {
+  const res = await fetch(`/api/strategies/${encodeURIComponent(strategyId)}/toggle`, {
     method: "POST",
   });
+  if (!res.ok) {
+    _showBannerError(`策略切换失败: ${await _readErrorDetail(res)}`);
+  }
   await fetchSnapshot();
 }
 
 async function toggleStrategyNotify(strategyId) {
-  await fetch(`/api/strategies/${encodeURIComponent(strategyId)}/notify`, {
+  const res = await fetch(`/api/strategies/${encodeURIComponent(strategyId)}/notify`, {
     method: "POST",
   });
+  if (!res.ok) {
+    _showBannerError(`通知开关失败: ${await _readErrorDetail(res)}`);
+  }
   await fetchSnapshot();
 }
 
 window.toggleStrategyNotify = toggleStrategyNotify;
 
 async function cancelOrder(orderId, symbol) {
-  await fetch(
+  const res = await fetch(
     `/api/orders/${encodeURIComponent(orderId)}/cancel?symbol=${encodeURIComponent(symbol)}`,
     { method: "POST" }
   );
+  if (!res.ok) {
+    _showBannerError(`撤单失败: ${await _readErrorDetail(res)}`);
+  }
   await fetchSnapshot();
 }
 
@@ -833,6 +1028,10 @@ async function scanOrphanOrders() {
   meta.textContent = "正在扫描交易所挂单…";
   try {
     const res = await fetch("/api/orders/orphans/scan");
+    if (!res.ok) {
+      meta.textContent = `⚠ 扫描失败: ${await _readErrorDetail(res)}`;
+      return;
+    }
     const data = await res.json();
     if (!data.ok) {
       meta.textContent = `⚠ ${data.error || "扫描失败"}`;
@@ -860,6 +1059,10 @@ async function scanOrphanOrders() {
         orders: orphans.map((o) => ({ order_id: o.order_id, symbol: o.symbol })),
       }),
     });
+    if (!cleaned.ok) {
+      meta.textContent = `⚠ 清理失败: ${await _readErrorDetail(cleaned)}`;
+      return;
+    }
     const cj = await cleaned.json();
     if (cj.error) {
       meta.textContent = `⚠ ${cj.error}`;
@@ -872,18 +1075,14 @@ async function scanOrphanOrders() {
   } catch (e) {
     meta.textContent = `⚠ 扫描请求失败: ${e}`;
   } finally {
-    btn.disabled = false;
+    btn.disabled = _isLocked();
   }
 }
 
 window.scanOrphanOrders = scanOrphanOrders;
 
-function startAllocEdit() {
-  isEditingAlloc = true;
-}
-
 function onAllocSliderInput(strategyId, sliderEl) {
-  isEditingAlloc = true;
+  startAllocEdit(`slider:${strategyId}`);
   const maxPct = latestStrategyMaxPct[strategyId] ?? 100;
   let pct = Math.max(0, Number(sliderEl.value) || 0);
   if (pct > maxPct) {
@@ -922,27 +1121,36 @@ async function commitAllocPct(strategyId, sliderEl) {
   const maxPct = latestStrategyMaxPct[strategyId] ?? 100;
   const pct = Math.min(maxPct, Math.max(0, Number(sliderEl.value) || 0));
   sliderEl.value = String(pct);
+  startAllocEdit(`commit:${strategyId}`);
   try {
-    await fetch(`/api/strategies/${encodeURIComponent(strategyId)}/allocation`, {
+    const res = await fetch(`/api/strategies/${encodeURIComponent(strategyId)}/allocation`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ allocation_pct: pct }),
     });
+    if (!res.ok) {
+      _showBannerError(`资金分配失败: ${await _readErrorDetail(res)}`);
+    }
   } finally {
-    isEditingAlloc = false;
+    endAllocEdit(`commit:${strategyId}`);
+    endAllocEdit(`slider:${strategyId}`);
     await fetchSnapshot();
   }
 }
 
 async function commitAllocAmt(strategyId, amtVal) {
+  startAllocEdit(`amt:${strategyId}`);
   try {
-    await fetch(`/api/strategies/${encodeURIComponent(strategyId)}/allocation`, {
+    const res = await fetch(`/api/strategies/${encodeURIComponent(strategyId)}/allocation`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ allocated_capital: Math.max(0, Number(amtVal) || 0) }),
     });
+    if (!res.ok) {
+      _showBannerError(`资金分配失败: ${await _readErrorDetail(res)}`);
+    }
   } finally {
-    isEditingAlloc = false;
+    endAllocEdit(`amt:${strategyId}`);
     await fetchSnapshot();
   }
 }
@@ -958,11 +1166,12 @@ function showLogTooltip(event, idx, pin = false) {
   const slipUsd = Number(l.slippage_usdt || 0);
   const totalFriction = fee + slipUsd;
   const sigPrice = Number(l.signal_price || l.price || 0);
+  const realizedPnl = Number(l.realized_pnl || 0);
   const pnlRow =
     l.realized_pnl !== null && l.realized_pnl !== undefined
       ? `<div class="log-tooltip-row">
            <span class="log-tooltip-key">本笔平仓净盈亏</span>
-           <span class="mono ${l.realized_pnl >= 0 ? "up" : "down"}">${fmtSigned(l.realized_pnl)} USDT</span>
+           <span class="mono ${realizedPnl >= 0 ? "up" : "down"}">${fmtSigned(realizedPnl)} USDT</span>
          </div>`
       : `<div class="log-tooltip-row">
            <span class="log-tooltip-key">本笔盈亏</span>
@@ -974,7 +1183,7 @@ function showLogTooltip(event, idx, pin = false) {
       <span>${escHtml(l.strategy_name)}</span>
       <span style="display:inline-flex;align-items:center;gap:8px;">
         <span class="${l.side === "BUY" ? "side-buy" : "side-sell"}">${escHtml(l.symbol)} ${escHtml(l.side)}</span>
-        <button type="button" class="tooltip-close" onclick="closeTooltip()" aria-label="关闭详情">✕</button>
+        <button type="button" class="tooltip-close view-only" data-action="close-tooltip" aria-label="关闭详情">✕</button>
       </span>
     </div>
     <div class="log-tooltip-row">
@@ -991,7 +1200,7 @@ function showLogTooltip(event, idx, pin = false) {
     </div>
     <div class="log-tooltip-row">
       <span class="log-tooltip-key">信号价 / 成交价</span>
-      <span class="mono">$${sigPrice.toFixed(4)} / $${Number(l.price).toFixed(4)}</span>
+      <span class="mono">$${sigPrice.toFixed(4)} / $${Number(l.price || 0).toFixed(4)}</span>
     </div>
     <div class="log-tooltip-row">
       <span class="log-tooltip-key">手续费 (${Number(l.fee_rate_pct || 0).toFixed(3)}%)</span>
@@ -1035,7 +1244,7 @@ function showSignalTooltip(event, idx, kind) {
       <span>${escHtml(title)}</span>
       <span style="display:inline-flex;align-items:center;gap:8px;">
         <span class="tag">${escHtml(badge)}</span>
-        <button type="button" class="tooltip-close" onclick="closeTooltip()" aria-label="关闭详情">✕</button>
+        <button type="button" class="tooltip-close view-only" data-action="close-tooltip" aria-label="关闭详情">✕</button>
       </span>
     </div>
     <div style="color:#cbd5e1;line-height:1.55;white-space:normal;overflow-wrap:break-word;">${escHtml(detail)}</div>
@@ -1135,7 +1344,7 @@ function _hideSettingsPanel() {
 }
 
 function _isLocked() {
-  return window._authEnabled && !_authVerified;
+  return !_authStatusLoaded || (window._authEnabled && !_authVerified);
 }
 
 function _applyAuthState() {
@@ -1143,7 +1352,10 @@ function _applyAuthState() {
   document.body.classList.toggle("readonly", locked);
   const authBtn = document.getElementById("btn-auth");
   if (authBtn) {
-    if (!window._authEnabled) {
+    if (!_authStatusLoaded) {
+      authBtn.textContent = _authStatusFailed ? "🔄 重试鉴权" : "⏳ 检查权限...";
+      authBtn.disabled = !_authStatusFailed;
+    } else if (!window._authEnabled) {
       authBtn.textContent = "🔓 未启用密码";
       authBtn.disabled = true;
     } else if (locked) {
@@ -1156,24 +1368,43 @@ function _applyAuthState() {
   }
   const settingsBtn = document.getElementById("btn-toggle-settings");
   if (settingsBtn) settingsBtn.classList.toggle("hidden", locked);
+  const liveReadonlyOrderBtn = lastConn && lastConn.mode === "live" && !lastConn.sandbox;
   for (const id of _OP_BUTTON_IDS) {
     const b = document.getElementById(id);
-    if (b) b.disabled = locked;
+    if (!b) continue;
+    if (id === "btn-testnet-order" && liveReadonlyOrderBtn) {
+      b.disabled = true;
+    } else {
+      b.disabled = locked;
+    }
   }
+  document.querySelectorAll("[data-op]").forEach((el) => {
+    if (el.dataset.runningLocked === "1") {
+      el.disabled = true;
+    } else {
+      el.disabled = locked;
+    }
+  });
   if (locked) _hideSettingsPanel();
 }
 
 async function _login() {
-  let pw = await _openAuthModal();
-  while (pw !== null && pw !== "") {
-    const hdr = "Basic " + btoa("admin:" + pw);
+  if (!_authStatusLoaded) {
+    await _loadAuthStatus();
+    if (!_authStatusLoaded || !window._authEnabled) return;
+  }
+  let creds = await _openAuthModal();
+  while (creds && creds.password) {
+    const user = (creds.username || "").trim() || "admin";
+    const hdr = _encodeBasicAuth(user, creds.password);
     if (await _verifyAuthHeader(hdr)) {
+      _dashAuthUser = user;
       _dashAuthHeader = hdr;
       _authVerified = true;
       _applyAuthState();
       return;
     }
-    pw = await _openAuthModal(true); // wrong password -> re-prompt with error
+    creds = await _openAuthModal(true); // wrong password/user -> re-prompt with error
   }
 }
 
@@ -1195,16 +1426,28 @@ async function _openSettingsGated() {
 async function _loadAuthStatus() {
   try {
     const res = await window._rawFetch("/api/status");
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const body = await res.json();
+    _authStatusLoaded = true;
+    _authStatusFailed = false;
     window._authEnabled = !!body.auth_enabled;
+    window._statusWarning = String(body.warning || "");
+    if (!lastConn) {
+      _syncErrorBanner(null);
+    } else {
+      _syncErrorBanner(lastConn);
+    }
   } catch (_e) {
-    window._authEnabled = false;
+    _authStatusLoaded = false;
+    _authStatusFailed = true;
   }
   _applyAuthState();
 }
 
 document.getElementById("btn-auth").addEventListener("click", () => {
-  if (_authVerified) {
+  if (!_authStatusLoaded) {
+    _loadAuthStatus();
+  } else if (_authVerified) {
     _logout();
   } else {
     _login();
@@ -1221,21 +1464,25 @@ document.getElementById("btn-toggle-settings").addEventListener("click", () => {
 });
 
 document.getElementById("btn-refresh").addEventListener("click", () => {
+  if (!_authStatusLoaded) _loadAuthStatus();
   fetchSnapshot();
 });
 
 document.getElementById("btn-start-all").addEventListener("click", async () => {
-  await fetch("/api/strategies/all/start", { method: "POST" });
+  const res = await fetch("/api/strategies/all/start", { method: "POST" });
+  if (!res.ok) _showBannerError(`一键全开失败: ${await _readErrorDetail(res)}`);
   await fetchSnapshot();
 });
 
 document.getElementById("btn-start-agg").addEventListener("click", async () => {
-  await fetch("/api/strategies/aggressive/start", { method: "POST" });
+  const res = await fetch("/api/strategies/aggressive/start", { method: "POST" });
+  if (!res.ok) _showBannerError(`全开激进失败: ${await _readErrorDetail(res)}`);
   await fetchSnapshot();
 });
 
 document.getElementById("btn-stop-all").addEventListener("click", async () => {
-  await fetch("/api/strategies/all/stop", { method: "POST" });
+  const res = await fetch("/api/strategies/all/stop", { method: "POST" });
+  if (!res.ok) _showBannerError(`一键全平失败: ${await _readErrorDetail(res)}`);
   await fetchSnapshot();
 });
 
@@ -1244,16 +1491,18 @@ document.getElementById("btn-reset-all").addEventListener("click", async () => {
   btn.disabled = true;
   btn.textContent = "清零中...";
   try {
-    await fetch("/api/reset", { method: "POST" });
+    const res = await fetch("/api/reset", { method: "POST" });
+    if (!res.ok) _showBannerError(`全平清零失败: ${await _readErrorDetail(res)}`);
     await fetchSnapshot();
   } finally {
-    btn.disabled = false;
+    btn.disabled = _isLocked();
     btn.textContent = "全平清零";
   }
 });
 
 document.getElementById("btn-testnet-order").addEventListener("click", async () => {
-  await fetch("/api/execution/testnet-order/toggle", { method: "POST" });
+  const res = await fetch("/api/execution/testnet-order/toggle", { method: "POST" });
+  if (!res.ok) _showBannerError(`切换失败: ${await _readErrorDetail(res)}`);
   await fetchSnapshot();
 });
 
@@ -1261,13 +1510,18 @@ const recBtnEl = document.getElementById("btn-reconcile");
 if (recBtnEl) {
   recBtnEl.addEventListener("click", async () => {
     const repair = recBtnEl.dataset.repair === "1";
+    recBtnEl.dataset.busy = "1";
     recBtnEl.disabled = true;
     recBtnEl.textContent = "对账中...";
     try {
-      await fetch(`/api/reconcile?repair=${repair ? "true" : "false"}`, { method: "POST" });
+      const res = await fetch(`/api/reconcile?repair=${repair ? "true" : "false"}`, { method: "POST" });
+      if (!res.ok) _showBannerError(`对账失败: ${await _readErrorDetail(res)}`);
       await fetchSnapshot();
     } finally {
-      recBtnEl.disabled = false;
+      delete recBtnEl.dataset.busy;
+      const isSandbox = lastConn ? !!lastConn.sandbox : recBtnEl.dataset.repair === "1";
+      recBtnEl.textContent = isSandbox ? "仓位对账/修复" : "仅审计对账";
+      recBtnEl.disabled = _isLocked();
     }
   });
 }
@@ -1312,24 +1566,46 @@ document.getElementById("api-form").addEventListener("submit", async (e) => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    const connResult = await res.json().catch(() => null);
-    if (connResult && connResult.notice) {
-      alert(connResult.notice);
+    if (!res.ok) {
+      _showBannerError(`连接交易所失败: ${await _readErrorDetail(res)}`);
+    } else {
+      const connResult = await res.json().catch(() => null);
+      if (connResult && connResult.notice) {
+        alert(connResult.notice);
+      }
     }
     await fetchSnapshot();
   } finally {
-    btn.disabled = false;
+    btn.disabled = _isLocked();
     btn.textContent = "连接交易所";
   }
 });
 
 document.getElementById("btn-disconnect").addEventListener("click", async () => {
-  await fetch("/api/disconnect", { method: "POST" });
+  const res = await fetch("/api/disconnect", { method: "POST" });
+  if (!res.ok) {
+    _showBannerError(`断开连接失败: ${await _readErrorDetail(res)}`);
+    return;
+  }
   document.getElementById("api-key").value = "";
   document.getElementById("api-secret").value = "";
   document.getElementById("passphrase").value = "";
   await fetchSnapshot();
 });
+
+async function fetchEquityHistory(rangeKey = equityRange) {
+  if (!rangeKey || rangeKey === "live") return;
+  try {
+    const resp = await fetch(`/api/history/equity?range=${encodeURIComponent(rangeKey)}`);
+    if (!resp.ok) return;
+    const pts = await resp.json();
+    if (equityRange === rangeKey) {
+      renderEquityChart(pts);
+    }
+  } catch (err) {
+    console.warn("equity history fetch failed", err);
+  }
+}
 
 async function setEquityRange(rangeKey) {
   equityRange = rangeKey || "live";
@@ -1343,14 +1619,8 @@ async function setEquityRange(rangeKey) {
     return;
   }
   if (metaEl) metaEl.textContent = `SQLite 持久化曲线 (${equityRange.toUpperCase()})`;
-  try {
-    const resp = await fetch(`/api/history/equity?range=${encodeURIComponent(equityRange)}`);
-    if (!resp.ok) return;
-    const pts = await resp.json();
-    renderEquityChart(pts);
-  } catch (err) {
-    console.warn("equity history fetch failed", err);
-  }
+  lastEquityHistoryTs = Date.now();
+  await fetchEquityHistory(equityRange);
 }
 
 async function fetchStrategyAttribution() {
@@ -1367,16 +1637,21 @@ async function fetchStrategyAttribution() {
     }
     tbody.innerHTML = rows
       .map((r) => {
-        const pnlCls = r.total_realized_pnl >= 0 ? "up" : "down";
+        const realizedPnl = Number(r.total_realized_pnl || 0);
+        const winRate = Number(r.win_rate_pct || 0);
+        const profitFactor = Number(r.profit_factor || 0);
+        const makerRatio = Number(r.maker_ratio_pct || 0);
+        const totalFees = Number(r.total_fees || 0);
+        const pnlCls = realizedPnl >= 0 ? "up" : "down";
         return `
         <tr>
           <td class="card-primary" data-label="策略"><strong>${escHtml(r.strategy_name)}</strong></td>
-          <td class="num" data-label="成交 / 平仓">${r.trades_count} / ${r.closed_trades}</td>
-          <td class="num" data-label="胜率">${r.win_rate_pct.toFixed(1)}%</td>
-          <td class="num" data-label="盈亏比">${r.profit_factor.toFixed(2)}</td>
-          <td class="num" data-label="Maker 占比">${r.maker_ratio_pct.toFixed(1)}%</td>
-          <td class="num card-accent ${pnlCls}" data-label="净盈亏">${fmtSigned(r.total_realized_pnl)} <span class="unit">USDT</span></td>
-          <td class="num" data-label="手续费">${r.total_fees.toFixed(3)} <span class="unit">USDT</span></td>
+          <td class="num" data-label="成交 / 平仓">${Number(r.trades_count || 0)} / ${Number(r.closed_trades || 0)}</td>
+          <td class="num" data-label="胜率">${(Number.isFinite(winRate) ? winRate : 0).toFixed(1)}%</td>
+          <td class="num" data-label="盈亏比">${(Number.isFinite(profitFactor) ? profitFactor : 0).toFixed(2)}</td>
+          <td class="num" data-label="Maker 占比">${(Number.isFinite(makerRatio) ? makerRatio : 0).toFixed(1)}%</td>
+          <td class="num card-accent ${pnlCls}" data-label="净盈亏">${fmtSigned(realizedPnl)} <span class="unit">USDT</span></td>
+          <td class="num" data-label="手续费">${(Number.isFinite(totalFees) ? totalFees : 0).toFixed(3)} <span class="unit">USDT</span></td>
         </tr>`;
       })
       .join("");
@@ -1416,6 +1691,7 @@ async function loadRiskStatus() {
 window.setEquityRange = setEquityRange;
 
 function startFallbackPoll() {
+  if (document.hidden) return;
   if (!pollTimer) {
     pollTimer = setInterval(() => {
       if (!document.hidden) fetchSnapshot();
@@ -1435,16 +1711,26 @@ function connectSnapshotWs() {
     return;
   }
   if (document.hidden) return;
+  clearTimeout(wsReconnectTimer);
+  wsReconnectTimer = null;
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const wsUrl = `${proto}//${location.host}/ws/snapshot`;
   try {
     const ws = new WebSocket(wsUrl);
     snapshotWs = ws;
     ws.onopen = () => {
+      if (snapshotWs !== ws) {
+        try {
+          ws.close();
+        } catch (_e) {}
+        return;
+      }
+      clearTimeout(wsReconnectTimer);
+      wsReconnectTimer = null;
       stopFallbackPoll();
     };
     ws.onmessage = (ev) => {
-      if (isEditingAlloc || document.hidden) return;
+      if (snapshotWs !== ws || document.hidden) return;
       try {
         renderSnapshot(JSON.parse(ev.data));
       } catch (err) {
@@ -1452,30 +1738,41 @@ function connectSnapshotWs() {
       }
     };
     ws.onerror = () => {
+      if (snapshotWs !== ws) return;
       try {
         ws.close();
       } catch (_e) {}
     };
     ws.onclose = () => {
+      if (snapshotWs !== ws) return;
       snapshotWs = null;
-      startFallbackPoll();
       clearTimeout(wsReconnectTimer);
+      wsReconnectTimer = null;
       if (!document.hidden) {
+        startFallbackPoll();
         wsReconnectTimer = setTimeout(connectSnapshotWs, 4000);
       }
     };
   } catch (_err) {
-    startFallbackPoll();
+    snapshotWs = null;
+    if (!document.hidden) {
+      startFallbackPoll();
+      clearTimeout(wsReconnectTimer);
+      wsReconnectTimer = setTimeout(connectSnapshotWs, 4000);
+    }
   }
 }
 
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
-    if (snapshotWs) {
+    clearTimeout(wsReconnectTimer);
+    wsReconnectTimer = null;
+    const oldWs = snapshotWs;
+    snapshotWs = null;
+    if (oldWs) {
       try {
-        snapshotWs.close();
+        oldWs.close();
       } catch (_e) {}
-      snapshotWs = null;
     }
     stopFallbackPoll();
   } else {
@@ -1509,7 +1806,11 @@ if (riskForm) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    if (fb) fb.textContent = resp.ok ? "✅ 风控参数与 Webhook 已保存并持久化" : "❌ 保存失败";
+    if (fb) {
+      fb.textContent = resp.ok
+        ? "✅ 风控参数与 Webhook 已保存并持久化"
+        : `❌ 保存失败: ${await _readErrorDetail(resp)}`;
+    }
     await loadRiskStatus();
     await fetchSnapshot();
   });
@@ -1520,12 +1821,20 @@ if (testWebhookBtn) {
   testWebhookBtn.addEventListener("click", async () => {
     const fb = document.getElementById("risk-feedback");
     if (fb) fb.textContent = "正在自动保存并发送测试通知...";
-    await fetch("/api/risk", {
+    const saveResp = await fetch("/api/risk", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(collectRiskPayload()),
     });
+    if (!saveResp.ok) {
+      if (fb) fb.textContent = `❌ 保存风控失败: ${await _readErrorDetail(saveResp)}`;
+      return;
+    }
     const resp = await fetch("/api/notifications/test", { method: "POST" });
+    if (!resp.ok) {
+      if (fb) fb.textContent = `❌ 推送失败: ${await _readErrorDetail(resp)}`;
+      return;
+    }
     const data = await resp.json();
     if (fb) fb.textContent = data.ok ? `✅ 推送成功 (${data.detail})` : `❌ 推送失败: ${data.detail}`;
   });
@@ -1535,8 +1844,12 @@ const resetRiskBtn = document.getElementById("btn-reset-risk");
 if (resetRiskBtn) {
   resetRiskBtn.addEventListener("click", async () => {
     const fb = document.getElementById("risk-feedback");
-    await fetch("/api/risk/reset", { method: "POST" });
-    if (fb) fb.textContent = "✅ 已解除熔断并重置净值基线";
+    const resp = await fetch("/api/risk/reset", { method: "POST" });
+    if (fb) {
+      fb.textContent = resp.ok
+        ? "✅ 已解除熔断并重置净值基线"
+        : `❌ 解除熔断失败: ${await _readErrorDetail(resp)}`;
+    }
     await loadRiskStatus();
     await fetchSnapshot();
   });
@@ -1582,6 +1895,9 @@ async function saveDatabaseConfig() {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(collectDatabasePayload()),
   });
+  if (!resp.ok) {
+    return { ok: false, detail: await _readErrorDetail(resp) };
+  }
   return await resp.json();
 }
 
@@ -1605,7 +1921,7 @@ if (dbForm) {
         fb.style.color = "#f43f5e";
       }
     } finally {
-      btn.disabled = false;
+      btn.disabled = _isLocked();
       btn.textContent = "测试并保存";
     }
   });
@@ -1628,7 +1944,16 @@ if (restartBtn) {
     restartBtn.disabled = true;
     restartBtn.textContent = "重启中...";
     try {
-      await fetch("/api/system/restart", { method: "POST" });
+      const resp = await fetch("/api/system/restart", { method: "POST" });
+      if (!resp.ok) {
+        if (fb) {
+          fb.textContent = `❌ 重启失败: ${await _readErrorDetail(resp)}`;
+          fb.style.color = "#f43f5e";
+        }
+        restartBtn.disabled = _isLocked();
+        restartBtn.textContent = "重启后端服务";
+        return;
+      }
       if (fb) {
         fb.textContent = "✅ 正在重启后端服务… 请稍候刷新页面。";
         fb.style.color = "#10b981";
@@ -1638,24 +1963,246 @@ if (restartBtn) {
         fb.textContent = "❌ 重启请求失败（服务可能已在重启）";
         fb.style.color = "#f43f5e";
       }
-      restartBtn.disabled = false;
+      restartBtn.disabled = _isLocked();
       restartBtn.textContent = "重启后端服务";
     }
   });
 }
 
-// Global click interceptor: when locked (not logged in), block every click except
-// the login button, refresh, and view-only controls. This is a functional safety
-// net on top of the CSS pointer-events gate (also covers keyboard activation).
+// Delegated listeners (avoid inline HTML event string interpolation)
+const eqChartSvg = document.getElementById("equity-chart");
+if (eqChartSvg) {
+  eqChartSvg.addEventListener("mousemove", (e) => {
+    if (e.target && e.target.closest("[data-equity-hover]")) {
+      window.equityChartHover(e);
+    }
+  });
+  eqChartSvg.addEventListener("mouseleave", () => {
+    window.equityChartLeave();
+  });
+}
+
+const openOrdersBody = document.getElementById("open-orders-body");
+if (openOrdersBody) {
+  openOrdersBody.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-action='cancel-order']");
+    if (!btn || btn.disabled) return;
+    cancelOrder(btn.dataset.orderId || "", btn.dataset.symbol || "");
+  });
+}
+
+const marketsBody = document.getElementById("markets-body");
+if (marketsBody) {
+  marketsBody.addEventListener("click", (e) => {
+    const pill = e.target.closest(".sig-pill[data-sig-idx]");
+    if (!pill) return;
+    showSignalTooltip(e, Number(pill.dataset.sigIdx), pill.dataset.sigKind || "tech");
+  });
+}
+
+const logsBodyEl = document.getElementById("logs-body");
+if (logsBodyEl) {
+  let hoveredLogIdx = null;
+  logsBodyEl.addEventListener("mouseover", (e) => {
+    const row = e.target.closest("tr.log-row[data-log-idx]");
+    if (!row) return;
+    const idx = Number(row.dataset.logIdx);
+    if (hoveredLogIdx !== idx) {
+      hoveredLogIdx = idx;
+      showLogTooltip(e, idx);
+    }
+  });
+  logsBodyEl.addEventListener("mousemove", (e) => {
+    if (e.target.closest("tr.log-row[data-log-idx]")) {
+      moveLogTooltip(e);
+    }
+  });
+  logsBodyEl.addEventListener("mouseout", (e) => {
+    const row = e.target.closest("tr.log-row[data-log-idx]");
+    if (!row || row.contains(e.relatedTarget)) return;
+    hoveredLogIdx = null;
+    hideLogTooltip();
+  });
+  logsBodyEl.addEventListener("click", (e) => {
+    const row = e.target.closest("tr.log-row[data-log-idx]");
+    if (!row) return;
+    toggleLogTooltip(e, Number(row.dataset.logIdx));
+  });
+}
+
+const logTooltipEl = document.getElementById("log-tooltip");
+if (logTooltipEl) {
+  logTooltipEl.addEventListener("click", (e) => {
+    if (e.target.closest("[data-action='close-tooltip']")) {
+      e.stopPropagation();
+      closeTooltip();
+    }
+  });
+}
+
+const stratListEl = document.getElementById("strategies-list");
+if (stratListEl) {
+  stratListEl.addEventListener("click", (e) => {
+    const toggleBtn = e.target.closest("[data-action='toggle-strategy']");
+    if (toggleBtn && !toggleBtn.disabled) {
+      toggleStrategy(toggleBtn.dataset.strategyId || "");
+      return;
+    }
+    const notifyBtn = e.target.closest("[data-action='toggle-notify']");
+    if (notifyBtn && !notifyBtn.disabled) {
+      toggleStrategyNotify(notifyBtn.dataset.strategyId || "");
+    }
+  });
+  stratListEl.addEventListener("pointerdown", (e) => {
+    const slider = e.target.closest("[data-alloc-slider]");
+    if (!slider || slider.disabled) return;
+    startAllocEdit(`slider:${slider.dataset.strategyId || ""}`);
+  });
+  stratListEl.addEventListener("pointercancel", (e) => {
+    const slider = e.target.closest("[data-alloc-slider]");
+    if (slider) endAllocEdit(`slider:${slider.dataset.strategyId || ""}`);
+  });
+  stratListEl.addEventListener("input", (e) => {
+    const slider = e.target.closest("[data-alloc-slider]");
+    if (!slider || slider.disabled) return;
+    onAllocSliderInput(slider.dataset.strategyId || "", slider);
+  });
+  stratListEl.addEventListener("change", (e) => {
+    const slider = e.target.closest("[data-alloc-slider]");
+    if (!slider || slider.disabled) return;
+    commitAllocPct(slider.dataset.strategyId || "", slider);
+  });
+  stratListEl.addEventListener("focusin", (e) => {
+    const amt = e.target.closest("[data-alloc-amt]");
+    if (!amt || amt.disabled) return;
+    startAllocEdit(`amt:${amt.dataset.strategyId || ""}`);
+  });
+  stratListEl.addEventListener("focusout", (e) => {
+    const slider = e.target.closest("[data-alloc-slider]");
+    if (slider) {
+      endAllocEdit(`slider:${slider.dataset.strategyId || ""}`);
+      return;
+    }
+    const amt = e.target.closest("[data-alloc-amt]");
+    if (!amt) return;
+    if (amt.disabled) {
+      endAllocEdit(`amt:${amt.dataset.strategyId || ""}`);
+      return;
+    }
+    commitAllocAmt(amt.dataset.strategyId || "", amt.value);
+  });
+  stratListEl.addEventListener("keydown", (e) => {
+    const amt = e.target.closest("[data-alloc-amt]");
+    if (amt && e.key === "Enter") {
+      amt.blur();
+    }
+  });
+}
+
+document.addEventListener("pointerup", () => {
+  if (editingAllocKeys.size > 0) {
+    setTimeout(clearAllocSliderEdits, 0);
+  }
+});
+document.addEventListener("pointercancel", clearAllocSliderEdits);
+window.addEventListener("blur", clearAllocSliderEdits);
+
+const settingsTabsEl = document.querySelector(".settings-tabs");
+if (settingsTabsEl) {
+  settingsTabsEl.addEventListener("click", (e) => {
+    const tabBtn = e.target.closest(".settings-tab[data-tab]");
+    if (tabBtn) switchSettingsTab(tabBtn.dataset.tab);
+  });
+}
+
+const rangePillsEl = document.querySelector(".range-pills");
+if (rangePillsEl) {
+  rangePillsEl.addEventListener("click", (e) => {
+    const pill = e.target.closest("[data-range]");
+    if (pill) setEquityRange(pill.dataset.range);
+  });
+}
+
+const orphanScanBtn = document.getElementById("orphan-scan-btn");
+if (orphanScanBtn) {
+  orphanScanBtn.addEventListener("click", () => {
+    if (!orphanScanBtn.disabled) scanOrphanOrders();
+  });
+}
+
+const stratFilterBarEl = document.getElementById("strategy-filter-bar");
+if (stratFilterBarEl) {
+  stratFilterBarEl.addEventListener("click", (e) => {
+    const pill = e.target.closest("[data-filter]");
+    if (pill) setStrategyFilter(pill.dataset.filter);
+  });
+}
+
+const mobileNavEl = document.getElementById("mobile-nav");
+if (mobileNavEl) {
+  mobileNavEl.addEventListener("click", (e) => {
+    const navBtn = e.target.closest("[data-view]");
+    if (navBtn) setMobileView(navBtn.dataset.view);
+  });
+}
+
+// Global interaction gate: when locked (not logged in or auth status unresolved),
+// block click, input, change, submit, and non-navigation keys except login/refresh/view-only.
+function _isViewOnlyAllowedTarget(target) {
+  if (!target || typeof target.closest !== "function") return true;
+  if (target.closest("#auth-modal")) return true;
+  if (target.closest("#log-tooltip")) return true;
+  const el = target.closest("button, a, [onclick], [data-op], input, select, textarea, .view-only");
+  if (!el) return true;
+  if (el.id === "btn-auth" || el.id === "btn-refresh") return true;
+  if (el.classList.contains("view-only") || el.closest(".view-only")) return true;
+  return false;
+}
+
+for (const evtName of ["click", "input", "change"]) {
+  document.addEventListener(
+    evtName,
+    (e) => {
+      if (!_isLocked()) return;
+      if (_isViewOnlyAllowedTarget(e.target)) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    },
+    true
+  );
+}
+
 document.addEventListener(
-  "click",
+  "submit",
   (e) => {
     if (!_isLocked()) return;
-    const el = e.target.closest("button, a, [onclick], input, select, textarea");
-    if (!el) return;
-    if (el.id === "btn-auth" || el.id === "btn-refresh") return;
-    if (el.classList.contains("view-only")) return;
-    if (el.closest("#auth-modal")) return;
+    if (e.target && typeof e.target.closest === "function" && e.target.closest("#auth-modal")) {
+      return;
+    }
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  },
+  true
+);
+
+const _BLOCKED_LOCKED_KEYS = new Set([
+  "Enter",
+  " ",
+  "ArrowUp",
+  "ArrowDown",
+  "ArrowLeft",
+  "ArrowRight",
+  "Home",
+  "End",
+  "PageUp",
+  "PageDown",
+]);
+document.addEventListener(
+  "keydown",
+  (e) => {
+    if (!_isLocked()) return;
+    if (!_BLOCKED_LOCKED_KEYS.has(e.key)) return;
+    if (_isViewOnlyAllowedTarget(e.target)) return;
     e.preventDefault();
     e.stopImmediatePropagation();
   },
@@ -1663,6 +2210,7 @@ document.addEventListener(
 );
 
 document.body.dataset.activeView = activeMobileView;
+_applyAuthState();
 _loadAuthStatus();
 fetchSnapshot();
 connectSnapshotWs();

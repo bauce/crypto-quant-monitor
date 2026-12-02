@@ -5,7 +5,7 @@
  * loads and the dashboard shows its offline/connection error banner.
  */
 
-const CACHE_NAME = "quant-monitor-shell-v3";
+const CACHE_NAME = "quant-monitor-shell-v4";
 const SHELL_ASSETS = [
   "/",
   "/static/styles.css",
@@ -18,7 +18,23 @@ const SHELL_ASSETS = [
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(SHELL_ASSETS)).then(() => self.skipWaiting())
+    caches
+      .open(CACHE_NAME)
+      .then((cache) =>
+        Promise.all(
+          SHELL_ASSETS.map((asset) =>
+            fetch(new Request(asset, { cache: "reload" })).then((resp) => {
+              if (!resp || !resp.ok || resp.type !== "basic") {
+                throw new Error(
+                  `Failed to precache ${asset}: ${resp ? resp.status : "no response"}`
+                );
+              }
+              return cache.put(asset, resp);
+            })
+          )
+        )
+      )
+      .then(() => self.skipWaiting())
   );
 });
 
@@ -33,27 +49,45 @@ self.addEventListener("activate", (event) => {
   );
 });
 
+function _offlineFallbackResponse() {
+  return new Response("Offline", {
+    status: 503,
+    statusText: "Service Unavailable",
+    headers: { "Content-Type": "text/plain; charset=utf-8" },
+  });
+}
+
 self.addEventListener("fetch", (event) => {
   const req = event.request;
   if (req.method !== "GET") return;
 
   const url = new URL(req.url);
 
+  // Only handle same-origin requests.
+  if (url.origin !== self.location.origin) {
+    return;
+  }
+
   // Never intercept API or WebSocket traffic.
   if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/ws/")) {
     return;
   }
 
-  // App-shell navigation: network-first, fall back to the cached shell.
+  // App-shell navigation: network-first, fall back to the cached shell on error/offline.
   if (req.mode === "navigate") {
     event.respondWith(
       fetch(req)
         .then((resp) => {
-          const copy = resp.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put("/", copy));
-          return resp;
+          if (resp && resp.ok && resp.type === "basic") {
+            const copy = resp.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put("/", copy));
+            return resp;
+          }
+          return caches.match("/").then((cached) => cached || resp || _offlineFallbackResponse());
         })
-        .catch(() => caches.match("/"))
+        .catch(() =>
+          caches.match("/").then((cached) => cached || _offlineFallbackResponse())
+        )
     );
     return;
   }
@@ -65,12 +99,17 @@ self.addEventListener("fetch", (event) => {
   event.respondWith(
     fetch(req)
       .then((resp) => {
-        if (resp && resp.status === 200 && resp.type === "basic") {
+        if (resp && resp.ok && resp.type === "basic") {
           const copy = resp.clone();
           caches.open(CACHE_NAME).then((cache) => cache.put(cacheKey, copy));
+          return resp;
         }
-        return resp;
+        return caches
+          .match(cacheKey)
+          .then((cached) => cached || resp || _offlineFallbackResponse());
       })
-      .catch(() => caches.match(cacheKey))
+      .catch(() =>
+        caches.match(cacheKey).then((cached) => cached || _offlineFallbackResponse())
+      )
   );
 });

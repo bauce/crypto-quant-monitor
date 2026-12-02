@@ -12,7 +12,7 @@
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="Quant Monitor" />
-  <link rel="stylesheet" href="/static/styles.css?v=12" />
+  <link rel="stylesheet" href="/static/styles.css?v=13" />
 </head>
 <body data-active-view="overview">
   <div class="app-shell">
@@ -42,9 +42,9 @@
     <!-- Unified Settings Panel (tabs: API / 风控通知 / 数据库) -->
     <section id="settings-panel" class="card settings-card hidden">
       <div class="settings-tabs" role="tablist" aria-label="设置">
-        <button type="button" class="settings-tab active" data-tab="api" onclick="switchSettingsTab('api')">API 配置</button>
-        <button type="button" class="settings-tab" data-tab="risk" onclick="switchSettingsTab('risk')">风控通知</button>
-        <button type="button" class="settings-tab" data-tab="db" onclick="switchSettingsTab('db')">数据库</button>
+        <button type="button" class="settings-tab active" data-tab="api">API 配置</button>
+        <button type="button" class="settings-tab" data-tab="risk">风控通知</button>
+        <button type="button" class="settings-tab" data-tab="db">数据库</button>
       </div>
 
       <div id="settings-tab-api" class="settings-tab-pane">
@@ -271,10 +271,10 @@
             <span id="equity-meta" class="meta-text">WebSocket 实时推送</span>
           </div>
           <div class="range-pills" role="group" aria-label="净值时间范围">
-            <button type="button" class="filter-pill view-only active" data-range="live" onclick="setEquityRange('live')">实时</button>
-            <button type="button" class="filter-pill view-only" data-range="24h" onclick="setEquityRange('24h')">24H</button>
-            <button type="button" class="filter-pill view-only" data-range="7d" onclick="setEquityRange('7d')">7D</button>
-            <button type="button" class="filter-pill view-only" data-range="30d" onclick="setEquityRange('30d')">30D</button>
+            <button type="button" class="filter-pill view-only active" data-range="live">实时</button>
+            <button type="button" class="filter-pill view-only" data-range="24h">24H</button>
+            <button type="button" class="filter-pill view-only" data-range="7d">7D</button>
+            <button type="button" class="filter-pill view-only" data-range="30d">30D</button>
           </div>
         </div>
         <div class="chart-wrap">
@@ -340,7 +340,7 @@
       <div class="card-header">
         <h2>交易所当前挂单 (Open Orders)</h2>
         <span id="open-orders-meta" class="meta-text">重启后自动从交易所找回未成交挂单</span>
-        <button class="btn btn-outline btn-sm" data-op id="orphan-scan-btn" onclick="scanOrphanOrders()">🧹 检测孤儿条件单</button>
+        <button class="btn btn-outline btn-sm" data-op id="orphan-scan-btn">🧹 检测孤儿条件单</button>
         <span id="orphan-scan-meta" class="meta-text"></span>
       </div>
       <div tabindex="0" role="region" aria-label="交易所当前挂单" class="table-wrap">
@@ -433,9 +433,9 @@
           </div>
         </div>
         <div id="strategy-filter-bar" class="filter-bar" role="group" aria-label="策略状态筛选">
-          <button type="button" class="filter-pill view-only active" data-filter="all" onclick="setStrategyFilter('all')">全部</button>
-          <button type="button" class="filter-pill view-only" data-filter="running" onclick="setStrategyFilter('running')">运行中</button>
-          <button type="button" class="filter-pill view-only" data-filter="paused" onclick="setStrategyFilter('paused')">已暂停</button>
+          <button type="button" class="filter-pill view-only active" data-filter="all">全部</button>
+          <button type="button" class="filter-pill view-only" data-filter="running">运行中</button>
+          <button type="button" class="filter-pill view-only" data-filter="paused">已暂停</button>
         </div>
         <div id="strategies-list" class="strategy-list"></div>
       </div>
@@ -468,19 +468,19 @@
   </div>
 
   <nav id="mobile-nav" class="mobile-nav" aria-label="移动端页面导航">
-    <button type="button" class="mobile-nav-btn view-only" data-view="overview" aria-current="page" onclick="setMobileView('overview')">
+    <button type="button" class="mobile-nav-btn view-only" data-view="overview" aria-current="page">
       <span class="mobile-nav-icon" aria-hidden="true">📊</span>
       <span>总览</span>
     </button>
-    <button type="button" class="mobile-nav-btn view-only" data-view="markets" onclick="setMobileView('markets')">
+    <button type="button" class="mobile-nav-btn view-only" data-view="markets">
       <span class="mobile-nav-icon" aria-hidden="true">📈</span>
       <span>行情</span>
     </button>
-    <button type="button" class="mobile-nav-btn view-only" data-view="strategies" onclick="setMobileView('strategies')">
+    <button type="button" class="mobile-nav-btn view-only" data-view="strategies">
       <span class="mobile-nav-icon" aria-hidden="true">🤖</span>
       <span>策略</span>
     </button>
-    <button type="button" class="mobile-nav-btn view-only" data-view="logs" onclick="setMobileView('logs')">
+    <button type="button" class="mobile-nav-btn view-only" data-view="logs">
       <span class="mobile-nav-icon" aria-hidden="true">🧾</span>
       <span>日志</span>
     </button>
@@ -488,11 +488,19 @@
 
   <div id="log-tooltip" class="log-tooltip hidden"></div>
 
-  <div id="auth-modal" class="auth-modal hidden">
+  <div id="auth-modal" class="auth-modal hidden" role="dialog" aria-modal="true" aria-labelledby="auth-modal-title">
     <div class="auth-modal-box">
-      <h3>需要访问密码</h3>
+      <h3 id="auth-modal-title">需要访问密码</h3>
       <p class="auth-modal-hint">修改设置、资金分配、交易开关等操作需要面板密码。</p>
-      <p id="auth-error" class="auth-modal-error hidden">密码错误，请重试</p>
+      <p id="auth-error" class="auth-modal-error hidden">用户名或密码错误，请重试</p>
+      <input
+        type="text"
+        id="auth-username"
+        class="auth-modal-input auth-modal-username"
+        placeholder="用户名（默认 admin）"
+        value="admin"
+        autocomplete="username"
+      />
       <input
         type="password"
         id="auth-password"
@@ -507,6 +515,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=30"></script>
+  <script src="/static/app.js?v=31"></script>
 </body>
 </html>
