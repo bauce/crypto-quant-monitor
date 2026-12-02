@@ -1160,8 +1160,8 @@ class DashboardState:
         """Queue-model training data: every post-only attempt, fill or not."""
         try:
             self._db.record_maker_attempt(ev)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("record_maker_attempt failed: %s", exc)
 
     def _on_engine_trade(self, rec: LiveLogRecord) -> None:
         """Persist executed trades to the database and emit optional Webhook notification."""
@@ -2646,6 +2646,10 @@ class DashboardState:
         balances.sort(key=lambda b: b.usd_value, reverse=True)
         trimmed = balances[:24]
         rounded_eq = round(total_usd, 2)
+        if self._market_type == "future":
+            # Keep total futures equity as the strategy budget pool instead of
+            # post-margin free_usdt so open positions do not double-deduct margin.
+            self._live_available_capital = rounded_eq
         self._cached_live_balances = [b.model_copy() for b in trimmed]
         self._cached_live_total_eq = rounded_eq
         self._last_account_rest_ts = now
@@ -2850,7 +2854,7 @@ class DashboardState:
                 )
             )
         items.sort(key=lambda x: (x.timestamp_ms, x.timestamp), reverse=True)
-        self._live_open_orders = items[:30]
+        self._live_open_orders = items[:100]
         self._last_open_orders_ts = time.monotonic()
 
     def cancel_open_order(self, order_id: str, symbol: str) -> bool:
@@ -3229,7 +3233,14 @@ class DashboardState:
                     exchange=exchange,
                     is_sandbox=self._sandbox,
                 )
-                balances = self._overlay_strategy_positions(balances, self._prices)
+                if self._market_type == "future":
+                    pos_upnl_total = round(sum(float(p.unrealized_pnl) for p in positions), 2)
+                    for b in balances:
+                        if b.asset == "USDT":
+                            b.unrealized_pnl = pos_upnl_total
+                            break
+                else:
+                    balances = self._overlay_strategy_positions(balances, self._prices)
                 markets = self._attach_market_indicators(markets)
                 self._live_equity_history.append(
                     EquityPoint(timestamp=_now_iso(), equity=total_eq)

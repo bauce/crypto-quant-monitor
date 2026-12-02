@@ -962,16 +962,25 @@ class LiveStrategyEngine:
     def _has_protective_stop(self, exchange: ccxt.Exchange, symbol: str, tag: str) -> bool:
         """True if the exchange already holds a STOP order tagged for ``tag`` on ``symbol``."""
         try:
-            with (self._exchange_io_lock or nullcontext()):
-                orders = exchange.fetch_open_orders(symbol) or []
+            open_orders = self._fetch_open_orders_merged(
+                exchange,
+                symbol,
+                exchange_lock=self._exchange_io_lock,
+                include_conditional=True,
+            )
         except Exception:  # noqa: BLE001
             return False
-        for o in orders:
-            o_type = str(o.get("type") or "").upper()
-            if "STOP" not in o_type and "TAKE_PROFIT" not in o_type:
+        for o, is_cond in open_orders:
+            raw_info = o.get("info") if isinstance(o.get("info"), dict) else {}
+            o_type = str(o.get("type") or raw_info.get("orderType") or "").upper()
+            if not is_cond and "STOP" not in o_type and "TAKE_PROFIT" not in o_type:
                 continue
-            info = o.get("info") or {}
-            cid = str(o.get("clientOrderId") or info.get("clientOrderId") or "")
+            cid = str(
+                o.get("clientOrderId")
+                or raw_info.get("clientOrderId")
+                or raw_info.get("clientAlgoId")
+                or ""
+            )
             if cid.startswith(tag):
                 return True
         return False
@@ -3396,7 +3405,11 @@ class LiveStrategyEngine:
                 or raw_info.get("clientAlgoId")
                 or ""
             )
-            if client_id_prefix and cid and not cid.startswith(client_id_prefix):
+            if (
+                client_id_prefix
+                and cid.startswith(f"{STOP_ORDER_ID_PREFIX}-")
+                and not cid.startswith(client_id_prefix)
+            ):
                 continue  # belongs to another strategy -> never touch
             for _attempt in range(2):
                 try:

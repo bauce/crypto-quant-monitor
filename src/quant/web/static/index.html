@@ -285,17 +285,17 @@
       <div class="card balances-card">
         <div class="card-header">
           <h2>账户资产与持仓</h2>
-          <span class="meta-text">估值按最新主网价折算 · 单位已标注</span>
+          <span id="balances-meta" class="meta-text">估值按最新主网价折算 · 单位已标注</span>
         </div>
         <div tabindex="0" role="region" aria-label="账户资产与持仓" class="table-wrap balances-wrap">
           <table id="balances-table" class="sticky-table sticky-first-col mobile-cards-table">
             <thead>
               <tr>
                 <th>币种</th>
-                <th class="num">账户可用 (数量)</th>
-                <th class="num">策略持仓 / 冻结 (数量)</th>
+                <th id="bal-col-free" class="num">账户可用 (数量)</th>
+                <th id="bal-col-used" class="num">策略持仓 / 冻结 (数量)</th>
                 <th class="num">折合估值 (USDT)</th>
-                <th class="num">策略浮盈 (USDT)</th>
+                <th id="bal-col-upnl" class="num">策略浮盈 (USDT)</th>
               </tr>
             </thead>
             <tbody id="balances-body"></tbody>
@@ -507,6 +507,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=29"></script>
+  <script src="/static/app.js?v=30"></script>
 </body>
 </html>

@@ -3307,3 +3307,91 @@ def test_live_kpi_cards_use_db_history_running_strategies_and_exchange_upnl(
     assert snap.pnl.daily_pnl == 500.0
     assert snap.pnl.daily_pnl_pct == 4.76
     assert snap.pnl.positions_unrealized_pnl == 100.0
+    # Futures pool uses total_equity (11000), not post-margin free USDT (10000)
+    assert snap.pnl.available_capital == snap.pnl.total_equity == 11000.0
+    assert snap.pnl.allocated_capital_total + snap.pnl.remaining_capital == pytest.approx(
+        snap.pnl.available_capital, abs=0.05
+    )
+    # Balances table shows real exchange collateral only (no overlaid virtual BTC row)
+    assert [b.asset for b in snap.balances] == ["USDT"]
+    assert snap.balances[0].unrealized_pnl == 100.0
+
+
+def test_protective_stop_check_detects_algo_orders_and_cleans_legacy_ccxt_ids() -> None:
+    class _AlgoStopMockExchange:
+        def __init__(self) -> None:
+            self.algo_orders: list[dict[str, object]] = [
+                {
+                    "id": "algo-own",
+                    "symbol": "BTC/USDT:USDT",
+                    "type": "stop_market",
+                    "status": "open",
+                    "clientOrderId": "",
+                    "info": {
+                        "algoId": 101,
+                        "orderType": "STOP_MARKET",
+                        "clientAlgoId": "qfl-futures-pro-v4-123",
+                    },
+                },
+                {
+                    "id": "algo-legacy-ccxt",
+                    "symbol": "BTC/USDT:USDT",
+                    "type": "stop_market",
+                    "status": "open",
+                    "clientOrderId": "x-xcKtGhcu999",
+                    "info": {
+                        "algoId": 102,
+                        "orderType": "STOP_MARKET",
+                        "clientAlgoId": "x-xcKtGhcu999",
+                    },
+                },
+                {
+                    "id": "algo-other-strat",
+                    "symbol": "BTC/USDT:USDT",
+                    "type": "stop_market",
+                    "status": "open",
+                    "clientOrderId": "qfl-fusion-pro-456",
+                    "info": {
+                        "algoId": 103,
+                        "orderType": "STOP_MARKET",
+                        "clientAlgoId": "qfl-fusion-pro-456",
+                    },
+                },
+            ]
+            self.canceled: list[str] = []
+
+        def fetch_open_orders(
+            self,
+            sym: str | None = None,
+            since: int | None = None,
+            limit: int | None = None,
+            params: dict[str, object] | None = None,
+        ) -> list[dict[str, object]]:
+            if not params or not params.get("stop"):
+                return []
+            return [o for o in self.algo_orders if sym is None or o["symbol"] == sym]
+
+        def cancel_order(
+            self, oid: str, sym: str, params: dict[str, object] | None = None
+        ) -> dict[str, object]:
+            assert params and params.get("stop")
+            self.canceled.append(oid)
+            self.algo_orders = [o for o in self.algo_orders if o["id"] != oid]
+            return {"id": oid}
+
+    engine = LiveStrategyEngine(DEFAULT_SYMBOLS)
+    ex = _AlgoStopMockExchange()
+    assert engine._has_protective_stop(
+        ex, "BTC/USDT:USDT", "qfl-futures-pro-v4"  # type: ignore[arg-type]
+    )
+    assert not engine._has_protective_stop(
+        ex, "BTC/USDT:USDT", "qfl-missing-strat"  # type: ignore[arg-type]
+    )
+
+    LiveStrategyEngine._cancel_symbol_stop_orders(
+        ex,  # type: ignore[arg-type]
+        "BTC/USDT:USDT",
+        client_id_prefix="qfl-futures-pro-v4",
+    )
+    assert ex.canceled == ["algo-own", "algo-legacy-ccxt"]
+    assert [o["id"] for o in ex.algo_orders] == ["algo-other-strat"]

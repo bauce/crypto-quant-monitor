@@ -402,13 +402,27 @@ function renderSnapshot(data) {
   }
 
   // Balances
+  const isLiveFuture = conn.mode === "live" && conn.market_type === "future";
+  const balMeta = document.getElementById("balances-meta");
+  if (balMeta) {
+    balMeta.textContent = isLiveFuture
+      ? "交易所真实余额与保证金占用 · 合约持仓见下方实盘持仓表"
+      : "估值按最新主网价折算 · 单位已标注";
+  }
+  const colFree = document.getElementById("bal-col-free");
+  const colUsed = document.getElementById("bal-col-used");
+  const colUpnl = document.getElementById("bal-col-upnl");
+  if (colFree) colFree.textContent = isLiveFuture ? "可用保证金 (数量)" : "账户可用 (数量)";
+  if (colUsed) colUsed.textContent = isLiveFuture ? "占用保证金 (数量)" : "策略持仓 / 冻结 (数量)";
+  if (colUpnl) colUpnl.textContent = isLiveFuture ? "持仓浮盈 (USDT)" : "策略浮盈 (USDT)";
+
   const balBody = document.getElementById("balances-body");
   balBody.innerHTML = data.balances
     .map((b) => {
       const stratPos = Number(b.strategy_pos || 0);
       const usedQty = Number(b.used || 0);
       let posCell = `<span class="muted-zero">0 <span class="unit">${b.asset}</span></span>`;
-      if (Math.abs(stratPos) > 1e-8) {
+      if (!isLiveFuture && Math.abs(stratPos) > 1e-8) {
         const dir = stratPos > 0 ? "多" : "空";
         const cls = stratPos > 0 ? "up" : "down";
         posCell = `<span class="${cls}">${dir} ${fmtCoinQty(Math.abs(stratPos), b.asset)}</span>`;
@@ -416,20 +430,23 @@ function renderSnapshot(data) {
           posCell += ` <span class="muted-zero">(冻 ${fmtCoinQty(usedQty, b.asset)})</span>`;
         }
       } else if (usedQty > 1e-8) {
-        posCell = `冻 ${fmtCoinQty(usedQty, b.asset)}`;
+        posCell = `${isLiveFuture ? "占用" : "冻"} ${fmtCoinQty(usedQty, b.asset)}`;
       }
 
       const upnl = Number(b.unrealized_pnl || 0);
       const upnlCls = Math.abs(upnl) < 1e-6 ? "muted-zero" : upnl > 0 ? "up" : "down";
       const freeCls = Number(b.free || 0) < 1e-8 ? "muted-zero" : "";
+      const freeLbl = isLiveFuture ? "可用保证金" : "账户可用";
+      const usedLbl = isLiveFuture ? "占用保证金" : "策略持仓 / 冻结";
+      const upnlLbl = isLiveFuture ? "持仓浮盈" : "策略浮盈";
 
       return `
       <tr>
         <td class="card-primary" data-label="币种"><strong>${b.asset}</strong></td>
-        <td class="num card-accent ${freeCls}" data-label="账户可用">${fmtCoinQty(b.free, b.asset)}</td>
-        <td class="num card-span2" data-label="策略持仓 / 冻结">${posCell}</td>
+        <td class="num card-accent ${freeCls}" data-label="${freeLbl}">${fmtCoinQty(b.free, b.asset)}</td>
+        <td class="num card-span2" data-label="${usedLbl}">${posCell}</td>
         <td class="num" data-label="折合估值">${fmtUsd(b.usd_value)} <span class="unit">USDT</span></td>
-        <td class="num ${upnlCls}" data-label="策略浮盈">${fmtSigned(upnl)} <span class="unit">USDT</span></td>
+        <td class="num ${upnlCls}" data-label="${upnlLbl}">${fmtSigned(upnl)} <span class="unit">USDT</span></td>
       </tr>`;
     })
     .join("");
@@ -555,17 +572,26 @@ function renderSnapshot(data) {
 
   // Strategies (skip re-rendering while user is dragging a slider or typing an amount)
   const totalAllocPct = data.strategies.reduce((acc, s) => acc + Number(s.allocation_pct || 0), 0);
-  const frozenPct = data.strategies
+  const runningPct = data.strategies
     .filter((s) => s.status === "running")
     .reduce((acc, s) => acc + Number(s.allocation_pct || 0), 0);
-  const frozenUsd = data.strategies
+  const runningUsd = data.strategies
     .filter((s) => s.status === "running")
+    .reduce((acc, s) => acc + Number(s.allocated_capital || 0), 0);
+  const pausedPct = Math.max(0, totalAllocPct - runningPct);
+  const pausedUsd = data.strategies
+    .filter((s) => s.status !== "running")
     .reduce((acc, s) => acc + Number(s.allocated_capital || 0), 0);
   const remainPct = Math.max(0, 100 - totalAllocPct);
   const availCap = Number(pnl.available_capital || 0);
   const remainUsd = Number(pnl.remaining_capital || 0);
+  const poolLabel = isLiveFuture ? "策略资金池(总权益)" : "账户可用 USDT";
+  const pausedPart =
+    pausedPct > 0.05
+      ? ` · 暂停预留 ${pausedPct.toFixed(0)}% ($${fmtUsd(pausedUsd)})`
+      : "";
   const allocSumEl = document.getElementById("alloc-total-summary");
-  allocSumEl.textContent = `账户可用 USDT: $${fmtUsd(availCap)} · 运行冻结 ${frozenPct.toFixed(0)}% ($${fmtUsd(frozenUsd)}) · 剩余可分配 ${remainPct.toFixed(0)}% ($${fmtUsd(remainUsd)})`;
+  allocSumEl.textContent = `${poolLabel}: $${fmtUsd(availCap)} · 运行配额 ${runningPct.toFixed(0)}% ($${fmtUsd(runningUsd)})${pausedPart} · 未分配 ${remainPct.toFixed(0)}% ($${fmtUsd(remainUsd)})`;
   allocSumEl.style.color = remainPct <= 0.1 ? "#f59e0b" : "";
 
   latestStrategies = data.strategies || [];
@@ -657,7 +683,7 @@ function renderStrategyCards() {
       const cap = Number(s.allocated_capital || 0);
       const lockAttr = running ? "disabled" : "";
       const lockTitle = running
-        ? "策略运行中，分配资金已冻结；点击「暂停平仓」后可调整"
+        ? "策略运行中，资金配额已锁定；点击「暂停平仓」后可调整"
         : `可自由拖动至最高 ${maxPct}%（超出部分自动扣减其他已暂停策略配资）`;
       const tierBadge =
         s.tier === "aggressive"
@@ -692,7 +718,7 @@ function renderStrategyCards() {
         </div>
         <div class="alloc-row ${running ? "alloc-locked" : ""}" title="${lockTitle}">
           <span class="alloc-label">分配资金</span>
-          ${running ? `<span class="lock-badge">🔒已冻结</span>` : ""}
+          ${running ? `<span class="lock-badge">🔒配额锁定</span>` : ""}
           <input
             type="range"
             id="alloc-slider-${s.id}"
