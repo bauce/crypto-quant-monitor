@@ -574,8 +574,8 @@ def test_software_hard_stop_closes_leg_without_exchange_stop_order() -> None:
     assert any(c[1] == "buy" for c in created), "should have bought to cover the short"
 
 
-def test_reconcile_4045_force_closes_leg() -> None:
-    """On -4045 (max stop orders) the reconcile force-closes the leg with a market order."""
+def test_reconcile_4045_keeps_leg_under_software_hard_stop() -> None:
+    """On -4045 (max stop orders) with active software HARD_STOP_PCT, keep leg alive & alert."""
     calls: list[tuple[str, str]] = []
 
     class _CapExchange:
@@ -614,6 +614,7 @@ def test_reconcile_4045_force_closes_leg() -> None:
     engine._reconcile_stop_orders_locked(_CapExchange(), True, prices)  # type: ignore[arg-type]
     time.sleep(0.05)
 
-    assert "BTC/USDT" not in pro.pro_legs, "leg must be force-closed on -4045"
-    assert any(c[0] == "market" and c[1] == "buy" for c in calls), "should buy to cover"
-    assert pro.pro_stop_cooldowns.get("BTC/USDT", (0, 0))[0] == -1
+    assert "BTC/USDT" in pro.pro_legs, "healthy leg stays open under software HARD_STOP_PCT"
+    assert not any(c[0] == "market" for c in calls), "must not churn-close on -4045"
+    assert engine.last_order_error and "-4045" in engine.last_order_error
+    assert "BTC/USDT" not in pro.pro_stop_cooldowns

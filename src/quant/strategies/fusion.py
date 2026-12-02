@@ -272,17 +272,26 @@ def generate_fusion_weights(
             cfg.futures_pro.donchian_window,
             cfg.futures_pro.st_warmup_bars,
         )
+    raw_w = raw_w.fillna(0.0)
     raw_w.iloc[:warmup] = 0.0
 
-    # Turnover-buffer rebalancing (strictly causal, absolute-hour cadence).
+    # Turnover-buffer rebalancing (strictly causal, absolute-hour cadence +
+    # immediate intra-day exits/flips and flat startup seeding).
     epoch = pd.Timestamp("1970-01-01", tz=closes.index.tz)
     epoch_hours = ((closes.index - epoch) // pd.Timedelta(hours=1)).to_numpy(dtype=np.int64)
-    w_arr = raw_w.to_numpy(dtype=float)
+    w_arr = np.nan_to_num(raw_w.to_numpy(dtype=float), nan=0.0, posinf=0.0, neginf=0.0)
     out = np.zeros_like(w_arr)
     cur = np.zeros(w_arr.shape[1], dtype=float)
     for t in range(warmup, len(w_arr)):
         tgt = w_arr[t]
-        if int(epoch_hours[t]) % cfg.rebalance_every == 0:
+        exit_mask = (tgt == 0.0) & (cur != 0.0)
+        if np.any(exit_mask):
+            cur = np.where(exit_mask, 0.0, cur)
+        intraday_flip = (cur != 0.0) & (tgt != 0.0) & (np.sign(tgt) != np.sign(cur))
+        if np.any(intraday_flip):
+            cur = np.where(intraday_flip, tgt, cur)
+        seed_flat = t == warmup and not np.any(cur != 0.0)
+        if seed_flat or int(epoch_hours[t]) % cfg.rebalance_every == 0:
             diff = np.abs(tgt - cur)
             flip = np.sign(tgt) != np.sign(cur)
             cur = np.where((diff >= cfg.turnover_buffer) | flip, tgt, cur)

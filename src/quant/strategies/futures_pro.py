@@ -435,23 +435,50 @@ def _supertrend_direction(
     """Raw multi-hour Supertrend direction (+1/-1/0) mapped back to 1h bars."""
     cl_df = pd.DataFrame({k: v["close"] for k, v in ohlcv_map.items()}).sort_index().ffill()
     out = pd.DataFrame(0.0, index=cl_df.index, columns=cl_df.columns)
-    epoch = pd.Timestamp("1970-01-01", tz=cl_df.index.tz)
+    target_tz = cl_df.index.tz
+    epoch = pd.Timestamp("1970-01-01", tz=target_tz)
 
     for coin in cl_df.columns:
-        df1 = ohlcv_map[coin][["open", "high", "low", "close"]].sort_index()
+        df1 = ohlcv_map[coin][["open", "high", "low", "close"]].sort_index().dropna(
+            subset=["high", "low", "close"]
+        )
+        if df1.empty:
+            continue
+        if df1.index.tz != target_tz:
+            if df1.index.tz is None and target_tz is not None:
+                df1.index = df1.index.tz_localize(target_tz)
+            elif df1.index.tz is not None and target_tz is None:
+                df1.index = df1.index.tz_localize(None)
+            else:
+                df1.index = df1.index.tz_convert(target_tz)
+
         bucket = (df1.index - epoch) // pd.Timedelta(hours=hours)
+        hour_offset = pd.Series(
+            ((df1.index - epoch) // pd.Timedelta(hours=1)) % hours,
+            index=df1.index,
+        )
         grp = df1.groupby(bucket)
         end_ts = pd.Series(df1.index, index=df1.index).groupby(bucket).last()
+        last_offset = hour_offset.groupby(bucket).last()
         agg = pd.DataFrame(
             {
                 "high": grp["high"].max(),
                 "low": grp["low"].min(),
                 "close": grp["close"].last(),
                 "cnt": grp["close"].count(),
+                "last_offset": last_offset,
                 "end_ts": end_ts,
             }
         )
-        agg = agg[agg["cnt"] == hours].set_index("end_ts")
+        # Keep any bucket that completed (either full `hours` bars or reached the
+        # bucket's closing hour despite an intrabucket gap), while holding back
+        # unfinished trailing buckets so extension invariance holds strictly.
+        closed_mask = (agg["cnt"] == hours) | (agg["last_offset"] == hours - 1)
+        agg = agg[closed_mask]
+        if agg.empty:
+            continue
+        bucket_ids = agg.index.to_numpy(dtype=np.int64)
+        agg = agg.set_index("end_ts")
         hi = agg["high"].to_numpy(dtype=float)
         lo = agg["low"].to_numpy(dtype=float)
         cl = agg["close"].to_numpy(dtype=float)
@@ -461,6 +488,10 @@ def _supertrend_direction(
         pc = np.roll(cl, 1)
         pc[0] = cl[0]
         tr = np.maximum(hi - lo, np.maximum(np.abs(hi - pc), np.abs(lo - pc)))
+        # Do not carry prior close across multi-bucket data gaps.
+        gap_mask = np.zeros(len(cl), dtype=bool)
+        gap_mask[1:] = (bucket_ids[1:] - bucket_ids[:-1]) > 1
+        tr = np.where(gap_mask, hi - lo, tr)
         atr = pd.Series(tr).rolling(cfg.st_atr_window, min_periods=cfg.st_atr_window).mean()
         atr_arr = atr.to_numpy(dtype=float)
         hl2 = 0.5 * (hi + lo)
