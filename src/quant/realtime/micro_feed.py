@@ -224,6 +224,14 @@ class MicroStructureFeed:
             st = self._states.get(symbol)
             return dict(st.closed[-1]) if st and st.closed else None
 
+    def get_closed_bars(self, symbol: str, limit: int = 180) -> list[dict]:
+        """Return up to `limit` most recent closed 1m bars for `symbol`."""
+        with self._lock:
+            st = self._states.get(symbol)
+            if not st or not st.closed:
+                return []
+            return [dict(b) for b in list(st.closed)[-limit:]]
+
     # ----------------------------------------------------------------- ingest
 
     def ingest_message(self, payload: dict[str, object]) -> bool:

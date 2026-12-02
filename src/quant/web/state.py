@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field
 
 from quant.realtime.labeling import atr_1m, label_triple_barrier
 from quant.realtime.micro_feed import MicroStructureFeed
+from quant.realtime.whale_scoring import SCORE_BAND_ORDER, score_band, score_whale_signal
 from quant.strategies.fusion import FusionConfig, generate_fusion_weights
 from quant.strategies.futures_pro import FuturesProConfig, generate_futures_pro_weights
 from quant.web.database import (
@@ -512,6 +513,8 @@ class DashboardState:
         self._last_label_ts: float = 0.0
         self._last_micro_ledger_bar: dict[str, int] = {}
         self._last_whale_ledger_bar: dict[str, int] = {}
+        self._whale_oi_cache: dict[str, tuple[float, float, float]] = {}
+        self._last_micro_whale_ts: float = 0.0
         self._reconciler = PositionReconciler()
         self._last_reconcile_ts: float = 0.0
         self._last_reconcile_report: ReconcileReport | None = None
@@ -1633,13 +1636,6 @@ class DashboardState:
                     perp_sym = f"{sym}:USDT"
                     market_sym = sym.replace("/", "")
                     t0 = time.monotonic()
-                    try:
-                        klines = ex.fapiPublicGetKlines(
-                            {"symbol": market_sym, "interval": "5m", "limit": 37}
-                        )
-                        ob = ex.fetch_order_book(perp_sym, limit=20)
-                    except Exception:  # noqa: BLE001
-                        return sym, None, True
 
                     oi_chg_pct = 0.0
                     try:
@@ -1665,6 +1661,26 @@ class DashboardState:
                             top_ls_delta = r_1 - r_0
                     except Exception:  # noqa: BLE001
                         pass
+
+                    with self._lock:
+                        self._whale_oi_cache[sym] = (
+                            round(oi_chg_pct, 2),
+                            round(top_ls_delta, 4),
+                            time.monotonic(),
+                        )
+
+                    if sym in self._micro_symbols:
+                        micro_sig = self._build_whale_signal_from_micro(sym)
+                        if micro_sig is not None:
+                            return sym, micro_sig, False
+
+                    try:
+                        klines = ex.fapiPublicGetKlines(
+                            {"symbol": market_sym, "interval": "5m", "limit": 37}
+                        )
+                        ob = ex.fetch_order_book(perp_sym, limit=20)
+                    except Exception:  # noqa: BLE001
+                        return sym, None, True
 
                     latency_ms = (time.monotonic() - t0) * 1000.0
                     if not klines:
@@ -1698,10 +1714,21 @@ class DashboardState:
                         sum(float(bars[j][7]) for j in range(i - 2, i + 1))
                         for i in range(2, len(bars))
                     ]
+                    cvds_15m = [
+                        abs(
+                            sum(
+                                2.0 * float(bars[j][10]) - float(bars[j][7])
+                                for j in range(i - 2, i + 1)
+                            )
+                        )
+                        for i in range(2, len(bars))
+                    ]
                     hist_vols = vols_15m[:-1] if len(vols_15m) > 1 else vols_15m
                     sorted_v = sorted(hist_vols)
                     med_vol = sorted_v[len(sorted_v) // 2] if sorted_v else tot_usd
                     vol_ratio = tot_usd / med_vol if med_vol > 0 else 1.0
+                    hist_cvds = cvds_15m[:-1] if len(cvds_15m) > 4 else cvds_15m
+                    cvd_std = float(np.std(hist_cvds)) if len(hist_cvds) > 1 else 0.0
 
                     bids = ob.get("bids") or []
                     asks = ob.get("asks") or []
@@ -1712,55 +1739,32 @@ class DashboardState:
                     prev = prev_signals.get(sym)
                     obi = (0.45 * raw_obi + 0.55 * prev.obi) if prev is not None else raw_obi
 
-                    min_cvd = 2_000_000.0 if sym in ("BTC/USDT", "ETH/USDT") else 400_000.0
-                    vol_pts = (
-                        20
-                        if vol_ratio >= 2.2
-                        else (14 if vol_ratio >= 1.5 else (6 if vol_ratio >= 1.2 else 0))
+                    scored = score_whale_signal(
+                        symbol=sym,
+                        cvd_15m=cvd_15m,
+                        tot_usd_15m=tot_usd,
+                        tbr=tbr,
+                        vol_ratio=vol_ratio,
+                        oi_chg_pct=oi_chg_pct,
+                        ret_15m_pct=ret_15m_pct,
+                        c_now=c_now,
+                        vwap_3h=vwap_3h,
+                        top_ls_delta=top_ls_delta,
+                        obi=obi,
+                        med_vol_15m=med_vol,
+                        hist_cvd_abs_std=cvd_std,
+                        use_dynamic_threshold=True,
                     )
-                    oi_pts = (
-                        25
-                        if oi_chg_pct >= 0.30
-                        else (20 if oi_chg_pct >= 0.15 else (12 if oi_chg_pct >= 0.10 else 0))
-                    )
-
-                    dir_scores: dict[int, int] = {}
-                    for d in (+1, -1):
-                        s_cvd = d * cvd_15m
-                        s_tbr = tbr if d > 0 else (1.0 - tbr)
-                        s_ret = d * ret_15m_pct
-                        s_top = d * top_ls_delta
-                        s_obi = d * obi
-                        cvd_p = (
-                            25
-                            if (s_cvd >= min_cvd and s_tbr >= 0.56)
-                            else (12 if (s_cvd > 0 and s_tbr >= 0.53) else 0)
-                        )
-                        brk_p = 10 if s_ret >= 0.25 else (5 if s_ret >= 0.15 else 0)
-                        above_vwap = (d > 0 and c_now > vwap_3h) or (d < 0 and c_now < vwap_3h)
-                        vwap_p = 5 if above_vwap else 0
-                        top_p = 10 if s_top >= 0.015 else (5 if s_top > 0.0 else 0)
-                        obi_p = 5 if s_obi >= 0.10 else 0
-                        sc = cvd_p + vol_pts + oi_pts + brk_p + vwap_p + top_p + obi_p
-                        if oi_chg_pct < 0.10 or vol_ratio < 1.5 or s_ret < 0.20 or s_tbr < 0.56:
-                            sc = min(sc, 65)
-                        dir_scores[d] = sc
-
-                    bull_score = dir_scores[+1]
-                    bear_score = dir_scores[-1]
-
-                    if bull_score >= bear_score and bull_score >= 60:
-                        tone: Literal["bull", "bear", "neutral"] = "bull"
-                        confidence = int(bull_score)
+                    tone = scored.tone
+                    confidence = scored.confidence
+                    if tone == "bull":
                         streak = compute_whale_streak(prev, tone, confidence, bar_close_ts)
                         label = (
                             f"🐳 主力确认吸筹({confidence}分)"
                             if (confidence >= 85 and streak >= 2)
                             else f"👀 疑似主力({confidence}分·观望)"
                         )
-                    elif bear_score > bull_score and bear_score >= 60:
-                        tone = "bear"
-                        confidence = int(bear_score)
+                    elif tone == "bear":
                         streak = compute_whale_streak(prev, tone, confidence, bar_close_ts)
                         label = (
                             f"🩸 主力确认砸盘({confidence}分)"
@@ -1768,15 +1772,15 @@ class DashboardState:
                             else f"👀 疑似主力({confidence}分·观望)"
                         )
                     else:
-                        tone = "neutral"
-                        confidence = int(max(bull_score, bear_score))
                         streak = 0
                         label = f"🐟 观望({confidence}分)"
 
                     detail = (
                         f"置信度 {confidence}/100 | 15m净主动买(CVD)={cvd_15m / 1000:+.0f}K "
-                        f"(买比{tbr:.0%}) | 量能={vol_ratio:.1f}x | OI变化={oi_chg_pct:+.2f}% | "
-                        f"15m涨跌={ret_15m_pct:+.2f}% | 大户多空变动={top_ls_delta:+.3f} | "
+                        f"(买比{tbr:.0%} · Z={scored.cvd_z:.1f} · "
+                        f"动态门槛{scored.dyn_min_cvd / 1000:.0f}K) | "
+                        f"量能={vol_ratio:.1f}x | OI变化={oi_chg_pct:+.2f}% | "
+                        f"15m涨跌={ret_15m_pct:+.2f}% | 大户多空={top_ls_delta:+.3f} | "
                         f"持续={streak}/2 | 延时={latency_ms:.0f}ms"
                     )
                     sig = WhaleSignal(
@@ -1824,6 +1828,169 @@ class DashboardState:
         threading.Thread(target=_worker, daemon=True).start()
 
     # ------------------------------------------------------- realtime (BTC/ETH)
+
+    def _build_whale_signal_from_micro(self, sym: str) -> WhaleSignal | None:
+        """Compute real-time dynamic-threshold WhaleSignal from WebSocket MicroStructureFeed."""
+        if self._micro_feed is None:
+            return None
+        try:
+            snaps = self._micro_feed.snapshot(max_age_sec=10.0)
+        except Exception:  # noqa: BLE001
+            return None
+        snap = snaps.get(sym)
+        if snap is None:
+            return None
+        bars_1m = self._micro_feed.get_closed_bars(sym, limit=180)
+        if len(bars_1m) < 20:
+            return None
+
+        win15 = bars_1m[-15:]
+        tot_usd = sum(float(b.get("quote_volume") or 0.0) for b in win15)
+        buy_usd = sum(float(b.get("taker_buy_quote") or 0.0) for b in win15)
+        if tot_usd <= 0.0:
+            return None
+        tbr = buy_usd / tot_usd
+        cvd_15m = 2.0 * buy_usd - tot_usd
+        c_now = float(bars_1m[-1].get("close") or snap.price or 0.0)
+        c_prev = float(bars_1m[max(0, len(bars_1m) - 16)].get("close") or 0.0)
+        if c_now <= 0.0:
+            return None
+        ret_15m_pct = ((c_now / c_prev) - 1.0) * 100.0 if c_prev > 0.0 else 0.0
+
+        vwap_q = sum(float(b.get("quote_volume") or 0.0) for b in bars_1m)
+        vwap_b = sum(float(b.get("volume") or 0.0) for b in bars_1m)
+        vwap_3h = vwap_q / vwap_b if vwap_b > 0.0 else c_now
+
+        vols_15m = [
+            sum(float(bars_1m[j].get("quote_volume") or 0.0) for j in range(i - 14, i + 1))
+            for i in range(14, len(bars_1m))
+        ]
+        cvds_15m = [
+            abs(
+                sum(
+                    2.0 * float(bars_1m[j].get("taker_buy_quote") or 0.0)
+                    - float(bars_1m[j].get("quote_volume") or 0.0)
+                    for j in range(i - 14, i + 1)
+                )
+            )
+            for i in range(14, len(bars_1m))
+        ]
+        hist_vols = vols_15m[:-1] if len(vols_15m) > 1 else vols_15m
+        sorted_v = sorted(hist_vols)
+        med_vol = sorted_v[len(sorted_v) // 2] if sorted_v else tot_usd
+        vol_ratio = tot_usd / med_vol if med_vol > 0.0 else 1.0
+        hist_cvds = cvds_15m[:-1] if len(cvds_15m) > 4 else cvds_15m
+        cvd_std = float(np.std(hist_cvds)) if len(hist_cvds) > 1 else 0.0
+
+        now_mono = time.monotonic()
+        with self._lock:
+            prev = self._whale_signals.get(sym)
+            oi_entry = self._whale_oi_cache.get(sym)
+        oi_chg_pct = 0.0
+        top_ls_delta = 0.0
+        if oi_entry is not None and (now_mono - oi_entry[2]) <= 180.0:
+            oi_chg_pct, top_ls_delta = oi_entry[0], oi_entry[1]
+
+        obi = (
+            0.45 * snap.depth_imbalance + 0.55 * prev.obi
+            if prev is not None
+            else snap.depth_imbalance
+        )
+        scored = score_whale_signal(
+            symbol=sym,
+            cvd_15m=cvd_15m,
+            tot_usd_15m=tot_usd,
+            tbr=tbr,
+            vol_ratio=vol_ratio,
+            oi_chg_pct=oi_chg_pct,
+            ret_15m_pct=ret_15m_pct,
+            c_now=c_now,
+            vwap_3h=vwap_3h,
+            top_ls_delta=top_ls_delta,
+            obi=obi,
+            med_vol_15m=med_vol,
+            hist_cvd_abs_std=cvd_std,
+            use_dynamic_threshold=True,
+        )
+        # Quantize to 5m bar-close buckets so 2s micro refreshes never double-count streak
+        bar_close_ts = (int(bars_1m[-1]["ts_ms"]) // 300_000) * 300_000 + 300_000
+        tone = scored.tone
+        confidence = scored.confidence
+        if tone == "bull":
+            streak = compute_whale_streak(prev, tone, confidence, bar_close_ts)
+            label = (
+                f"🐳 主力确认吸筹({confidence}分)"
+                if (confidence >= 85 and streak >= 2)
+                else f"👀 疑似主力({confidence}分·观望)"
+            )
+        elif tone == "bear":
+            streak = compute_whale_streak(prev, tone, confidence, bar_close_ts)
+            label = (
+                f"🩸 主力确认砸盘({confidence}分)"
+                if (confidence >= 85 and streak >= 2)
+                else f"👀 疑似主力({confidence}分·观望)"
+            )
+        else:
+            streak = 0
+            label = f"🐟 观望({confidence}分)"
+
+        detail = (
+            f"[WS微结构实时 · 动态阈值] 置信度 {confidence}/100 | "
+            f"15m CVD={cvd_15m / 1000:+.0f}K (买比{tbr:.0%} · Z={scored.cvd_z:.1f} · "
+            f"门槛{scored.dyn_min_cvd / 1000:.0f}K) | 量能={vol_ratio:.1f}x | "
+            f"OFI60s={snap.ofi_60s:+.1f} | 点差={snap.spread_bps:.2f}bp | "
+            f"OI={oi_chg_pct:+.2f}% | 持续={streak}/2"
+        )
+        return WhaleSignal(
+            symbol=sym,
+            obi=obi,
+            taker_buy_ratio=tbr,
+            whale_net_usd=cvd_15m,
+            label=label,
+            tone=tone,
+            detail=detail,
+            sample_ts=now_mono,
+            latency_ms=1.0,
+            streak=streak,
+            confidence=confidence,
+            oi_chg_pct=round(oi_chg_pct, 2),
+            vol_ratio=round(vol_ratio, 2),
+            ret_15m_pct=round(ret_15m_pct, 2),
+            top_ls_delta=round(top_ls_delta, 4),
+            bar_close_ts=bar_close_ts,
+            trend_dir=snap.ema_trend_1m,
+        )
+
+    def _refresh_whale_from_micro(self) -> None:
+        if self._micro_feed is None:
+            return
+        now = time.monotonic()
+        if (now - self._last_micro_whale_ts) < 2.0:
+            return
+        self._last_micro_whale_ts = now
+        updates: dict[str, WhaleSignal] = {}
+        for sym in self._micro_symbols:
+            sig = self._build_whale_signal_from_micro(sym)
+            if sig is not None:
+                updates[sym] = sig
+        if updates:
+            with self._lock:
+                self._whale_signals.update(updates)
+
+    def _collect_micro_closes_1m(self) -> dict[str, list[float]]:
+        if self._micro_feed is None:
+            return {}
+        out: dict[str, list[float]] = {}
+        for sym in self._micro_symbols:
+            bars = self._micro_feed.get_closed_bars(sym, limit=60)
+            closes = [
+                float(b.get("close") or 0.0)
+                for b in bars
+                if float(b.get("close") or 0.0) > 0.0
+            ]
+            if len(closes) >= 26:
+                out[sym] = closes
+        return out
 
     def _on_micro_bar_close(self, symbol: str, bar: dict) -> None:
         """Buffer an enriched closed 1m bar for the worker to flush to the DB."""
@@ -2021,36 +2188,104 @@ class DashboardState:
         )
         return {"ok": True, "count": len(rows), "rows": rows}
 
-    def get_calibration(self) -> dict[str, object]:
+    def get_calibration(
+        self, taker_rt_bps: float = 16.0, maker_rt_bps: float = 6.0
+    ) -> dict[str, object]:
         rows = self._db.get_signal_ledger(labeled_only=True, limit=20_000)
+        taker_rt = float(taker_rt_bps) / 10_000.0
+        maker_rt = float(maker_rt_bps) / 10_000.0
+
+        def _empty_acc() -> dict[str, float]:
+            return {
+                "n": 0.0,
+                "hit": 0.0,
+                "r5_sum": 0.0,
+                "r5_n": 0.0,
+                "r15_sum": 0.0,
+                "r15_n": 0.0,
+                "r30_sum": 0.0,
+                "r30_n": 0.0,
+                "r60_sum": 0.0,
+                "r60_n": 0.0,
+            }
+
+        def _accum(acc: dict[str, float], r: dict, direction: int, label: int) -> None:
+            acc["n"] += 1.0
+            if label == direction:
+                acc["hit"] += 1.0
+            for horizon, key_sum, key_n in (
+                ("ret_5m", "r5_sum", "r5_n"),
+                ("ret_15m", "r15_sum", "r15_n"),
+                ("ret_30m", "r30_sum", "r30_n"),
+                ("ret_60m", "r60_sum", "r60_n"),
+            ):
+                val = r.get(horizon)
+                if val is not None:
+                    acc[key_sum] += float(val) * direction
+                    acc[key_n] += 1.0
+
+        def _format_acc(acc: dict[str, float]) -> dict[str, object]:
+            n = int(acc["n"])
+            avg_5 = round(acc["r5_sum"] / acc["r5_n"], 6) if acc["r5_n"] else None
+            avg_15 = round(acc["r15_sum"] / acc["r15_n"], 6) if acc["r15_n"] else None
+            avg_30 = round(acc["r30_sum"] / acc["r30_n"], 6) if acc["r30_n"] else None
+            avg_60 = round(acc["r60_sum"] / acc["r60_n"], 6) if acc["r60_n"] else None
+            net_taker = round(avg_15 - taker_rt, 6) if avg_15 is not None else None
+            net_maker = round(avg_15 - maker_rt, 6) if avg_15 is not None else None
+            return {
+                "n": n,
+                "hit_rate": round(acc["hit"] / n, 4) if n else 0.0,
+                "avg_dir_ret_5m": avg_5,
+                "avg_dir_ret_15m": avg_15,
+                "avg_dir_ret_30m": avg_30,
+                "avg_dir_ret_60m": avg_60,
+                "net_ret_15m_taker": net_taker,
+                "net_ret_15m_maker": net_maker,
+                "positive_ev_taker": bool(net_taker is not None and net_taker > 0.0),
+                "positive_ev_maker": bool(net_maker is not None and net_maker > 0.0),
+            }
+
         agg: dict[str, dict[str, float]] = {}
+        scored_agg: dict[tuple[str, str], dict[str, float]] = {}
         for r in rows:
             direction = r.get("direction")
             label = r.get("label")
             if direction in (None, 0) or label is None:
                 continue
-            key = str(r["source"])
-            a = agg.setdefault(key, {"n": 0.0, "hit": 0.0, "ret_sum": 0.0, "ret_n": 0.0})
-            a["n"] += 1
-            if int(label) == int(direction):
-                a["hit"] += 1
-            r15 = r.get("ret_15m")
-            if r15 is not None:
-                a["ret_sum"] += float(r15) * int(direction)
-                a["ret_n"] += 1
-        buckets = []
-        for k, a in agg.items():
-            buckets.append(
-                {
-                    "source": k,
-                    "n": int(a["n"]),
-                    "hit_rate": round(a["hit"] / a["n"], 4) if a["n"] else 0.0,
-                    "avg_dir_ret_15m": (
-                        round(a["ret_sum"] / a["ret_n"], 6) if a["ret_n"] else None
-                    ),
-                }
+            d_int = int(direction)
+            l_int = int(label)
+            src = str(r["source"])
+            _accum(agg.setdefault(src, _empty_acc()), r, d_int, l_int)
+            if r.get("score") is not None:
+                band = score_band(float(r["score"]))
+                _accum(scored_agg.setdefault((src, band), _empty_acc()), r, d_int, l_int)
+
+        buckets = [{"source": k, **_format_acc(a)} for k, a in agg.items()]
+        band_rank = {b: idx for idx, b in enumerate(SCORE_BAND_ORDER)}
+        score_buckets = []
+        for (src, band), a in sorted(
+            scored_agg.items(), key=lambda kv: (kv[0][0], band_rank.get(kv[0][1], 99))
+        ):
+            stats = _format_acc(a)
+            n = int(stats["n"])  # type: ignore[arg-type]
+            net_t = stats["net_ret_15m_taker"]
+            verdict = (
+                "INSUFFICIENT_DATA"
+                if n < 30 or net_t is None
+                else ("PASS" if float(net_t) > 0.0 else "FAIL")
             )
-        return {"ok": True, "total_labeled": len(rows), "buckets": buckets}
+            score_buckets.append({"source": src, "score_band": band, **stats, "verdict": verdict})
+
+        return {
+            "ok": True,
+            "total_labeled": len(rows),
+            "friction_assumptions": {
+                "taker_rt_bps": taker_rt_bps,
+                "maker_rt_bps": maker_rt_bps,
+            },
+            "buckets": buckets,
+            "score_buckets": score_buckets,
+        }
 
     def _fetch_public_markets(self) -> list[MarketTicker] | None:
         """Fetch real-time public tickers via Binance WebSocket first, with ccxt REST fallback."""
@@ -2941,6 +3176,7 @@ class DashboardState:
                 self._engine.sync_capital_pool(avail_cap)
                 # Drive real-time strategies against live market prices!
                 self._refresh_futures_pro_targets_async()
+                self._refresh_whale_from_micro()
                 self._refresh_whale_flow_async()
                 self._engine.on_market_tick(
                     self._prices,
@@ -2949,6 +3185,7 @@ class DashboardState:
                     futures_pro_targets=dict(self._futures_pro_targets),
                     fusion_targets=dict(self._fusion_targets),
                     whale_signals=dict(self._whale_signals),
+                    micro_closes_1m=self._collect_micro_closes_1m(),
                     exchange=exchange,
                     is_sandbox=self._sandbox,
                 )
@@ -3022,6 +3259,7 @@ class DashboardState:
                     self._changes_24h[sym] = round(chg, 2)
                     self._sparklines[sym].append(round(self._prices[sym], 4))
 
+            self._refresh_whale_from_micro()
             self._engine.on_market_tick(
                 self._prices,
                 self._changes_24h,
@@ -3029,6 +3267,7 @@ class DashboardState:
                 futures_pro_targets=dict(self._futures_pro_targets),
                 fusion_targets=dict(self._fusion_targets),
                 whale_signals=dict(self._whale_signals),
+                micro_closes_1m=self._collect_micro_closes_1m(),
                 exchange=None,
                 is_sandbox=False,
             )

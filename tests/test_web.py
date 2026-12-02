@@ -91,11 +91,13 @@ def test_toggle_and_bulk_aggressive_controls() -> None:
     r_start = client.post("/api/strategies/aggressive/start")
     assert r_start.status_code == 200
     agg_started = [s for s in r_start.json() if s["tier"] == "aggressive"]
-    assert all(s["status"] == "running" for s in agg_started)
+    assert all(s["status"] == "running" for s in agg_started if s["allocation_pct"] > 0)
+    assert all(s["status"] == "paused" for s in agg_started if s["allocation_pct"] <= 0)
 
     r_all_start = client.post("/api/strategies/all/start")
     assert r_all_start.status_code == 200
-    assert all(s["status"] == "running" for s in r_all_start.json())
+    assert all(s["status"] == "running" for s in r_all_start.json() if s["allocation_pct"] > 0)
+    assert all(s["status"] == "paused" for s in r_all_start.json() if s["allocation_pct"] <= 0)
 
     r_all_stop = client.post("/api/strategies/all/stop")
     assert r_all_stop.status_code == 200
@@ -133,7 +135,10 @@ def test_live_engine_tracks_market_surge_and_opens_positions() -> None:
     state = _demo_state()
     base = {sym: 100.0 for sym in DEFAULT_SYMBOLS}
     chgs = {sym: 1.0 for sym in DEFAULT_SYMBOLS}
-    # Enable breakout-sol explicitly for this unit test
+    # Allocate capital and enable breakout-sol explicitly (defaults to 0% monitor-only)
+    state._engine.set_allocation(
+        "breakout-sol", state.current_available_capital(), allocation_pct=10.0
+    )
     state._engine.toggle_strategy("breakout-sol", base)
     for _ in range(8):
         state._engine.on_market_tick(base, chgs)
@@ -1852,6 +1857,34 @@ def test_futures_pro_stop_cooldown_blocks_instant_reentry() -> None:
     engine.on_market_tick(prices, chgs, futures_pro_targets={"BTC/USDT": -0.40})
     assert "BTC/USDT" in pro.pro_legs
     assert pro.pro_legs["BTC/USDT"][0] < 0.0
+
+
+def test_tick_scalpers_default_zero_monitor_only() -> None:
+    state = _demo_state()
+    by_id = {s.id: s for s in state._engine.strategies}
+    for sid in ("ema-cross-btc", "breakout-sol", "breakout-btc"):
+        assert by_id[sid].allocation_pct == 0.0
+        assert by_id[sid].allocated_capital == 0.0
+
+    prices = {sym: 100.0 for sym in DEFAULT_SYMBOLS}
+    chgs = {sym: 2.0 for sym in DEFAULT_SYMBOLS}
+    # Bulk start must skip 0% monitor-only strategies
+    state._engine.set_all_aggressive(True, prices)
+    for sid in ("ema-cross-btc", "breakout-sol", "breakout-btc"):
+        assert by_id[sid].status == "paused"
+        state._engine.toggle_strategy(sid, prices)
+
+    # Even if manually toggled running with 0 capital, they must never open trades
+    for i in range(25):
+        p = dict(prices)
+        p["BTC/USDT"] = 100.0 * (1.005**i)
+        p["SOL/USDT"] = 100.0 * (1.006**i)
+        state._engine.on_market_tick(p, chgs)
+
+    for sid in ("ema-cross-btc", "breakout-sol", "breakout-btc"):
+        assert by_id[sid].pos_side == 0
+        assert by_id[sid].trades_count == 0
+        assert "仅观察" in by_id[sid].signal_summary
 
 
 def test_futures_pro_settles_8h_funding_in_live_engine() -> None:

@@ -331,3 +331,139 @@ def test_rest_poll_ingests_trades_and_closed_klines() -> None:
     health = f.stream_health()
     assert health["restTrades"]["count"] > 0
     assert health["restKlines"]["count"] > 0
+
+
+def test_dynamic_whale_scoring_adapts_to_market_activity() -> None:
+    from quant.realtime.whale_scoring import score_whale_signal
+
+    common = dict(
+        symbol="BTC/USDT",
+        cvd_15m=2_000_000.0,
+        tot_usd_15m=10_000_000.0,
+        tbr=0.62,
+        vol_ratio=2.3,
+        oi_chg_pct=0.35,
+        ret_15m_pct=0.40,
+        c_now=100.0,
+        vwap_3h=99.0,
+        top_ls_delta=0.02,
+        obi=0.15,
+    )
+    quiet = score_whale_signal(
+        **common, med_vol_15m=10_000_000.0, hist_cvd_abs_std=500_000.0, use_dynamic_threshold=True
+    )
+    booming = score_whale_signal(
+        **common,
+        med_vol_15m=120_000_000.0,
+        hist_cvd_abs_std=5_000_000.0,
+        use_dynamic_threshold=True,
+    )
+    assert quiet.confidence >= 85
+    assert quiet.confidence > booming.confidence
+    assert booming.dyn_min_cvd > quiet.dyn_min_cvd
+
+
+def test_whale_radar_driven_by_micro_feed_and_fixed_clock_ema() -> None:
+    st = _demo_state()
+    feed = MicroStructureFeed(["BTC/USDT", "ETH/USDT"], rest_fallback=False)
+    st._micro_feed = feed
+
+    base_ms = (int(time.time() * 1000) // 60_000) * 60_000 - 35 * 60_000
+    for i in range(30):
+        c = 100.0 + i * 0.25
+        qv = 1_000_000.0 if i < 20 else 3_000_000.0
+        tbq = qv * (0.52 if i < 20 else 0.72)
+        feed.ingest_message(
+            {
+                "stream": "btcusdt@kline_1m",
+                "data": {
+                    "e": "kline",
+                    "s": "BTCUSDT",
+                    "k": {
+                        "t": base_ms + i * 60_000,
+                        "o": c - 0.1,
+                        "h": c + 0.15,
+                        "l": c - 0.15,
+                        "c": c,
+                        "v": str(qv / c),
+                        "q": str(qv),
+                        "V": str(tbq / c),
+                        "Q": str(tbq),
+                        "x": True,
+                    },
+                },
+            }
+        )
+    feed.ingest_message(
+        {
+            "stream": "btcusdt@depth20@100ms",
+            "data": {"s": "BTCUSDT", "b": [["107.0", "10.0"]], "a": [["107.1", "2.0"]]},
+        }
+    )
+    st._whale_oi_cache["BTC/USDT"] = (0.35, 0.02, time.monotonic())
+
+    sig = st._build_whale_signal_from_micro("BTC/USDT")
+    assert sig is not None
+    assert "[WS微结构实时 · 动态阈值]" in sig.detail
+    assert sig.tone == "bull"
+    assert sig.trend_dir == 1
+
+    closes_map = st._collect_micro_closes_1m()
+    assert "BTC/USDT" in closes_map
+    assert len(closes_map["BTC/USDT"]) == 30
+
+    prices = {sym: 100.0 for sym in st._prices}
+    chgs = {sym: 0.0 for sym in st._prices}
+    st._engine.on_market_tick(prices, chgs, micro_closes_1m=closes_map)
+    ema_strat = next(s for s in st._engine.strategies if s.id == "ema-cross-btc")
+    assert "[1m时钟轴]" in ema_strat.signal_summary
+
+
+def test_get_calibration_returns_score_buckets_and_net_of_cost_ev() -> None:
+    st = _demo_state()
+    base = int(time.time() * 1000) // 60_000 * 60_000 - 4 * 3600_000
+    rows = [
+        (55.0, 1, -1, -0.0010),
+        (68.0, 1, 1, 0.0012),
+        (78.0, 1, 1, 0.0020),
+        (88.0, 1, 1, 0.0030),
+        (90.0, -1, -1, -0.0020),
+    ]
+    for idx, (sc, direction, lbl, r15) in enumerate(rows):
+        ts = base + idx * 60_000
+        st._db.record_signal(
+            ts_ms=ts,
+            symbol="BTC/USDT",
+            source="whale-radar",
+            direction=direction,
+            score=sc,
+            features={"confidence": sc},
+            atr=1.0,
+            k_atr=1.5,
+            horizon_min=15,
+        )
+        unlabeled = st._db.get_unlabeled_signals(ts + 1, limit=10)
+        sig_id = next(u["id"] for u in unlabeled if u["ts_ms"] == ts)
+        st._db.update_signal_labels(
+            sig_id,
+            {
+                "label": lbl,
+                "label_touched": "up" if lbl > 0 else "down",
+                "label_offset_min": 5,
+                "ret_5m": r15 * 0.5,
+                "ret_15m": r15,
+                "ret_30m": r15 * 1.1,
+                "ret_60m": r15 * 1.2,
+            },
+        )
+
+    cal = st.get_calibration(taker_rt_bps=16.0, maker_rt_bps=6.0)
+    assert cal["ok"] is True
+    assert cal["total_labeled"] == 5
+    by_band = {b["score_band"]: b for b in cal["score_buckets"]}  # type: ignore[index]
+    assert set(by_band.keys()) == {"<60", "60-74", "75-84", "85+"}
+    assert by_band["85+"]["hit_rate"] == 1.0
+    assert by_band["85+"]["positive_ev_taker"] is True
+    assert by_band["85+"]["net_ret_15m_taker"] < by_band["85+"]["avg_dir_ret_15m"]
+    assert by_band["<60"]["positive_ev_taker"] is False
+    assert by_band["85+"]["verdict"] == "INSUFFICIENT_DATA"

@@ -540,8 +540,11 @@ class LiveStrategyEngine:
                 tier="aggressive",
                 symbol="BTC/USDT",
                 status="paused",
-                allocated_capital=300.0,
-                allocation_pct=3.0,
+                allocated_capital=0.0,
+                allocation_pct=0.0,
+                signal_summary=(
+                    "[仅观察·0%资金] BTC 金叉/死叉追踪（未通过扣费实证，默认0%防亏手续费）"
+                ),
             ),
             RuntimeStrategy(
                 id="breakout-sol",
@@ -550,8 +553,11 @@ class LiveStrategyEngine:
                 tier="aggressive",
                 symbol="SOL/USDT",
                 status="paused",
-                allocated_capital=200.0,
-                allocation_pct=2.0,
+                allocated_capital=0.0,
+                allocation_pct=0.0,
+                signal_summary=(
+                    "[仅观察·0%资金] SOL 秒级动量突破（未通过扣费实证，默认0%防亏手续费）"
+                ),
             ),
             RuntimeStrategy(
                 id="breakout-btc",
@@ -560,8 +566,11 @@ class LiveStrategyEngine:
                 tier="aggressive",
                 symbol="BTC/USDT",
                 status="paused",
-                allocated_capital=200.0,
-                allocation_pct=2.0,
+                allocated_capital=0.0,
+                allocation_pct=0.0,
+                signal_summary=(
+                    "[仅观察·0%资金] BTC 极速通道突破（未通过扣费实证，默认0%防亏手续费）"
+                ),
             ),
             RuntimeStrategy(
                 id="grid-eth",
@@ -681,6 +690,8 @@ class LiveStrategyEngine:
                         self._close_funding_carry_locked(s, prices, exchange, can_send)
                     elif s.pos_side != 0 and s.pos_symbol and s.pos_symbol in prices:
                         self._close_position_locked(s, prices[s.pos_symbol], exchange, can_send)
+                if running and s.allocation_pct <= 0.0:
+                    continue
                 s.status = "running" if running else "paused"
                 s.last_updated = _now_hms()
 
@@ -701,6 +712,8 @@ class LiveStrategyEngine:
                         self._close_funding_carry_locked(s, prices, exchange, can_send)
                     elif s.pos_side != 0 and s.pos_symbol and s.pos_symbol in prices:
                         self._close_position_locked(s, prices[s.pos_symbol], exchange, can_send)
+                if running and s.allocation_pct <= 0.0:
+                    continue
                 s.status = "running" if running else "paused"
                 s.last_updated = _now_hms()
 
@@ -1023,6 +1036,7 @@ class LiveStrategyEngine:
         futures_pro_targets: dict[str, float] | None = None,
         fusion_targets: dict[str, float] | None = None,
         whale_signals: dict[str, WhaleSignal] | None = None,
+        micro_closes_1m: dict[str, list[float]] | None = None,
         exchange: ccxt.Exchange | None = None,
         is_sandbox: bool = False,
         funding_bucket: int | None = None,
@@ -1078,7 +1092,12 @@ class LiveStrategyEngine:
                     )
                 elif s.id == "ema-cross-btc":
                     self._eval_ema_cross(
-                        s, "BTC/USDT", prices, exchange, can_send_testnet_order
+                        s,
+                        "BTC/USDT",
+                        prices,
+                        exchange,
+                        can_send_testnet_order,
+                        clock_closes=(micro_closes_1m or {}).get("BTC/USDT"),
                     )
                 elif s.id == "breakout-sol":
                     self._eval_breakout(
@@ -2010,11 +2029,19 @@ class LiveStrategyEngine:
         prices: dict[str, float],
         exchange: ccxt.Exchange | None,
         send_order: bool,
+        clock_closes: list[float] | None = None,
     ) -> None:
-        dq = self._ticks.get(symbol)
-        pts = list(dq) if dq else []
+        use_1m_clock = clock_closes is not None and len(clock_closes) >= 26
+        pts = list(clock_closes) if use_1m_clock else list(self._ticks.get(symbol) or ())
         ind = compute_tech_indicators(pts)
-        s.signal_summary = f"[{ind.signal_label}] {ind.detail}"
+        mon_prefix = "[仅观察·0%资金] " if s.allocated_capital <= 0 else ""
+        clk_prefix = "[1m时钟轴] " if use_1m_clock else ""
+        s.signal_summary = f"{mon_prefix}{clk_prefix}[{ind.signal_label}] {ind.detail}"
+
+        if s.allocated_capital <= 0:
+            if s.pos_side != 0 and s.pos_symbol and s.pos_symbol in prices:
+                self._close_position_locked(s, prices[s.pos_symbol], exchange, send_order)
+            return
 
         if s.status != "running" or len(pts) < 12:
             return
@@ -2163,6 +2190,12 @@ class LiveStrategyEngine:
                 f"现价 ${cur:,.4f} | 通道 [${lo:,.4f}, ${hi:,.4f}] "
                 f"(宽 {chan_width_pct * 100:.2f}%) | 动量 {roc * 100:+.2f}%"
             )
+
+        if s.allocated_capital <= 0:
+            s.signal_summary = f"[仅观察·0%资金] {s.signal_summary}"
+            if s.pos_side != 0 and s.pos_symbol and s.pos_symbol in prices:
+                self._close_position_locked(s, prices[s.pos_symbol], exchange, send_order)
+            return
 
         if s.status != "running":
             return
