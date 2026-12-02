@@ -116,8 +116,14 @@ def _constrained_weight(
     c: FuturesSymbolConstraints,
 ) -> float:
     """Round/reject a target weight as the exchange would: lev cap, lot step, min notional."""
-    if not np.isfinite(price) or price <= 0.0 or equity <= 0.0:
-        return target
+    if (
+        not np.isfinite(price)
+        or price <= 0.0
+        or not np.isfinite(equity)
+        or equity <= 0.0
+        or not np.isfinite(target)
+    ):
+        return 0.0
     w = min(max(target, -c.max_leverage), c.max_leverage)
     if w == 0.0:
         return 0.0
@@ -214,12 +220,27 @@ def run_futures_portfolio_backtest(
     )
     delay_slip = cfg.execution_delay_bps / 10_000.0
 
+    funding_every = max(1, cfg.bars_per_day // 3)  # Bars per 8-hour funding window
+
     # Realized per-symbol funding aligned to bar-open timestamps (settlement instants).
     real_fund = None
     if funding_map:
-        fr = pd.DataFrame({s: funding_map[s] for s in symbols if s in funding_map})
-        if not fr.empty:
-            fr = fr.reindex(idx).ffill(limit=12).reindex(columns=symbols)
+        aligned_cols: dict[str, pd.Series] = {}
+        ffill_lim = max(12, funding_every)
+        for s in symbols:
+            ser = funding_map.get(s)
+            if ser is None or ser.empty:
+                continue
+            ser = ser.sort_index()
+            ser = ser.loc[~ser.index.duplicated(keep="last")]
+            if isinstance(idx, pd.DatetimeIndex) and isinstance(ser.index, pd.DatetimeIndex):
+                aligned_cols[s] = ser.reindex(
+                    idx, method="nearest", tolerance=pd.Timedelta("5min")
+                ).ffill(limit=ffill_lim)
+            else:
+                aligned_cols[s] = ser.reindex(idx).ffill(limit=ffill_lim)
+        if aligned_cols:
+            fr = pd.DataFrame(aligned_cols).reindex(columns=symbols)
             real_fund = fr.fillna(cfg.funding_rate_8h).to_numpy(dtype=float)
 
     stop_long = stop_short = None
@@ -240,13 +261,14 @@ def run_futures_portfolio_backtest(
 
     equities = np.empty(n, dtype=float)
     equities[0] = cfg.initial_capital
-    funding_every = max(1, cfg.bars_per_day // 3)  # Bars per 8-hour funding window
 
     # Prefer the exchange's UTC funding clock (00/08/16) over an index-count cadence,
     # so settlements do not drift when the sample starts mid-day.
     fund_interval_hours = 24.0 * funding_every / cfg.bars_per_day
     if isinstance(idx, pd.DatetimeIndex) and abs(fund_interval_hours - 8.0) < 1e-9:
-        fund_mask = np.asarray(idx.hour % 8 == 0, dtype=bool)
+        fund_mask = np.asarray(
+            (idx.hour % 8 == 0) & (idx.minute == 0) & (idx.second == 0), dtype=bool
+        )
     else:
         fund_mask = (np.arange(n) % funding_every == 0)
 
@@ -313,31 +335,14 @@ def run_futures_portfolio_backtest(
         valid = prev_c > 0
         safe_c = np.where(valid, prev_c, 1.0)
 
-        # 1. Worst-case intrabar adverse excursion for realistic liquidation check
-        long_w = np.maximum(prev_w, 0.0)
-        short_w = np.minimum(prev_w, 0.0)
-        worst_ret = 0.0
-        if np.any(valid):
-            low_ret = np.where(valid, (lows[t] / safe_c) - 1.0, 0.0)
-            high_ret = np.where(valid, (highs[t] / safe_c) - 1.0, 0.0)
-            worst_ret = float(np.sum(long_w * low_ret + short_w * high_ret))
-
-        prev_gross = float(np.sum(np.abs(prev_w)))
-        maint_floor = prev_gross * cfg.maintenance_margin_rate
-        if prev_gross > 0 and (1.0 + worst_ret) <= maint_floor:
-            liquidated = True
-            equities[t] = 0.0
-            continue
-
-        # 2. Close-to-close realized bar return
-        bar_rets = np.where(valid, (closes[t] / safe_c) - 1.0, 0.0)
         eff_slip = base_slip * (1.0 + cfg.vol_slippage_k * (vol_mult[t] - 1.0)) + delay_slip
 
-        # 2a. Intrabar protective-stop touch: exits fill at the stop level with
-        # adverse slippage instead of at the bar close.
-        rets_leg = bar_rets
-        trig = np.zeros(n_sym, dtype=bool)
-        stop_fill_px = np.full(n_sym, np.nan)
+        # 1. Worst-case intrabar adverse excursion for realistic liquidation check
+        # Clamp excursions to active protective stops when triggered.
+        eff_low = lows[t]
+        eff_high = highs[t]
+        hit_l = np.zeros(n_sym, dtype=bool)
+        hit_s = np.zeros(n_sym, dtype=bool)
         if stop_long is not None:
             hit_l = (
                 (prev_w > 0)
@@ -345,26 +350,68 @@ def run_futures_portfolio_backtest(
                 & np.isfinite(stop_long[t])
                 & (lows[t] <= stop_long[t])
             )
+            eff_low = np.where(hit_l, stop_long[t] * (1.0 - eff_slip), lows[t])
+        if stop_short is not None:
             hit_s = (
                 (prev_w < 0)
                 & valid
                 & np.isfinite(stop_short[t])
                 & (highs[t] >= stop_short[t])
             )
-            trig = hit_l | hit_s
-            if trig.any():
-                fills = np.where(
-                    hit_l,
-                    stop_long[t] * (1.0 - eff_slip),
-                    stop_short[t] * (1.0 + eff_slip),
-                )
-                stop_fill_px = fills
-                rets_leg = np.where(trig, fills / safe_c - 1.0, bar_rets)
-                total_stop_exits += int(np.count_nonzero(trig))
-                if cfg.stop_cooldown_bars > 0:
-                    cool_until = np.where(
-                        trig, t + cfg.stop_cooldown_bars, cool_until
+            eff_high = np.where(hit_s, stop_short[t] * (1.0 + eff_slip), highs[t])
+
+        long_w = np.maximum(prev_w, 0.0)
+        short_w = np.minimum(prev_w, 0.0)
+        worst_ret = 0.0
+        if np.any(valid):
+            low_ret = np.where(valid, (eff_low / safe_c) - 1.0, 0.0)
+            high_ret = np.where(valid, (eff_high / safe_c) - 1.0, 0.0)
+            worst_ret = float(np.sum(long_w * low_ret + short_w * high_ret))
+
+        prev_gross = float(np.sum(np.abs(prev_w)))
+        maint_floor = prev_gross * cfg.maintenance_margin_rate
+        if prev_gross > 0 and (1.0 + worst_ret) <= maint_floor:
+            for j in range(n_sym):
+                if tr_active[j]:
+                    sign = 1.0 if tr_entry_w[j] > 0.0 else -1.0
+                    px_out = eff_low[j] if prev_w[j] > 0 else eff_high[j]
+                    if not np.isfinite(px_out) or px_out <= 0.0:
+                        px_out = tr_entry_px[j]
+                    if valid[j]:
+                        tr_contrib[j] += prev_w[j] * ((px_out / safe_c[j]) - 1.0)
+                    trades.append(
+                        FuturesTrade(
+                            symbol=symbols[j],
+                            side="long" if sign > 0.0 else "short",
+                            entry_ts=idx[int(tr_entry_bar[j])],
+                            exit_ts=idx[t],
+                            bars_held=int(t - tr_entry_bar[j]),
+                            entry_weight=float(tr_entry_w[j]),
+                            gross_ret=float(sign * (px_out / tr_entry_px[j] - 1.0)),
+                            net_contrib=float(tr_contrib[j]),
+                            closed=True,
+                        )
                     )
+                    tr_active[j] = False
+            liquidated = True
+            equities[t] = 0.0
+            continue
+
+        # 2. Close-to-close realized bar return
+        bar_rets = np.where(valid, (closes[t] / safe_c) - 1.0, 0.0)
+
+        # 2a. Intrabar protective-stop touch: exits fill at the stop level with
+        # adverse slippage instead of at the bar close.
+        rets_leg = bar_rets
+        trig = hit_l | hit_s
+        stop_fill_px = np.full(n_sym, np.nan)
+        if trig.any():
+            fills = np.where(hit_l, eff_low, eff_high)
+            stop_fill_px = fills
+            rets_leg = np.where(trig, fills / safe_c - 1.0, bar_rets)
+            total_stop_exits += int(np.count_nonzero(trig))
+            if cfg.stop_cooldown_bars > 0:
+                cool_until = np.where(trig, t + cfg.stop_cooldown_bars, cool_until)
 
         port_ret = float(np.sum(prev_w * rets_leg))
 
@@ -405,16 +452,22 @@ def run_futures_portfolio_backtest(
                     np.count_nonzero(in_cool & (np.abs(tgt) > 1e-12))
                 )
                 tgt = np.where(in_cool, 0.0, tgt)
-        # A stop-out pays full exit turnover plus re-entry back to target.
+        # A stop-out pays full exit turnover plus re-entry back to target; its
+        # exit leg already embedded eff_slip in stop_fill_px, so only re-entry pays slip.
         dw = np.where(trig, np.abs(drifted) + np.abs(tgt), np.abs(tgt - drifted))
+        dw_slip = np.where(trig, np.abs(tgt), np.abs(tgt - drifted))
         turnover = float(np.sum(dw))
         fee_ret = turnover * cfg.taker_fee
-        slip_ret = float(np.sum(dw * eff_slip))
+        slip_ret = float(np.sum(dw_slip * eff_slip))
         cost_ret = fee_ret + slip_ret
         total_turnover += turnover
         total_fee_drag += fee_ret
         total_slippage_drag += slip_ret
         total_cost_drag += cost_ret
+
+        eq_next = eq_mid * (1.0 - cost_ret)
+        is_liq_close = eq_next <= 0.0
+        tgt_eff = np.zeros(n_sym, dtype=float) if is_liq_close else tgt
 
         # -- per-leg trade ledger (Monte-Carlo bootstrap audit input) --
         for j in range(n_sym):
@@ -422,15 +475,23 @@ def run_futures_portfolio_backtest(
                 tr_contrib[j] += prev_w[j] * rets_leg[j]
                 if f_row is not None:
                     tr_contrib[j] -= prev_w[j] * f_row[j]
-                if bool(trig[j]) or abs(tgt[j]) <= 1e-12:
-                    exit_turn = abs(drifted[j]) + (abs(tgt[j]) if trig[j] else 0.0)
-                    tr_contrib[j] -= exit_turn * (cfg.taker_fee + eff_slip[j])
+                flipped = (prev_w[j] * tgt_eff[j]) < -1e-12
+                if bool(trig[j]) or abs(tgt_eff[j]) <= 1e-12 or flipped:
+                    if bool(trig[j]):
+                        tr_contrib[j] -= (
+                            abs(drifted[j]) * cfg.taker_fee
+                            + abs(tgt_eff[j]) * (cfg.taker_fee + eff_slip[j])
+                        )
+                    else:
+                        tr_contrib[j] -= abs(drifted[j]) * (cfg.taker_fee + eff_slip[j])
                     sign = 1.0 if tr_entry_w[j] > 0.0 else -1.0
                     px_out = (
                         stop_fill_px[j]
                         if bool(trig[j]) and np.isfinite(stop_fill_px[j])
                         else closes[t][j]
                     )
+                    if not np.isfinite(px_out) or px_out <= 0.0:
+                        px_out = tr_entry_px[j]
                     trades.append(
                         FuturesTrade(
                             symbol=symbols[j],
@@ -445,21 +506,24 @@ def run_futures_portfolio_backtest(
                         )
                     )
                     tr_active[j] = False
-            if (not tr_active[j]) and abs(tgt[j]) > 1e-12 and closes[t][j] > 0.0:
+                else:
+                    tr_contrib[j] -= abs(tgt_eff[j] - drifted[j]) * (
+                        cfg.taker_fee + eff_slip[j]
+                    )
+            if (not tr_active[j]) and abs(tgt_eff[j]) > 1e-12 and closes[t][j] > 0.0:
                 # Re-entry on the stop bar: its cost was already charged to the
-                # exiting trade's ledger (exit_turn included the |tgt| re-entry leg).
+                # exiting trade's ledger above.
                 tr_active[j] = True
                 tr_entry_px[j] = closes[t][j]
                 tr_entry_bar[j] = t
-                tr_entry_w[j] = float(tgt[j])
+                tr_entry_w[j] = float(tgt_eff[j])
                 tr_contrib[j] = (
                     0.0
                     if bool(trig[j])
-                    else -abs(tgt[j]) * (cfg.taker_fee + eff_slip[j])
+                    else -abs(tgt_eff[j]) * (cfg.taker_fee + eff_slip[j])
                 )
 
-        eq_next = eq_mid * (1.0 - cost_ret)
-        if eq_next <= 0.0:
+        if is_liq_close:
             liquidated = True
             equities[t] = 0.0
         else:
@@ -493,9 +557,13 @@ def run_futures_portfolio_backtest(
     equity_curve = pd.Series(equities, index=idx, name="futures_equity")
     weights_capped = pd.DataFrame(w_exec, index=idx, columns=symbols)
 
-    # Resample to daily UTC close equity for true daily return stats
+    # Resample to daily UTC close equity (including Day 0 vs initial_capital)
     daily_eq = equity_curve.resample("1D").last().dropna()
-    daily_rets = daily_eq.pct_change().replace([np.inf, -np.inf], np.nan).dropna()
+    if not daily_eq.empty:
+        prev_eq = daily_eq.shift(1).fillna(cfg.initial_capital)
+        daily_rets = ((daily_eq / prev_eq) - 1.0).replace([np.inf, -np.inf], np.nan).dropna()
+    else:
+        daily_rets = pd.Series(dtype=float)
 
     days = max(1.0, (idx[-1] - idx[0]).total_seconds() / 86400.0)
     final_eq = float(equity_curve.iloc[-1])

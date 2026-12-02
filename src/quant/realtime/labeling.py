@@ -30,7 +30,8 @@ def atr_1m(df: pd.DataFrame, period: int = 14) -> float:
     tr = pd.concat(
         [high - low, (high - prev_close).abs(), (low - prev_close).abs()], axis=1
     ).max(axis=1)
-    return float(tr.iloc[-period:].mean())
+    val = float(tr.iloc[-period:].mean())
+    return val if np.isfinite(val) else 0.0
 
 
 @dataclass(frozen=True)
@@ -61,7 +62,13 @@ def label_triple_barrier(
     the entry bar close, so scanning starts from the NEXT bar). Returns None
     when there is no data at all around the entry timestamp.
     """
-    if atr <= 0.0 or horizon_min <= 0:
+    if (
+        not np.isfinite(atr)
+        or atr <= 0.0
+        or not np.isfinite(k_atr)
+        or k_atr <= 0.0
+        or horizon_min <= 0
+    ):
         return None
     ms = _index_to_ms(df)
     if ms is None or len(ms) == 0:
@@ -78,8 +85,13 @@ def label_triple_barrier(
     up_bar = entry_price + width
     dn_bar = entry_price - width
 
-    end = pos + horizon_min
-    window = df.iloc[pos + 1 : end + 1]
+    # Bound the scan strictly by timestamp (entry_ts_ms, entry_ts_ms + horizon_min*60s]
+    # rather than row count, preventing lookahead across gaps or duplicate bars.
+    horizon_end_ms = entry_ts_ms + horizon_min * 60_000
+    start_i = int(np.searchsorted(ms, entry_ts_ms, side="right"))
+    end_i = int(np.searchsorted(ms, horizon_end_ms, side="right"))
+    window = df.iloc[start_i:end_i]
+    win_ms = ms[start_i:end_i]
 
     def _fwd(minutes: int) -> float | None:
         target = entry_ts_ms + minutes * 60_000
@@ -87,7 +99,7 @@ def label_triple_barrier(
         if i >= len(ms) or ms[i] != target:
             return None
         px = float(df["close"].iloc[i])
-        if px <= 0.0:
+        if not np.isfinite(px) or px <= 0.0:
             return None
         return px / entry_price - 1.0
 
@@ -96,18 +108,21 @@ def label_triple_barrier(
     highs = window["high"].astype(float).to_numpy()
     lows = window["low"].astype(float).to_numpy()
     for j in range(len(highs)):
-        hit_up = highs[j] >= up_bar
-        hit_dn = lows[j] <= dn_bar
+        hit_up = bool(np.isfinite(highs[j]) and highs[j] >= up_bar)
+        hit_dn = bool(np.isfinite(lows[j]) and lows[j] <= dn_bar)
+        offset_min = max(1, int((int(win_ms[j]) - entry_ts_ms) // 60_000))
         if hit_up and hit_dn:
-            return BarrierLabel(0, "both_same_bar", j + 1, width, *rets)
+            return BarrierLabel(0, "both_same_bar", offset_min, width, *rets)
         if hit_up:
-            return BarrierLabel(1, "up", j + 1, width, *rets)
+            return BarrierLabel(1, "up", offset_min, width, *rets)
         if hit_dn:
-            return BarrierLabel(-1, "down", j + 1, width, *rets)
+            return BarrierLabel(-1, "down", offset_min, width, *rets)
 
-    if len(window) < horizon_min:
+    if ms[-1] < horizon_end_ms or len(window) == 0:
         return None  # not enough future data yet -> unlabeled, retry later
     final_close = float(window["close"].iloc[-1])
+    if not np.isfinite(final_close) or final_close <= 0.0:
+        return None
     r = final_close / entry_price - 1.0
     label = 1 if r > 0 else -1 if r < 0 else 0
     return BarrierLabel(label, "vertical", horizon_min, width, *rets)
@@ -116,7 +131,7 @@ def label_triple_barrier(
 def _index_to_ms(df: pd.DataFrame) -> np.ndarray | None:
     idx = df.index
     if isinstance(idx, pd.DatetimeIndex):
-        return (idx.asi8 // 1_000_000).to_numpy()
+        return np.asarray(idx.as_unit("ms").asi8, dtype=np.int64)
     if isinstance(idx, pd.Index) and pd.api.types.is_integer_dtype(idx):
         return idx.to_numpy(dtype=np.int64)
     return None

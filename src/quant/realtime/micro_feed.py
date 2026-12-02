@@ -66,13 +66,15 @@ class MicroSnapshot:
 @dataclass
 class _SymState:
     symbol: str
-    # aggTrade: (mono_ts, buy_usd, sell_usd)
+    # aggTrade: (mono_ts, buy_usd, sell_usd) and parallel optional event ts_ms
     trades: deque = field(default_factory=lambda: deque(maxlen=20_000))
+    trade_ts_ms: deque = field(default_factory=lambda: deque(maxlen=20_000))
     trade_usd_samples: deque = field(
         default_factory=lambda: deque(maxlen=_BIG_TRADE_LOOKBACK)
     )
-    # depth: (mono_ts, ofi_cumulative)
+    # depth: (mono_ts, ofi_cumulative) and parallel optional event ts_ms
     ofi_points: deque = field(default_factory=lambda: deque(maxlen=4_000))
+    ofi_ts_ms: deque = field(default_factory=lambda: deque(maxlen=4_000))
     ofi_cum: float = 0.0
     prev_bid: tuple[float, float] | None = None  # (price, size)
     prev_ask: tuple[float, float] | None = None
@@ -83,16 +85,32 @@ class _SymState:
     best_ask: float = 0.0
     best_bid_sz: float = 0.0
     best_ask_sz: float = 0.0
-    # forceOrder: (mono_ts, side, usd)
+    # forceOrder: (mono_ts, side, usd) and parallel optional event ts_ms
     liqs: deque = field(default_factory=lambda: deque(maxlen=2_000))
+    liq_ts_ms: deque = field(default_factory=lambda: deque(maxlen=2_000))
     # kline_1m
     cur_bar: dict | None = None
     closed: deque = field(default_factory=lambda: deque(maxlen=240))
     last_price: float = 0.0
     last_mono: float = 0.0
+    last_trade_mono: float = 0.0
+    last_book_mono: float = 0.0
+    last_depth_mono: float = 0.0
+    last_liq_mono: float = 0.0
+    last_kline_mono: float = 0.0
     # Dedup for the WS+REST mixed mode (aggTrade ids / closed-bar timestamps).
     seen_trade_ids: set = field(default_factory=set)
     seen_trade_order: deque = field(default_factory=lambda: deque(maxlen=6_000))
+
+
+def _opt_ts_ms(val: object) -> int | None:
+    if val is None:
+        return None
+    try:
+        ts = int(val)
+    except (TypeError, ValueError):
+        return None
+    return ts if ts > 0 else None
 
 
 def _ema(values: list[float], span: int) -> float:
@@ -156,6 +174,7 @@ class MicroStructureFeed:
 
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._wd_thread: threading.Thread | None = None
 
     # ------------------------------------------------------------------ public
 
@@ -216,7 +235,7 @@ class MicroStructureFeed:
             for sym, st in self._states.items():
                 if st.last_mono <= 0.0 or (now - st.last_mono) > max_age_sec:
                     continue
-                out[sym] = self._snapshot_locked(st, now)
+                out[sym] = self._snapshot_locked(st, now, max_age_sec)
         return out
 
     def last_closed_bar(self, symbol: str) -> dict | None:
@@ -298,8 +317,11 @@ class MicroStructureFeed:
         usd = price * qty
         is_buy = not bool(data.get("m", False))  # m=True -> maker buy -> taker sell
         tid = data.get("a")
-        now = time.monotonic()
+        ev_ms = _opt_ts_ms(data.get("T") or data.get("E"))
+        buy_v = usd if is_buy else 0.0
+        sell_v = 0.0 if is_buy else usd
         with self._lock:
+            now = time.monotonic()
             if tid is not None:
                 tid = int(tid)
                 if tid in st.seen_trade_ids:
@@ -309,9 +331,30 @@ class MicroStructureFeed:
                 if len(st.seen_trade_order) >= 6_000:
                     oldest = st.seen_trade_order.popleft()
                     st.seen_trade_ids.discard(oldest)
-            st.trades.append((now, usd if is_buy else 0.0, 0.0 if is_buy else usd))
+            trade_mono = now
+            if ev_ms is not None:
+                wall_ms = int(time.time() * 1000)
+                trade_mono = now - max(0.0, (wall_ms - ev_ms) / 1000.0)
+            if not st.trades or trade_mono >= st.trades[-1][0]:
+                st.trades.append((trade_mono, buy_v, sell_v))
+                st.trade_ts_ms.append(ev_ms)
+            elif len(st.trades) < (st.trades.maxlen or 20_000) or trade_mono >= st.trades[0][0]:
+                tmp_t: list[tuple[float, float, float]] = []
+                tmp_m: list[int | None] = []
+                while st.trades and st.trades[-1][0] > trade_mono and len(tmp_t) < 2_000:
+                    tmp_t.append(st.trades.pop())
+                    if len(st.trade_ts_ms) > len(st.trades):
+                        tmp_m.append(st.trade_ts_ms.pop())
+                    else:
+                        tmp_m.append(None)
+                st.trades.append((trade_mono, buy_v, sell_v))
+                st.trade_ts_ms.append(ev_ms)
+                while tmp_t:
+                    st.trades.append(tmp_t.pop())
+                    st.trade_ts_ms.append(tmp_m.pop())
             st.trade_usd_samples.append(usd)
             st.last_price = price
+            st.last_trade_mono = max(st.last_trade_mono, trade_mono)
             st.last_mono = now
             self._touch(now)
         return True
@@ -329,11 +372,12 @@ class MicroStructureFeed:
             return False
         if bid <= 0.0 or ask <= 0.0 or ask < bid:
             return False
-        now = time.monotonic()
         with self._lock:
+            now = time.monotonic()
             st.best_bid, st.best_ask = bid, ask
             st.best_bid_sz, st.best_ask_sz = bid_sz, ask_sz
             st.last_price = (bid + ask) / 2.0
+            st.last_book_mono = now
             st.last_mono = now
             self._touch(now)
         return True
@@ -355,8 +399,9 @@ class MicroStructureFeed:
             ask_usd = sum(float(p) * float(q) for p, q in asks[:20])
         except (TypeError, ValueError, IndexError):
             return False
-        now = time.monotonic()
+        ev_ms = _opt_ts_ms(data.get("T") or data.get("E"))
         with self._lock:
+            now = time.monotonic()
             # L1 OFI (Cont et al.): size deltas attributed by price movement.
             d = 0.0
             if st.prev_bid is not None:
@@ -378,10 +423,12 @@ class MicroStructureFeed:
             st.prev_bid, st.prev_ask = (bid_p, bid_sz), (ask_p, ask_sz)
             st.ofi_cum += d
             st.ofi_points.append((now, st.ofi_cum))
+            st.ofi_ts_ms.append(ev_ms)
             tot = bid_usd + ask_usd
             st.depth_imb = (bid_usd - ask_usd) / tot if tot > 0 else 0.0
             l1 = bid_sz + ask_sz
             st.queue_imb = bid_sz / l1 if l1 > 0 else 0.5
+            st.last_depth_mono = now
             st.last_mono = now
             self._touch(now)
         return True
@@ -399,9 +446,12 @@ class MicroStructureFeed:
         if price <= 0.0 or qty <= 0.0:
             return False
         side = str(order.get("S") or "").upper()
-        now = time.monotonic()
+        ev_ms = _opt_ts_ms(order.get("T") or data.get("E"))
         with self._lock:
+            now = time.monotonic()
             st.liqs.append((now, side, price * qty))
+            st.liq_ts_ms.append(ev_ms)
+            st.last_liq_mono = now
             st.last_mono = now
             self._touch(now)
         return True
@@ -427,22 +477,38 @@ class MicroStructureFeed:
         if bar["ts_ms"] <= 0 or bar["close"] <= 0.0:
             return False
         closed_bar: dict | None = None
-        now = time.monotonic()
         with self._lock:
+            now = time.monotonic()
             if bool(k.get("x")):
                 # Skip duplicate closed bars (the same bar can arrive via both the
                 # WS kline stream and the REST fallback poller).
-                if st.closed and int(st.closed[-1]["ts_ms"]) >= bar["ts_ms"]:
+                ts_val = bar["ts_ms"]
+                if any(int(b["ts_ms"]) == ts_val for b in st.closed):
                     st.last_price = bar["close"]
+                    st.last_kline_mono = now
                     st.last_mono = now
                     self._touch(now)
                     return True
-                self._enrich_bar_locked(st, bar)
-                st.closed.append(bar)
-                closed_bar = dict(bar)
+                if not st.closed or ts_val > int(st.closed[-1]["ts_ms"]):
+                    self._enrich_bar_locked(st, bar, now)
+                    st.closed.append(bar)
+                    closed_bar = dict(bar)
+                elif (
+                    len(st.closed) < (st.closed.maxlen or 240)
+                    or ts_val > int(st.closed[0]["ts_ms"])
+                ):
+                    # Backfilled bar missed during an outage: insert chronologically.
+                    self._enrich_bar_locked(st, bar, now)
+                    items = list(st.closed)
+                    items.append(bar)
+                    items.sort(key=lambda b: int(b["ts_ms"]))
+                    st.closed.clear()
+                    st.closed.extend(items[-(st.closed.maxlen or 240) :])
+                    closed_bar = dict(bar)
             else:
                 st.cur_bar = bar
             st.last_price = bar["close"]
+            st.last_kline_mono = now
             st.last_mono = now
             self._touch(now)
         if closed_bar is not None and self._on_bar_close is not None:
@@ -452,44 +518,72 @@ class MicroStructureFeed:
                 pass
         return True
 
-    def _enrich_bar_locked(self, st: _SymState, bar: dict) -> None:
+    def _enrich_bar_locked(self, st: _SymState, bar: dict, now_mono: float) -> None:
         """Attach the minute's CVD/OFI/liquidation aggregates to a closing bar."""
-        end_ms = bar["ts_ms"] + 60_000
-        start_ms = bar["ts_ms"]
-        end_mono = time.monotonic()
+        start_ms = int(bar["ts_ms"])
+        end_ms = start_ms + 60_000
+        wall_now_ms = int(time.time() * 1000)
+
+        def _eff_ms(t_mono: float, explicit_ms: int | None) -> int:
+            if explicit_ms is not None:
+                return explicit_ms
+            return wall_now_ms - int(round((now_mono - t_mono) * 1000.0))
+
         buy = sell = big_buy = big_sell = 0.0
         thresh = self._big_trade_threshold_locked(st)
-        # Iterate newest-first: stop at the first trade older than the window.
-        # (Forward iteration with `break` zeroed the whole bar whenever any old
-        # trade sat at the head of the deque.)
-        for t_mono, b, s in reversed(st.trades):
-            age = end_mono - t_mono
-            if age < 0.0:
+        has_trade_ts = len(st.trade_ts_ms) == len(st.trades)
+        for idx in range(len(st.trades) - 1, -1, -1):
+            t_mono, b, s = st.trades[idx]
+            ev = st.trade_ts_ms[idx] if has_trade_ts else None
+            ev_ms = _eff_ms(t_mono, ev)
+            if ev_ms >= end_ms:
                 continue  # belongs to a later bar
-            if age > 60.0:
-                break
+            if ev_ms < start_ms:
+                if ev is None or ev_ms < start_ms - 5_000:
+                    break
+                continue
             buy += b
             sell += s
             usd = b + s
             if usd >= thresh > 0.0:
                 big_buy += b
                 big_sell += s
-        ofi_start = None
-        for t_mono, cum in st.ofi_points:
-            if end_mono - t_mono <= 60.0:
-                ofi_start = cum
-                break
+
+        has_ofi_ts = len(st.ofi_ts_ms) == len(st.ofi_points)
+        ofi_before: float | None = None
+        ofi_first_in: float | None = None
+        ofi_last_in: float | None = None
+        for idx, (t_mono, cum) in enumerate(st.ofi_points):
+            ev = st.ofi_ts_ms[idx] if has_ofi_ts else None
+            ev_ms = _eff_ms(t_mono, ev)
+            if ev_ms < start_ms:
+                ofi_before = cum
+            elif ev_ms < end_ms:
+                if ofi_first_in is None:
+                    ofi_first_in = cum
+                ofi_last_in = cum
+        ofi_start = ofi_before if ofi_before is not None else ofi_first_in
+        ofi_val = (
+            ofi_last_in - ofi_start
+            if (ofi_start is not None and ofi_last_in is not None)
+            else 0.0
+        )
+
+        has_liq_ts = len(st.liq_ts_ms) == len(st.liqs)
         liq_buy = liq_sell = 0.0
-        for t_mono, side, usd in st.liqs:
-            if end_mono - t_mono <= 60.0:
+        for idx, (t_mono, side, usd) in enumerate(st.liqs):
+            ev = st.liq_ts_ms[idx] if has_liq_ts else None
+            ev_ms = _eff_ms(t_mono, ev)
+            if start_ms <= ev_ms < end_ms:
                 if side == "BUY":
                     liq_buy += usd
                 else:
                     liq_sell += usd
+
         bar["cvd_usd"] = round(buy - sell, 2)
         bar["big_buy_usd"] = round(big_buy, 2)
         bar["big_sell_usd"] = round(big_sell, 2)
-        bar["ofi"] = round(st.ofi_cum - (ofi_start or st.ofi_cum), 4)
+        bar["ofi"] = round(ofi_val, 4)
         bar["liq_buy_usd"] = round(liq_buy, 2)
         bar["liq_sell_usd"] = round(liq_sell, 2)
         bar["start_ms"] = start_ms
@@ -502,7 +596,9 @@ class MicroStructureFeed:
         idx = int(len(samples) * 0.90)
         return samples[min(idx, len(samples) - 1)]
 
-    def _snapshot_locked(self, st: _SymState, now: float) -> MicroSnapshot:
+    def _snapshot_locked(
+        self, st: _SymState, now: float, max_age_sec: float = 10.0
+    ) -> MicroSnapshot:
         def _cvd(window: float) -> tuple[float, float, float, int]:
             buy = sell = 0.0
             n = 0
@@ -526,11 +622,15 @@ class MicroStructureFeed:
                 if b + s >= thresh:
                     big_net += b - s
 
+        depth_fresh = (
+            st.last_depth_mono > 0.0 and (now - st.last_depth_mono) <= max_age_sec
+        )
         ofi60 = 0.0
-        for t_mono, cum in st.ofi_points:
-            if now - t_mono <= _OFI_WINDOW:
-                ofi60 = st.ofi_cum - cum
-                break
+        if depth_fresh:
+            for t_mono, cum in st.ofi_points:
+                if now - t_mono <= _OFI_WINDOW:
+                    ofi60 = st.ofi_cum - cum
+                    break
 
         liq_buy = liq_sell = 0.0
         for t_mono, side, usd in st.liqs:
@@ -542,7 +642,10 @@ class MicroStructureFeed:
 
         spread_bps = 0.0
         micro_dev = 0.0
-        if st.best_bid > 0.0 and st.best_ask >= st.best_bid:
+        book_fresh = (
+            st.last_book_mono > 0.0 and (now - st.last_book_mono) <= max_age_sec
+        )
+        if book_fresh and st.best_bid > 0.0 and st.best_ask >= st.best_bid:
             mid = (st.best_bid + st.best_ask) / 2.0
             spread_bps = (st.best_ask - st.best_bid) / mid * 10_000.0
             w = st.best_bid_sz + st.best_ask_sz
@@ -571,8 +674,8 @@ class MicroStructureFeed:
             big_net_usd_60s=round(big_net, 2),
             trade_count_60s=n60,
             ofi_60s=round(ofi60, 4),
-            depth_imbalance=round(st.depth_imb, 4),
-            queue_imbalance=round(st.queue_imb, 4),
+            depth_imbalance=round(st.depth_imb, 4) if depth_fresh else 0.0,
+            queue_imbalance=round(st.queue_imb, 4) if depth_fresh else 0.0,
             liq_buy_usd_300s=round(liq_buy, 2),
             liq_sell_usd_300s=round(liq_sell, 2),
             ema_fast_1m=round(ema_f, 4),
@@ -590,36 +693,49 @@ class MicroStructureFeed:
     def start(self) -> None:
         if not self._symbols or self.is_running():
             return
-        self._stop_event.clear()
+        stop_ev = threading.Event()
+        self._stop_event = stop_ev
         t = threading.Thread(
-            target=self._thread_main, name="quant-micro-feed", daemon=True
+            target=self._thread_main,
+            args=(stop_ev,),
+            name="quant-micro-feed",
+            daemon=True,
         )
         self._thread = t
         t.start()
         if self._rest_fallback:
             wd = threading.Thread(
-                target=self._rest_watchdog, name="quant-micro-rest-wd", daemon=True
+                target=self._rest_watchdog,
+                args=(stop_ev,),
+                name="quant-micro-rest-wd",
+                daemon=True,
             )
+            self._wd_thread = wd
             wd.start()
 
     def stop(self) -> None:
         self._stop_event.set()
         self._rest_stop.set()
         t = self._thread
+        wd = self._wd_thread
+        rt = self._rest_thread
         if t is not None and t.is_alive():
             t.join(timeout=3.0)
-        self._thread = None
-        rt = self._rest_thread
+        if wd is not None and wd.is_alive():
+            wd.join(timeout=3.0)
         if rt is not None and rt.is_alive():
             rt.join(timeout=3.0)
+        self._thread = None
+        self._wd_thread = None
         self._rest_thread = None
-        self._rest_started = False
         with self._lock:
+            self._rest_started = False
             self._connected = False
 
     @property
     def rest_active(self) -> bool:
-        return self._rest_started
+        with self._lock:
+            return self._rest_started
 
     # -------------------------------------------------------- REST fallback
     #
@@ -639,60 +755,84 @@ class MicroStructureFeed:
             params["proxies"] = {"http": self._proxy, "https": self._proxy}
         return ccxt.binance(params)
 
-    def _rest_watchdog(self) -> None:
+    def _rest_watchdog(self, stop_ev: threading.Event | None = None) -> None:
+        ev = stop_ev or self._stop_event
         # Give the WS streams a grace period before concluding they are starved.
-        if self._stop_event.wait(60.0):
+        if ev.wait(60.0):
             return
-        while not self._stop_event.is_set():
+        while not ev.is_set():
             try:
-                if not self._rest_started and self.is_connected():
+                with self._lock:
+                    already = self._rest_started
+                if not already:
+                    connected = self.is_connected()
                     stats = self.stream_health()
                     agg = stats.get("aggTrade")
                     kline = stats.get("kline")
                     starved = (
-                        agg is None
+                        (not connected)
+                        or agg is None
                         or agg["age_sec"] > 60.0
                         or kline is None
                         or kline["age_sec"] > 60.0
                     )
                     if starved:
-                        self._start_rest_polling()
+                        self._start_rest_polling(ev)
             except Exception:  # noqa: BLE001
                 pass
-            if self._stop_event.wait(30.0):
+            if ev.wait(30.0):
                 break
 
-    def _start_rest_polling(self) -> None:
-        if self._rest_started:
-            return
-        self._rest_started = True
-        self._rest_stop.clear()
-        t = threading.Thread(
-            target=self._rest_main, name="quant-micro-rest", daemon=True
-        )
-        self._rest_thread = t
+    def _start_rest_polling(self, stop_ev: threading.Event | None = None) -> None:
+        ev = stop_ev or self._stop_event
+        with self._lock:
+            if self._rest_started or ev.is_set():
+                return
+            self._rest_started = True
+            rest_stop = threading.Event()
+            self._rest_stop = rest_stop
+            t = threading.Thread(
+                target=self._rest_main,
+                args=(ev, rest_stop),
+                name="quant-micro-rest",
+                daemon=True,
+            )
+            self._rest_thread = t
         t.start()
 
-    def _rest_main(self) -> None:
+    def _rest_main(
+        self,
+        stop_ev: threading.Event | None = None,
+        rest_stop: threading.Event | None = None,
+    ) -> None:
+        ev = stop_ev or self._stop_event
+        r_ev = rest_stop or self._rest_stop
         try:
             ex = self._rest_exchange or self._make_rest_exchange()
         except Exception:  # noqa: BLE001
-            self._rest_started = False
+            with self._lock:
+                if self._rest_stop is r_ev:
+                    self._rest_started = False
             return
-        while not self._rest_stop.is_set() and not self._stop_event.is_set():
-            try:
-                for sym in self._symbols:
-                    market = sym.replace("/", "").upper()
-                    self._poll_rest_trades(ex, sym, market)
-                now = time.monotonic()
-                if now - self._rest_last_kline_poll >= 15.0:
-                    self._rest_last_kline_poll = now
+        try:
+            while not r_ev.is_set() and not ev.is_set():
+                try:
                     for sym in self._symbols:
                         market = sym.replace("/", "").upper()
-                        self._poll_rest_klines(ex, sym, market)
-            except Exception:  # noqa: BLE001
-                pass
-            self._rest_stop.wait(2.0)
+                        self._poll_rest_trades(ex, sym, market)
+                    now = time.monotonic()
+                    if now - self._rest_last_kline_poll >= 15.0:
+                        self._rest_last_kline_poll = now
+                        for sym in self._symbols:
+                            market = sym.replace("/", "").upper()
+                            self._poll_rest_klines(ex, sym, market)
+                except Exception:  # noqa: BLE001
+                    pass
+                r_ev.wait(2.0)
+        finally:
+            with self._lock:
+                if self._rest_stop is r_ev:
+                    self._rest_started = False
 
     def _poll_rest_trades(self, ex: object, sym: str, market: str) -> None:
         rows = ex.fapiPublicGetAggTrades({"symbol": market, "limit": 100}) or []
@@ -706,25 +846,53 @@ class MicroStructureFeed:
             if tid <= last:
                 continue
             self._note_stream("restTrades")
-            self._on_agg_trade(
-                {"s": market, "p": r.get("p"), "q": r.get("q"), "m": r.get("m"), "a": tid}
-            )
+            payload: dict[str, object] = {
+                "s": market,
+                "p": r.get("p"),
+                "q": r.get("q"),
+                "m": r.get("m"),
+                "a": tid,
+            }
+            if r.get("T") is not None:
+                payload["T"] = r.get("T")
+            self._on_agg_trade(payload)
             new_max = max(new_max, tid)
         self._rest_last_trade_id[sym] = new_max
 
     def _poll_rest_klines(self, ex: object, sym: str, market: str) -> None:
         rows = ex.fapiPublicGetKlines(
-            {"symbol": market, "interval": "1m", "limit": 3}
+            {"symbol": market, "interval": "1m", "limit": 60}
         ) or []
-        cur_min = int(time.time() * 1000) // 60_000 * 60_000
-        last_ts = self._rest_last_bar_ts.get(sym, 0)
+        parsed: list[tuple[int, int, list]] = []
         for r in rows:
             try:
                 ts = int(r[0])
+                close_time = int(r[6]) if len(r) > 6 and r[6] is not None else 0
             except (TypeError, ValueError, IndexError):
                 continue
-            if ts >= cur_min or ts <= last_ts:
-                continue  # still forming, or already ingested
+            if ts > 0:
+                parsed.append((ts, close_time, r))
+        if not parsed:
+            return
+        parsed.sort(key=lambda item: item[0])
+        latest_open_ts = parsed[-1][0]
+        now_ms = int(time.time() * 1000)
+        cur_min = now_ms // 60_000 * 60_000
+        last_ts = self._rest_last_bar_ts.get(sym, 0)
+        for ts, close_time, r in parsed:
+            # Exchange-clock closure check: if multiple bars were returned, the
+            # latest open bar is the currently forming bar on Binance; for single-
+            # row responses fall back to Binance's close_time (or local minute).
+            if len(parsed) > 1:
+                if ts >= latest_open_ts:
+                    continue
+            elif close_time > 0:
+                if now_ms <= close_time:
+                    continue
+            elif ts >= cur_min:
+                continue
+            if ts <= last_ts:
+                continue  # already ingested via REST
             k = {
                 "s": market,
                 "t": ts,
@@ -740,29 +908,34 @@ class MicroStructureFeed:
             }
             self._note_stream("restKlines")
             self._on_kline({"s": market}, k)
-            last_ts = ts
+            last_ts = max(last_ts, ts)
         self._rest_last_bar_ts[sym] = last_ts
 
-    def _thread_main(self) -> None:
+    def _thread_main(self, stop_ev: threading.Event | None = None) -> None:
+        ev = stop_ev or self._stop_event
         try:
-            asyncio.run(self._run_loop())
+            asyncio.run(self._run_loop(ev))
         except Exception:  # noqa: BLE001
             with self._lock:
                 self._connected = False
 
-    async def _run_loop(self) -> None:
+    async def _run_loop(self, stop_ev: threading.Event | None = None) -> None:
+        ev = stop_ev or self._stop_event
         backoff = 1.0
         timeout = aiohttp.ClientTimeout(total=15.0)
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            while not self._stop_event.is_set():
+            while not ev.is_set():
                 try:
                     async with session.ws_connect(
                         self._url, proxy=self._proxy, heartbeat=20.0
                     ) as ws:
                         with self._lock:
                             self._connected = True
+                            for st in self._states.values():
+                                st.prev_bid = None
+                                st.prev_ask = None
                         backoff = 1.0
-                        while not self._stop_event.is_set():
+                        while not ev.is_set():
                             try:
                                 msg = await ws.receive(timeout=1.0)
                             except TimeoutError:
@@ -785,10 +958,13 @@ class MicroStructureFeed:
                 finally:
                     with self._lock:
                         self._connected = False
-                if self._stop_event.is_set():
+                        for st in self._states.values():
+                            st.prev_bid = None
+                            st.prev_ask = None
+                if ev.is_set():
                     break
                 end_t = time.monotonic() + backoff
-                while not self._stop_event.is_set() and time.monotonic() < end_t:
+                while not ev.is_set() and time.monotonic() < end_t:
                     await asyncio.sleep(0.2)
                 backoff = min(30.0, backoff * 2.0)
 

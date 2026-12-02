@@ -121,12 +121,16 @@ def audit_signal_ledger(db_path: Path, taker_rt_bps: float, maker_rt_bps: float)
         r15s = [
             float(r["ret_15m"]) * int(r["direction"])
             for r in items
-            if r.get("ret_15m") is not None
+            if r.get("ret_15m") is not None and np.isfinite(float(r["ret_15m"]))
         ]
         g15 = float(np.mean(r15s)) if r15s else 0.0
         nt = g15 - taker_rt
         nm = g15 - maker_rt
-        verdict = "INSUFFICIENT(<30)" if n < 30 else ("PASS" if nt > 0.0 else "FAIL")
+        verdict = (
+            "INSUFFICIENT(<30)"
+            if len(r15s) < 30
+            else ("PASS" if nt > 0.0 else "FAIL")
+        )
         print(
             f"  {src:<16} | {band:<8} | {n:5d} | {hits / n:6.1%} | "
             f"{g15:+7.3%} | {nt:+7.3%} | {nm:+7.3%} | {verdict:<17}"
@@ -155,6 +159,20 @@ def _load_historical_bars() -> tuple[dict[str, pd.DataFrame], str]:
     return m15, "15m"
 
 
+def _non_overlapping_count(sub_df: pd.DataFrame, min_step: int) -> int:
+    """Count non-overlapping directional signals spaced by at least `min_step` bars."""
+    if "coin" not in sub_df.columns or "t" not in sub_df.columns:
+        return len(sub_df)
+    cnt = 0
+    for _, grp in sub_df.groupby("coin"):
+        last_idx = -min_step - 1
+        for bar_t in sorted(int(v) for v in grp["t"]):
+            if bar_t - last_idx >= min_step:
+                cnt += 1
+                last_idx = bar_t
+    return cnt
+
+
 def _evaluate_historical_mode(
     bars_map: dict[str, pd.DataFrame],
     timeframe: str,
@@ -180,7 +198,8 @@ def _evaluate_historical_mode(
     records: list[dict] = []
     trade_returns_85: list[float] = []
     has_exact_tbr = False
-    has_exact_oi = False
+    oi_valid_bars = 0
+    oi_total_bars = 0
 
     for coin, df in bars_map.items():
         sym = f"{coin}/USDT"
@@ -204,8 +223,6 @@ def _evaluate_historical_mode(
 
         sum_oi = df["sum_oi"].to_numpy(dtype=float) if "sum_oi" in df.columns else None
         top_ls = df["top_ls"].to_numpy(dtype=float) if "top_ls" in df.columns else None
-        if sum_oi is not None:
-            has_exact_oi = True
 
         n = len(df)
         rolling_15m_vols: list[float] = []
@@ -223,11 +240,24 @@ def _evaluate_historical_mode(
             w_start = t - step_15m + 1
             tot_usd = float(np.sum(qvol[w_start : t + 1]))
             buy_usd = float(np.sum(tbr_quote[w_start : t + 1]))
+            c_now = cl[t]
+            c_prev = cl[t - step_15m]
+            if (
+                not np.isfinite(tot_usd)
+                or not np.isfinite(buy_usd)
+                or tot_usd < 0.0
+                or not np.isfinite(c_now)
+                or c_now <= 0.0
+                or not np.isfinite(c_prev)
+                or c_prev <= 0.0
+            ):
+                prev_tone, prev_conf, streak = "neutral", 0, 0
+                continue
             tbr = buy_usd / tot_usd if tot_usd > 0 else 0.5
             cvd_15m = 2.0 * buy_usd - tot_usd
             rolling_15m_vols.append(tot_usd)
             rolling_15m_cvds.append(abs(cvd_15m))
-            if len(rolling_15m_vols) > 36:
+            if len(rolling_15m_vols) > win_3h:
                 rolling_15m_vols.pop(0)
                 rolling_15m_cvds.pop(0)
 
@@ -237,29 +267,29 @@ def _evaluate_historical_mode(
             vol_ratio = tot_usd / med_vol if med_vol > 0 else 1.0
             cvd_std = float(np.std(rolling_15m_cvds[:-1])) if len(rolling_15m_cvds) > 4 else 0.0
 
-            c_now = cl[t]
-            c_prev = cl[t - step_15m]
-            ret_15m_pct = ((c_now / c_prev) - 1.0) * 100.0 if c_prev > 0 else 0.0
-            vwap_denom = max(1e-12, float(np.sum(vol[t - win_3h + 1 : t + 1])))
-            vwap_3h = float(np.sum(qvol[t - win_3h + 1 : t + 1])) / vwap_denom
+            ret_15m_pct = ((c_now / c_prev) - 1.0) * 100.0
+            vwap_vol_slice = vol[t - win_3h + 1 : t + 1]
+            vwap_qvol_slice = qvol[t - win_3h + 1 : t + 1]
+            vwap_denom = max(1e-12, float(np.nansum(vwap_vol_slice)))
+            vwap_3h = float(np.nansum(vwap_qvol_slice)) / vwap_denom
 
-            prev_oi_idx = max(0, t - 5)
+            prev_oi_idx = max(0, t - step_15m)
+            oi_total_bars += 1
             if (
                 sum_oi is not None
-                and not np.isnan(sum_oi[t])
-                and not np.isnan(sum_oi[prev_oi_idx])
+                and np.isfinite(sum_oi[t])
+                and np.isfinite(sum_oi[prev_oi_idx])
                 and sum_oi[prev_oi_idx] > 0
             ):
                 oi_chg = ((sum_oi[t] / sum_oi[prev_oi_idx]) - 1.0) * 100.0
+                oi_valid_bars += 1
             else:
-                # Without historical OI, don't auto-cap via missing OI: assume neutral +0.15%
-                # when vol_ratio >= 1.5 so we isolate price/volume/CVD signal quality.
-                oi_chg = 0.15 if vol_ratio >= 1.5 else 0.0
+                oi_chg = 0.0
 
             if (
                 top_ls is not None
-                and not np.isnan(top_ls[t])
-                and not np.isnan(top_ls[prev_oi_idx])
+                and np.isfinite(top_ls[t])
+                and np.isfinite(top_ls[prev_oi_idx])
             ):
                 ls_delta = float(top_ls[t] - top_ls[prev_oi_idx])
             else:
@@ -276,7 +306,7 @@ def _evaluate_historical_mode(
                 c_now=c_now,
                 vwap_3h=vwap_3h,
                 top_ls_delta=ls_delta,
-                obi=0.12 if cvd_15m > 0 else -0.12,
+                obi=0.0,
                 med_vol_15m=med_vol,
                 hist_cvd_abs_std=cvd_std,
                 use_dynamic_threshold=use_dynamic_threshold,
@@ -291,6 +321,8 @@ def _evaluate_historical_mode(
             if d != 0:
                 records.append(
                     {
+                        "coin": coin,
+                        "t": t,
                         "band": score_band(res.confidence),
                         "dir_ret_15m": d * ((cl[t + step_15m] / c_now) - 1.0),
                         "dir_ret_30m": d * ((cl[t + step_30m] / c_now) - 1.0),
@@ -298,14 +330,13 @@ def _evaluate_historical_mode(
                     }
                 )
 
-            # Simulated 2-bar confirmed >=85 trade execution
+            # Simulated 2-bar confirmed >=85 trade execution (evaluate against prior-bar peak)
             if pos == 0 and (t - last_t) >= 1 and res.confidence >= 85 and streak >= 2 and d != 0:
                 pos = d
                 ep = c_now * (1.0 + slip if d > 0 else 1.0 - slip)
                 peak = ep
                 entry_t = t
             elif pos == 1:
-                peak = max(peak, hi[t])
                 if lo[t] <= ep * 0.988:
                     ex = ep * 0.988 * (1.0 - slip)
                     trade_returns_85.append((ex / ep - 1.0) - 2.0 * fee)
@@ -318,8 +349,9 @@ def _evaluate_historical_mode(
                     ex = c_now * (1.0 - slip)
                     trade_returns_85.append((ex / ep - 1.0) - 2.0 * fee)
                     pos, last_t = 0, t
+                else:
+                    peak = max(peak, hi[t])
             elif pos == -1:
-                peak = min(peak, lo[t])
                 if hi[t] >= ep * 1.012:
                     ex = ep * 1.012 * (1.0 + slip)
                     trade_returns_85.append((1.0 - ex / ep) - 2.0 * fee)
@@ -332,10 +364,14 @@ def _evaluate_historical_mode(
                     ex = c_now * (1.0 + slip)
                     trade_returns_85.append((1.0 - ex / ep) - 2.0 * fee)
                     pos, last_t = 0, t
+                else:
+                    peak = min(peak, lo[t])
 
+    oi_cov = (oi_valid_bars / oi_total_bars) if oi_total_bars > 0 else 0.0
+    oi_label = f"YES ({oi_cov:.0%})" if oi_valid_bars > 0 else "NO (0%)"
     print(
         f"  Data fidelity: exact_taker_buy={'YES' if has_exact_tbr else 'NO (OHLCV CLV proxy)'}, "
-        f"exact_OI={'YES' if has_exact_oi else 'NO (neutral fallback)'}"
+        f"exact_OI={oi_label}"
     )
     df_rec = pd.DataFrame(records)
     if df_rec.empty:
@@ -352,13 +388,17 @@ def _evaluate_historical_mode(
         if sub.empty:
             continue
         n_b = len(sub)
-        wr15 = float((sub["dir_ret_15m"] > 0.0).mean())
-        g15 = float(sub["dir_ret_15m"].mean())
+        n_eff = _non_overlapping_count(sub, step_15m)
+        r15 = sub["dir_ret_15m"].dropna()
+        r30 = sub["dir_ret_30m"].dropna()
+        r60 = sub["dir_ret_60m"].dropna()
+        wr15 = float((r15 > 0.0).mean()) if not r15.empty else 0.0
+        g15 = float(r15.mean()) if not r15.empty else 0.0
         nt15 = g15 - taker_rt
         nm15 = g15 - maker_rt
-        nt30 = float(sub["dir_ret_30m"].mean()) - taker_rt
-        nt60 = float(sub["dir_ret_60m"].mean()) - taker_rt
-        verdict = "PASS" if (n_b >= 30 and nt15 > 0.0) else ("LOW_N" if n_b < 30 else "FAIL")
+        nt30 = (float(r30.mean()) if not r30.empty else 0.0) - taker_rt
+        nt60 = (float(r60.mean()) if not r60.empty else 0.0) - taker_rt
+        verdict = "PASS" if (n_eff >= 30 and nt15 > 0.0) else ("LOW_N" if n_eff < 30 else "FAIL")
         print(
             f"  {band:<8} | {n_b:5d} | {wr15:5.1%} | {g15:+7.3%} | "
             f"{nt15:+7.3%} | {nm15:+7.3%} | {nt30:+7.3%} | {nt60:+7.3%} | {verdict:<7}"
