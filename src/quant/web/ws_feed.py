@@ -49,6 +49,7 @@ class BinanceWebSocketFeed:
 
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._lifecycle_lock = threading.Lock()
 
     @property
     def url(self) -> str:
@@ -70,8 +71,10 @@ class BinanceWebSocketFeed:
             self.start()
 
     def is_running(self) -> bool:
-        t = self._thread
-        return t is not None and t.is_alive() and not self._stop_event.is_set()
+        with self._lifecycle_lock:
+            t = self._thread
+            ev = self._stop_event
+        return t is not None and t.is_alive() and not ev.is_set()
 
     def is_connected(self) -> bool:
         with self._lock:
@@ -175,42 +178,58 @@ class BinanceWebSocketFeed:
         return True
 
     def start(self) -> None:
-        if not self._symbols or self.is_running():
-            return
-        self._stop_event.clear()
-        t = threading.Thread(target=self._thread_main, name="quant-ws-feed", daemon=True)
-        self._thread = t
-        t.start()
+        with self._lifecycle_lock:
+            if not self._symbols:
+                return
+            t = self._thread
+            ev = self._stop_event
+            if t is not None and t.is_alive() and not ev.is_set():
+                return
+            stop_ev = threading.Event()
+            self._stop_event = stop_ev
+            new_t = threading.Thread(
+                target=self._thread_main,
+                args=(stop_ev,),
+                name="quant-ws-feed",
+                daemon=True,
+            )
+            self._thread = new_t
+            new_t.start()
 
     def stop(self) -> None:
-        self._stop_event.set()
-        t = self._thread
+        with self._lifecycle_lock:
+            self._stop_event.set()
+            t = self._thread
+            self._thread = None
         if t is not None and t.is_alive():
             t.join(timeout=3.0)
-        self._thread = None
         with self._lock:
             self._connected = False
 
-    def _thread_main(self) -> None:
+    def _thread_main(self, stop_event: threading.Event | None = None) -> None:
+        ev = stop_event or self._stop_event
         try:
-            asyncio.run(self._run_loop())
+            asyncio.run(self._run_loop(ev))
         except Exception:  # noqa: BLE001
             with self._lock:
-                self._connected = False
+                if self._stop_event is ev:
+                    self._connected = False
 
-    async def _run_loop(self) -> None:
+    async def _run_loop(self, stop_event: threading.Event | None = None) -> None:
+        ev = stop_event or self._stop_event
         backoff = 1.0
         timeout = aiohttp.ClientTimeout(total=15.0)
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            while not self._stop_event.is_set():
+            while not ev.is_set():
                 try:
                     async with session.ws_connect(
                         self._url, proxy=self._proxy, heartbeat=20.0
                     ) as ws:
                         with self._lock:
-                            self._connected = True
+                            if self._stop_event is ev:
+                                self._connected = True
                         backoff = 1.0
-                        while not self._stop_event.is_set():
+                        while not ev.is_set():
                             try:
                                 msg = await ws.receive(timeout=1.0)
                             except TimeoutError:
@@ -232,12 +251,13 @@ class BinanceWebSocketFeed:
                     pass
                 finally:
                     with self._lock:
-                        self._connected = False
+                        if self._stop_event is ev:
+                            self._connected = False
 
-                if self._stop_event.is_set():
+                if ev.is_set():
                     break
                 end_t = time.monotonic() + backoff
-                while not self._stop_event.is_set() and time.monotonic() < end_t:
+                while not ev.is_set() and time.monotonic() < end_t:
                     await asyncio.sleep(0.2)
                 backoff = min(30.0, backoff * 2.0)
 
@@ -249,6 +269,10 @@ class BinanceUserDataStream:
     _TESTNET_WS = "wss://stream.binancefuture.com/ws/"
     _DEMO_WS = "wss://fstream.binancefuture.com/ws/"
 
+    _STABLE_FEE_ASSETS = frozenset(
+        {"", "USDT", "USDC", "FDUSD", "BUSD", "TUSD", "USDE", "USD", "BFUSD", "BNFCR", "LDUSDT"}
+    )
+
     def __init__(
         self,
         exchange: object,
@@ -257,18 +281,24 @@ class BinanceUserDataStream:
         proxy: str | None = None,
         on_account_event: Callable[[], None] | None = None,
         on_order_fill: Callable[[dict[str, object]], None] | None = None,
+        exchange_lock: threading.Lock | None = None,
+        asset_price_lookup: Callable[[str], float] | None = None,
     ) -> None:
         self._exchange = exchange
         self._sandbox = sandbox
         self._proxy = proxy.strip() if proxy and proxy.strip() else None
         self._on_account_event = on_account_event
         self._on_order_fill = on_order_fill
+        self._exchange_lock = exchange_lock
+        self._asset_price_lookup = asset_price_lookup
 
         self._lock = threading.Lock()
+        self._lifecycle_lock = threading.Lock()
         self._connected: bool = False
         self._listen_key: str = ""
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._order_acc: dict[str, dict[str, float]] = {}
 
     @classmethod
     def resolve_ws_base(cls, exchange: object, sandbox: bool = True) -> str:
@@ -301,13 +331,38 @@ class BinanceUserDataStream:
     @staticmethod
     def _normalize_symbol(raw_sym: str) -> str:
         clean = raw_sym.strip().upper()
-        if clean.endswith("USDT") and "/" not in clean and len(clean) > 4:
-            return f"{clean[:-4]}/USDT"
+        if "/" in clean:
+            return clean
+        for quote in ("USDT", "USDC", "FDUSD", "BUSD"):
+            if clean.endswith(quote) and len(clean) > len(quote):
+                return f"{clean[: -len(quote)]}/{quote}"
         return clean
 
+    def _normalize_fee_usdt(
+        self, raw_fee: float, fee_asset: str, norm_symbol: str, trade_price: float
+    ) -> float:
+        if raw_fee <= 0.0:
+            return 0.0
+        ccy = fee_asset.strip().upper()
+        if ccy in self._STABLE_FEE_ASSETS:
+            return raw_fee
+        base_asset = norm_symbol.split("/")[0] if "/" in norm_symbol else ""
+        if ccy == base_asset and trade_price > 0.0:
+            return raw_fee * trade_price
+        if self._asset_price_lookup is not None:
+            try:
+                px = float(self._asset_price_lookup(ccy) or 0.0)
+                if px > 0.0:
+                    return raw_fee * px
+            except Exception:  # noqa: BLE001
+                pass
+        return 0.0
+
     def is_running(self) -> bool:
-        t = self._thread
-        return t is not None and t.is_alive() and not self._stop_event.is_set()
+        with self._lifecycle_lock:
+            t = self._thread
+            ev = self._stop_event
+        return t is not None and t.is_alive() and not ev.is_set()
 
     def is_connected(self) -> bool:
         with self._lock:
@@ -328,38 +383,91 @@ class BinanceUserDataStream:
             raw_o = payload.get("o")
             if isinstance(raw_o, dict):
                 status = str(raw_o.get("X") or "").upper()
-                if status in ("FILLED", "PARTIALLY_FILLED"):
+                exec_type = str(raw_o.get("x") or "").upper()
+                oid = str(raw_o.get("i") or "")
+                sym_norm = self._normalize_symbol(str(raw_o.get("s") or ""))
+                is_trade = (exec_type == "TRADE") or (exec_type == "" and status == "FILLED")
+
+                emit_fill = False
+                filled_qty = 0.0
+                avg_price = 0.0
+                fee_usdt = 0.0
+                rp_val: float | None = None
+
+                if is_trade and status in ("PARTIALLY_FILLED", "FILLED"):
                     try:
                         filled_qty = float(raw_o.get("z") or raw_o.get("l") or 0.0)
                         avg_price = float(raw_o.get("ap") or raw_o.get("L") or 0.0)
-                        fee_usdt = float(raw_o.get("n") or 0.0)
-                        rp_val = (
-                            float(raw_o["rp"])
-                            if raw_o.get("rp") not in (None, "", "0", "0.00000000")
-                            else None
+                        trade_px = float(raw_o.get("L") or raw_o.get("ap") or 0.0)
+                        raw_fee = float(raw_o.get("n") or 0.0)
+                        fee_asset = str(raw_o.get("N") or "USDT")
+                        fee_usdt_inc = self._normalize_fee_usdt(
+                            raw_fee, fee_asset, sym_norm, trade_px
                         )
+                        rp_inc = float(raw_o.get("rp") or 0.0)
                     except (TypeError, ValueError):
                         filled_qty = 0.0
                         avg_price = 0.0
-                        fee_usdt = 0.0
-                        rp_val = None
+                        fee_usdt_inc = 0.0
+                        rp_inc = 0.0
 
-                    if filled_qty > 0.0 and avg_price > 0.0 and self._on_order_fill is not None:
-                        side_raw = str(raw_o.get("S") or "BUY").upper()
-                        fill_ev: dict[str, object] = {
-                            "symbol": self._normalize_symbol(str(raw_o.get("s") or "")),
-                            "side": "SELL" if side_raw == "SELL" else "BUY",
-                            "order_id": str(raw_o.get("i") or ""),
-                            "avg_price": avg_price,
-                            "filled_qty": filled_qty,
-                            "fee_usdt": fee_usdt,
-                            "is_maker": bool(raw_o.get("m", False)),
-                            "realized_pnl": rp_val,
-                        }
+                    with self._lock:
+                        if oid:
+                            acc = self._order_acc.get(oid)
+                            if acc is None:
+                                if len(self._order_acc) >= 1000:
+                                    oldest = next(iter(self._order_acc))
+                                    self._order_acc.pop(oldest, None)
+                                acc = {"fee_usdt": 0.0, "rp": 0.0}
+                                self._order_acc[oid] = acc
+                            acc["fee_usdt"] += fee_usdt_inc
+                            acc["rp"] += rp_inc
+                            if status == "FILLED":
+                                popped = self._order_acc.pop(oid, acc)
+                                fee_usdt = popped["fee_usdt"]
+                                rp_sum = popped["rp"]
+                                rp_val = rp_sum if abs(rp_sum) > 1e-12 else None
+                                emit_fill = True
+                        elif status == "FILLED":
+                            fee_usdt = fee_usdt_inc
+                            rp_val = rp_inc if abs(rp_inc) > 1e-12 else None
+                            emit_fill = True
+                elif status in ("CANCELED", "EXPIRED") and oid:
+                    with self._lock:
+                        popped = self._order_acc.pop(oid, None)
+                    if popped is not None:
                         try:
-                            self._on_order_fill(fill_ev)
-                        except Exception:  # noqa: BLE001
-                            pass
+                            filled_qty = float(raw_o.get("z") or 0.0)
+                            avg_price = float(raw_o.get("ap") or raw_o.get("L") or 0.0)
+                        except (TypeError, ValueError):
+                            filled_qty = 0.0
+                            avg_price = 0.0
+                        fee_usdt = popped["fee_usdt"]
+                        rp_sum = popped["rp"]
+                        rp_val = rp_sum if abs(rp_sum) > 1e-12 else None
+                        emit_fill = filled_qty > 0.0 and avg_price > 0.0
+
+                if (
+                    emit_fill
+                    and filled_qty > 0.0
+                    and avg_price > 0.0
+                    and self._on_order_fill is not None
+                ):
+                    side_raw = str(raw_o.get("S") or "BUY").upper()
+                    fill_ev: dict[str, object] = {
+                        "symbol": sym_norm,
+                        "side": "SELL" if side_raw == "SELL" else "BUY",
+                        "order_id": oid,
+                        "avg_price": avg_price,
+                        "filled_qty": filled_qty,
+                        "fee_usdt": fee_usdt,
+                        "is_maker": bool(raw_o.get("m", False)),
+                        "realized_pnl": rp_val,
+                    }
+                    try:
+                        self._on_order_fill(fill_ev)
+                    except Exception:  # noqa: BLE001
+                        pass
 
             if self._on_account_event is not None:
                 try:
@@ -375,19 +483,29 @@ class BinanceUserDataStream:
         return None
 
     def start(self) -> None:
-        if self.is_running():
-            return
-        self._stop_event.clear()
-        t = threading.Thread(target=self._thread_main, name="quant-user-ws", daemon=True)
-        self._thread = t
-        t.start()
+        with self._lifecycle_lock:
+            t = self._thread
+            ev = self._stop_event
+            if t is not None and t.is_alive() and not ev.is_set():
+                return
+            stop_ev = threading.Event()
+            self._stop_event = stop_ev
+            new_t = threading.Thread(
+                target=self._thread_main,
+                args=(stop_ev,),
+                name="quant-user-ws",
+                daemon=True,
+            )
+            self._thread = new_t
+            new_t.start()
 
     def stop(self) -> None:
-        self._stop_event.set()
-        t = self._thread
+        with self._lifecycle_lock:
+            self._stop_event.set()
+            t = self._thread
+            self._thread = None
         if t is not None and t.is_alive():
             t.join(timeout=3.0)
-        self._thread = None
         with self._lock:
             self._connected = False
 
@@ -395,52 +513,75 @@ class BinanceUserDataStream:
         fn = getattr(self._exchange, "fapiPrivatePostListenKey", None)
         if not callable(fn):
             return ""
-        res = fn()
+        if self._exchange_lock is not None:
+            with self._exchange_lock:
+                res = fn()
+        else:
+            res = fn()
         if isinstance(res, dict):
             return str(res.get("listenKey") or "")
         return ""
 
-    def _keepalive_listen_key(self) -> None:
+    def _keepalive_listen_key(self) -> bool:
         fn = getattr(self._exchange, "fapiPrivatePutListenKey", None)
-        if callable(fn):
-            try:
-                fn()
-            except Exception:  # noqa: BLE001
-                pass
-
-    def _thread_main(self) -> None:
+        if not callable(fn):
+            return False
         try:
-            asyncio.run(self._run_loop())
+            if self._exchange_lock is not None:
+                with self._exchange_lock:
+                    fn()
+            else:
+                fn()
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _thread_main(self, stop_event: threading.Event | None = None) -> None:
+        ev = stop_event or self._stop_event
+        try:
+            asyncio.run(self._run_loop(ev))
         except Exception:  # noqa: BLE001
             with self._lock:
-                self._connected = False
+                if self._stop_event is ev:
+                    self._connected = False
 
-    async def _run_loop(self) -> None:
+    async def _run_loop(self, stop_event: threading.Event | None = None) -> None:
+        ev = stop_event or self._stop_event
         backoff = 2.0
         timeout = aiohttp.ClientTimeout(total=15.0)
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            while not self._stop_event.is_set():
+            while not ev.is_set():
                 # Re-resolve every attempt: the exchange client may have been
                 # (re)built for a different environment since the last one.
                 base = self.resolve_ws_base(self._exchange, self._sandbox)
+                expired_reconnect = False
                 try:
-                    listen_key = self._obtain_listen_key()
+                    listen_key = await asyncio.to_thread(self._obtain_listen_key)
                     if not listen_key:
                         raise RuntimeError("listenKey unavailable")
                     with self._lock:
                         self._listen_key = listen_key
                     url = f"{base}{listen_key}"
-                    last_keepalive = time.monotonic()
+                    next_keepalive = time.monotonic() + 1500.0
+                    ka_fails = 0
                     async with session.ws_connect(
                         url, proxy=self._proxy, heartbeat=20.0
                     ) as ws:
                         with self._lock:
-                            self._connected = True
+                            if self._stop_event is ev:
+                                self._connected = True
                         backoff = 2.0
-                        while not self._stop_event.is_set():
-                            if (time.monotonic() - last_keepalive) >= 1500.0:
-                                self._keepalive_listen_key()
-                                last_keepalive = time.monotonic()
+                        while not ev.is_set():
+                            if time.monotonic() >= next_keepalive:
+                                ok = await asyncio.to_thread(self._keepalive_listen_key)
+                                if ok:
+                                    next_keepalive = time.monotonic() + 1500.0
+                                    ka_fails = 0
+                                else:
+                                    ka_fails += 1
+                                    if ka_fails >= 3:
+                                        break
+                                    next_keepalive = time.monotonic() + 30.0
                             try:
                                 msg = await ws.receive(timeout=1.0)
                             except TimeoutError:
@@ -449,7 +590,10 @@ class BinanceUserDataStream:
                                 try:
                                     parsed = json.loads(msg.data)
                                     if isinstance(parsed, dict):
-                                        self.ingest_event(parsed)
+                                        ev_name = self.ingest_event(parsed)
+                                        if ev_name == "listenKeyExpired":
+                                            expired_reconnect = True
+                                            break
                                 except ValueError:
                                     pass
                             elif msg.type in (
@@ -462,11 +606,16 @@ class BinanceUserDataStream:
                     pass
                 finally:
                     with self._lock:
-                        self._connected = False
+                        if self._stop_event is ev:
+                            self._connected = False
 
-                if self._stop_event.is_set():
+                if ev.is_set():
                     break
+                if expired_reconnect:
+                    backoff = 2.0
+                    await asyncio.sleep(0.2)
+                    continue
                 end_t = time.monotonic() + backoff
-                while not self._stop_event.is_set() and time.monotonic() < end_t:
+                while not ev.is_set() and time.monotonic() < end_t:
                     await asyncio.sleep(0.25)
                 backoff = min(30.0, backoff * 2.0)

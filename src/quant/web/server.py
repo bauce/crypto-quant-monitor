@@ -6,6 +6,7 @@ import asyncio
 import base64
 import os
 import secrets
+import subprocess
 import sys
 import threading
 import time
@@ -186,7 +187,7 @@ def create_app(state: DashboardState | None = None) -> FastAPI:
         await websocket.accept(subprotocol=subprotocol)
         try:
             while True:
-                snap = dashboard_state.get_snapshot()
+                snap = await asyncio.to_thread(dashboard_state.get_snapshot)
                 await websocket.send_json(snap.model_dump())
                 await asyncio.sleep(1.0)
         except (WebSocketDisconnect, RuntimeError):
@@ -308,15 +309,33 @@ def create_app(state: DashboardState | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=f"Strategy '{strategy_id}' not found")
         return updated
 
+    restart_lock = threading.Lock()
+    restarting = False
+
     @app.post("/api/system/restart")
     def restart_system() -> dict[str, object]:
+        nonlocal restarting
+        with restart_lock:
+            if restarting:
+                return {"ok": True, "detail": "重启已在进行中…"}
+            restarting = True
+
         def _restart() -> None:
             time.sleep(1.2)
             try:
-                dashboard_state.flush_state()
+                dashboard_state.stop_background_loop()
             except Exception:  # noqa: BLE001
-                pass
-            os.execv(sys.executable, [sys.executable, *sys.argv])
+                try:
+                    dashboard_state.flush_state()
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                if sys.platform.startswith("win"):
+                    subprocess.Popen([sys.executable, *sys.argv], close_fds=True)  # noqa: S603
+                    os._exit(0)
+                os.execv(sys.executable, [sys.executable, *sys.argv])
+            except Exception:  # noqa: BLE001
+                os._exit(0)
 
         threading.Thread(target=_restart, daemon=True).start()
         return {"ok": True, "detail": "正在重启后端服务（约 2 秒后生效）…"}

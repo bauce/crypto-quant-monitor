@@ -8,6 +8,7 @@ import logging
 import math
 import os
 import random
+import re
 import threading
 import time
 from collections import deque
@@ -15,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Literal
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 import ccxt
 import numpy as np
@@ -59,13 +60,13 @@ _SECRET_MASK = "***"
 def _mask_db_url(url: str) -> str:
     """Mask the password segment of a database URL for API responses."""
     clean = (url or "").strip()
-    if not clean or _SECRET_MASK in clean:
+    if not clean:
         return clean
     try:
         parts = urlsplit(clean)
     except ValueError:
         return clean
-    if not parts.password:
+    if not parts.password or parts.password == _SECRET_MASK:
         return clean
     host = parts.hostname or ""
     if parts.port:
@@ -76,7 +77,7 @@ def _mask_db_url(url: str) -> str:
 
 def _extract_db_password(url: str) -> str:
     try:
-        return urlsplit(url).password or ""
+        return unquote(urlsplit(url).password or "")
     except ValueError:
         return ""
 
@@ -482,12 +483,19 @@ class DashboardState:
         self._extra_price_cache: dict[str, float] = {}
         self._last_extra_price_ts: float = 0.0
         self._last_trades_fetch_ts: float = 0.0
+        self._trades_fetching: bool = False
         self._live_reset_epoch_ms: int = 0
         self._exchange_io_lock = threading.Lock()
+        self._save_lock = threading.Lock()
+        self._public_futures_io_lock = threading.Lock()
+        self._whale_thread_local = threading.local()
         self._resetting: bool = False
         self._last_saved_trade_count: int = 0
         self._last_runtime_save_ts: float = 0.0
         self._state_dirty: bool = False
+        self._tick_error: str | None = None
+        self._last_positions_fetch_ok: bool = True
+        self._live_zero_eq_streak: int = 0
         self._worker_stop_event = threading.Event()
         self._worker_thread: threading.Thread | None = None
         self._worker_ticks: int = 0
@@ -568,6 +576,12 @@ class DashboardState:
             self._equity_history.append(EquityPoint(timestamp=ts, equity=round(eq, 2)))
         self._demo_base_equity = self._equity_history[-1].equity
 
+        try:
+            saved_reset = self._db.get_setting("live_reset_epoch_ms", 0)
+            self._live_reset_epoch_ms = int(saved_reset or 0)
+        except Exception:  # noqa: BLE001
+            self._live_reset_epoch_ms = 0
+
         if auto_load_saved:
             self._load_saved_credentials()
             self._load_runtime_state()
@@ -580,18 +594,23 @@ class DashboardState:
         calls, and on failure the dirty flag makes the next tick retry at once
         instead of waiting out the 10s window.
         """
-        try:
-            payload = self._engine.export_state()
-            payload["risk_guard"] = self._risk_guard.export_state()
-            self._db.save_runtime_state(payload)
-            self._last_runtime_save_ts = time.monotonic()
-            self._last_saved_trade_count = sum(s.trades_count for s in self._engine.strategies)
-            self._state_dirty = False
-        except Exception as exc:  # noqa: BLE001
-            # 持久化失败不能再被静默吞掉：至少让日志面板/日志文件可见
-            self._state_dirty = True
-            logger.error("策略运行状态持久化失败: %s", exc, exc_info=True)
-            self._last_error = f"状态持久化失败: {exc}"
+        with self._save_lock:
+            try:
+                payload = self._engine.export_state()
+                payload["risk_guard"] = self._risk_guard.export_state()
+                self._db.save_runtime_state(payload)
+                self._last_runtime_save_ts = time.monotonic()
+                self._last_saved_trade_count = sum(
+                    s.trades_count for s in self._engine.strategies
+                )
+                self._state_dirty = False
+            except Exception as exc:  # noqa: BLE001
+                # 持久化失败不能再被静默吞掉：至少让日志面板/日志文件可见
+                self._state_dirty = True
+                logger.error("策略运行状态持久化失败: %s", exc, exc_info=True)
+                err_msg = f"状态持久化失败: {exc}"
+                self._last_error = err_msg
+                self._tick_error = err_msg
 
     def _force_save_runtime_state(self) -> None:
         """Critical state change: save now (never wait for the tick throttle) and
@@ -667,198 +686,244 @@ class DashboardState:
 
     def connect(self, req: ConnectRequest) -> ConnectionStatus:
         """Store API credentials in memory/disk and verify connectivity with ccxt."""
-        prev_leverage = self._leverage
-        self._connect_notice = ""
-        self._exchange_id = req.exchange_id
-        self._market_type = req.market_type
-        self._leverage = req.leverage
-        self._sandbox = req.sandbox
-        self._proxy = req.proxy.strip() if req.proxy and req.proxy.strip() else None
-        self._api_key = req.api_key.strip()
-        self._api_secret = req.api_secret.strip()
-        self._passphrase = req.passphrase.strip()
-        self._futures_public_exchange = None
-        self._engine.market_type = req.market_type
-        self._engine.leverage = req.leverage
+        with self._step_lock:
+            prev_exchange_id = self._exchange_id
+            prev_market_type = self._market_type
+            prev_leverage = self._leverage
+            prev_sandbox = self._sandbox
+            prev_proxy = self._proxy
+            prev_api_key = self._api_key
+            prev_api_secret = self._api_secret
+            prev_passphrase = self._passphrase
+            prev_futures_public = self._futures_public_exchange
 
-        if not self._api_key or not self._api_secret:
-            self._mode = "demo"
-            self._exchange = None
-            self._public_exchange = None
-            self._public_exchange_id = None
-            self._public_retry_after_ts = 0.0
-            self._last_error = "请填写完整的 API Key 和 API Secret（当前保持演示模式）"
-            return self._connection_status()
+            self._connect_notice = ""
+            self._exchange_id = req.exchange_id
+            self._market_type = req.market_type
+            self._leverage = req.leverage
+            self._sandbox = req.sandbox
+            self._proxy = req.proxy.strip() if req.proxy and req.proxy.strip() else None
+            self._api_key = req.api_key.strip()
+            self._api_secret = req.api_secret.strip()
+            self._passphrase = req.passphrase.strip()
+            self._futures_public_exchange = None
+            self._engine.market_type = req.market_type
+            self._engine.leverage = req.leverage
 
-        try:
-            exchange_cls = getattr(ccxt, self._exchange_id)
-            default_type = (
-                ("future" if self._exchange_id == "binance" else "swap")
-                if self._market_type == "future"
-                else "spot"
-            )
-            params: dict[str, object] = {
-                "apiKey": self._api_key,
-                "secret": self._api_secret,
-                "enableRateLimit": True,
-                "timeout": 15000,
-                "options": {
-                    "defaultType": default_type,
-                    "warnOnFetchOpenOrdersWithoutSymbol": False,
-                },
-            }
-            if self._passphrase:
-                params["password"] = self._passphrase
-            if self._proxy:
-                params["proxies"] = {"http": self._proxy, "https": self._proxy}
+            if not self._api_key or not self._api_secret:
+                self._mode = "demo"
+                self._exchange = None
+                self._public_exchange = None
+                self._public_exchange_id = None
+                self._public_retry_after_ts = 0.0
+                self._last_error = "请填写完整的 API Key 和 API Secret（当前保持演示模式）"
+                return self._connection_status()
 
-            ex: ccxt.Exchange = exchange_cls(params)
-            if self._sandbox:
-                if (
-                    self._exchange_id == "binance"
-                    and self._market_type == "future"
-                    and hasattr(ex, "enable_demo_trading")
-                ):
-                    ex.enable_demo_trading(True)
-                elif hasattr(ex, "set_sandbox_mode"):
-                    try:
-                        ex.set_sandbox_mode(True)
-                    except Exception:  # noqa: BLE001
-                        if hasattr(ex, "enable_demo_trading"):
-                            ex.enable_demo_trading(True)
-                        else:
-                            raise
+            try:
+                exchange_cls = getattr(ccxt, self._exchange_id)
+                default_type = (
+                    ("future" if self._exchange_id == "binance" else "swap")
+                    if self._market_type == "future"
+                    else "spot"
+                )
+                params: dict[str, object] = {
+                    "apiKey": self._api_key,
+                    "secret": self._api_secret,
+                    "enableRateLimit": True,
+                    "timeout": 15000,
+                    "options": {
+                        "defaultType": default_type,
+                        "warnOnFetchOpenOrdersWithoutSymbol": False,
+                    },
+                }
+                if self._passphrase:
+                    params["password"] = self._passphrase
+                if self._proxy:
+                    params["proxies"] = {"http": self._proxy, "https": self._proxy}
 
-            ex.fetch_balance()
-            if hasattr(ex, "load_markets"):
-                try:
-                    ex.load_markets()
-                except Exception:  # noqa: BLE001
-                    pass
-            self._exchange = ex
-            self._mode = "live"
-            self._last_error = None
-
-            # 账户级写设置（持仓模式）仅在 Testnet 沙箱执行；实盘为只读监控
-            if (
-                self._market_type == "future"
-                and self._sandbox
-                and hasattr(ex, "set_position_mode")
-            ):
-                try:
-                    ex.set_position_mode(False)
-                except Exception as exc:  # noqa: BLE001
-                    err_txt = str(exc)
+                ex: ccxt.Exchange = exchange_cls(params)
+                if self._sandbox:
                     if (
-                        "no need to change" not in err_txt.lower()
-                        and "-4059" not in err_txt
+                        self._exchange_id == "binance"
+                        and self._market_type == "future"
+                        and hasattr(ex, "enable_demo_trading")
                     ):
-                        self._last_error = (
-                            f"提示: 自动切换单向持仓模式未完成 ({err_txt})，"
-                            "请确认账户非双向持仓或先平仓"
+                        ex.enable_demo_trading(True)
+                    elif hasattr(ex, "set_sandbox_mode"):
+                        try:
+                            ex.set_sandbox_mode(True)
+                        except Exception:  # noqa: BLE001
+                            if hasattr(ex, "enable_demo_trading"):
+                                ex.enable_demo_trading(True)
+                            else:
+                                raise
+
+                with self._exchange_io_lock:
+                    ex.fetch_balance()
+                    if hasattr(ex, "load_markets"):
+                        try:
+                            ex.load_markets()
+                        except Exception:  # noqa: BLE001
+                            pass
+                self._exchange = ex
+                self._mode = "live"
+                self._last_error = None
+
+                # 账户级写设置（持仓模式）仅在 Testnet 沙箱执行；实盘为只读监控
+                if (
+                    self._market_type == "future"
+                    and self._sandbox
+                    and hasattr(ex, "set_position_mode")
+                ):
+                    try:
+                        with self._exchange_io_lock:
+                            ex.set_position_mode(False)
+                    except Exception as exc:  # noqa: BLE001
+                        err_txt = str(exc)
+                        if (
+                            "no need to change" not in err_txt.lower()
+                            and "-4059" not in err_txt
+                        ):
+                            self._last_error = (
+                                f"提示: 自动切换单向持仓模式未完成 ({err_txt})，"
+                                "请确认账户非双向持仓或先平仓"
+                            )
+
+                # Leverage-change flattening (user-confirmed). The reset below wipes the
+                # strategy ledger while exchange positions remain, which used to orphan
+                # them: close ledger legs first, then sweep the leftover exchange book.
+                if req.flatten_on_leverage_change and self._market_type == "future":
+                    if self._sandbox:
+                        n_ledger = self._engine.flatten_all_positions(
+                            self._prices, exchange=ex, is_sandbox=True
+                        )
+                        closed_syms, canceled, errs = self._flatten_exchange_book(ex)
+                        parts = [
+                            f"杠杆 {prev_leverage}x→{req.leverage}x: 已平掉 {n_ledger} 个策略仓位"
+                        ]
+                        if closed_syms:
+                            parts.append(f"另平掉 {len(closed_syms)} 个交易所遗留持仓")
+                        if canceled:
+                            parts.append(f"撤销 {canceled} 笔挂单")
+                        if errs:
+                            parts.append(f"部分操作异常: {'; '.join(errs[:3])}")
+                        self._connect_notice = "；".join(parts)
+                        if errs:
+                            self._last_error = f"杠杆变更自动平仓异常: {'; '.join(errs)}"
+                    else:
+                        self._connect_notice = (
+                            f"杠杆 {prev_leverage}x→{req.leverage}x: 实盘为只读模式，"
+                            "未自动平仓，旧持仓将脱离策略管理，请手动处理"
                         )
 
-            # Leverage-change flattening (user-confirmed). The reset below wipes the
-            # strategy ledger while exchange positions remain, which used to orphan
-            # them: close ledger legs first, then sweep the leftover exchange book.
-            if req.flatten_on_leverage_change and self._market_type == "future":
-                if self._sandbox:
-                    n_ledger = self._engine.flatten_all_positions(
-                        self._prices, exchange=ex, is_sandbox=True
-                    )
-                    closed_syms, canceled, errs = self._flatten_exchange_book(ex)
-                    parts = [f"杠杆 {prev_leverage}x→{req.leverage}x: 已平掉 {n_ledger} 个策略仓位"]
-                    if closed_syms:
-                        parts.append(f"另平掉 {len(closed_syms)} 个交易所遗留持仓")
-                    if canceled:
-                        parts.append(f"撤销 {canceled} 笔挂单")
-                    if errs:
-                        parts.append(f"部分操作异常: {'; '.join(errs[:3])}")
-                    self._connect_notice = "；".join(parts)
-                    if errs:
-                        self._last_error = f"杠杆变更自动平仓异常: {'; '.join(errs)}"
+                # Cleanly reset live account history, risk baseline & strategy PnL on connect
+                self._live_equity_history.clear()
+                self._invalidate_live_eq_stats()
+                self._risk_guard.reset_breaker(0.0)
+                self._engine.risk_halted = False
+                self._live_account_fees = 0.0
+                self._live_account_logs.clear()
+                self._live_open_orders = []
+                self._extra_price_cache.clear()
+                self._last_extra_price_ts = 0.0
+                self._last_trades_fetch_ts = 0.0
+                self._last_open_orders_ts = 0.0
+                self._live_zero_eq_streak = 0
+                self._last_positions_fetch_ok = True
+                if prev_api_key and self._api_key != prev_api_key:
+                    self._live_reset_epoch_ms = 0
+                    try:
+                        self._db.delete_setting("live_reset_epoch_ms")
+                    except Exception:  # noqa: BLE001
+                        pass
+                self._engine.reset(clear_ticks=False)
+                with self._exchange_io_lock:
+                    self._refresh_open_orders(ex)
+
+                if req.remember:
+                    self._save_credentials(req)
                 else:
-                    self._connect_notice = (
-                        f"杠杆 {prev_leverage}x→{req.leverage}x: 实盘为只读模式，"
-                        "未自动平仓，旧持仓将脱离策略管理，请手动处理"
-                    )
+                    self._delete_saved_credentials()
+            except Exception as exc:  # noqa: BLE001
+                failed_ex_id = self._exchange_id
+                self._exchange_id = prev_exchange_id
+                self._market_type = prev_market_type
+                self._leverage = prev_leverage
+                self._sandbox = prev_sandbox
+                self._proxy = prev_proxy
+                self._api_key = prev_api_key
+                self._api_secret = prev_api_secret
+                self._passphrase = prev_passphrase
+                self._futures_public_exchange = prev_futures_public
+                self._engine.market_type = prev_market_type
+                self._engine.leverage = prev_leverage
+                self._exchange = None
+                self._mode = "demo"
+                self._last_error = f"连接 {failed_ex_id} 失败（已回退演示模式）: {exc}"
 
-            # Cleanly reset live account history, risk baseline & strategy PnL upon fresh connection
-            self._live_equity_history.clear()
-            self._invalidate_live_eq_stats()
-            self._risk_guard.reset_breaker(0.0)
-            self._engine.risk_halted = False
-            self._live_account_fees = 0.0
-            self._live_account_logs.clear()
-            self._live_open_orders = []
-            self._extra_price_cache.clear()
-            self._last_extra_price_ts = 0.0
-            self._last_trades_fetch_ts = 0.0
-            self._last_open_orders_ts = 0.0
-            self._engine.reset(clear_ticks=False)
-            self._refresh_open_orders(ex)
-
-            if req.remember:
-                self._save_credentials(req)
-            else:
-                self._delete_saved_credentials()
-        except Exception as exc:  # noqa: BLE001
-            self._exchange = None
-            self._mode = "demo"
-            self._last_error = f"连接 {self._exchange_id} 失败（已回退演示模式）: {exc}"
-
-        if self._ws_feed is not None:
-            self._ws_feed.set_proxy(self._proxy)
-        if self._micro_feed is not None:
-            self._micro_feed.set_proxy(self._proxy)
-        self._notifier.set_proxy(self._proxy)
-        self._stop_user_ws()
-        if (
-            self._mode == "live"
-            and self._exchange is not None
-            and self._exchange_id == "binance"
-            and self._market_type == "future"
-            and self._enable_ws_feed
-        ):
-            self._start_user_ws(self._exchange)
-        self._account_dirty = True
-        self._cached_live_balances = []
-        self._cached_live_positions = []
-        self._last_reconcile_report = None
-        self._last_reconcile_ts = 0.0
-        self._invalidate_snapshot_cache()
-        return self._connection_status()
+            if self._ws_feed is not None:
+                self._ws_feed.set_proxy(self._proxy)
+            if self._micro_feed is not None:
+                self._micro_feed.set_proxy(self._proxy)
+            self._notifier.set_proxy(self._proxy)
+            self._stop_user_ws()
+            if (
+                self._mode == "live"
+                and self._exchange is not None
+                and self._exchange_id == "binance"
+                and self._market_type == "future"
+                and self._enable_ws_feed
+            ):
+                self._start_user_ws(self._exchange)
+            self._account_dirty = True
+            self._cached_live_balances = []
+            self._cached_live_positions = []
+            self._cached_live_total_eq = 0.0
+            self._last_reconcile_report = None
+            self._last_reconcile_ts = 0.0
+            self._invalidate_snapshot_cache()
+            return self._connection_status()
 
     def disconnect(self) -> ConnectionStatus:
         """Clear API credentials from memory and disk, and return to Demo mode."""
-        self._stop_user_ws()
-        self._mode = "demo"
-        self._api_key = ""
-        self._api_secret = ""
-        self._passphrase = ""
-        self._exchange = None
-        self._futures_public_exchange = None
-        self._live_equity_history.clear()
-        self._invalidate_live_eq_stats()
-        self._live_account_logs.clear()
-        self._live_open_orders = []
-        self._live_account_fees = 0.0
-        self._cached_live_balances = []
-        self._cached_live_positions = []
-        self._account_dirty = True
-        self._last_error = None
-        if self._ws_feed is not None:
-            self._ws_feed.set_proxy(None)
-        if self._micro_feed is not None:
-            self._micro_feed.set_proxy(None)
-        self._notifier.set_proxy(None)
-        self._last_reconcile_report = None
-        self._last_reconcile_ts = 0.0
-        self._engine.reset(clear_ticks=False)
-        self._delete_saved_credentials()
-        self._save_runtime_state()
-        self._invalidate_snapshot_cache()
-        return self._connection_status()
+        with self._step_lock:
+            self._stop_user_ws()
+            with self._exchange_io_lock:
+                self._exchange = None
+            self._mode = "demo"
+            self._api_key = ""
+            self._api_secret = ""
+            self._passphrase = ""
+            self._futures_public_exchange = None
+            self._live_equity_history.clear()
+            self._invalidate_live_eq_stats()
+            self._live_account_logs.clear()
+            self._live_open_orders = []
+            self._live_account_fees = 0.0
+            self._live_reset_epoch_ms = 0
+            try:
+                self._db.delete_setting("live_reset_epoch_ms")
+            except Exception:  # noqa: BLE001
+                pass
+            self._cached_live_balances = []
+            self._cached_live_positions = []
+            self._cached_live_total_eq = 0.0
+            self._live_zero_eq_streak = 0
+            self._last_positions_fetch_ok = True
+            self._account_dirty = True
+            self._last_error = None
+            if self._ws_feed is not None:
+                self._ws_feed.set_proxy(None)
+            if self._micro_feed is not None:
+                self._micro_feed.set_proxy(None)
+            self._notifier.set_proxy(None)
+            self._last_reconcile_report = None
+            self._last_reconcile_ts = 0.0
+            self._engine.reset(clear_ticks=False)
+            self._delete_saved_credentials()
+            self._save_runtime_state()
+            self._invalidate_snapshot_cache()
+            return self._connection_status()
 
     def toggle_strategy(self, strategy_id: str) -> StrategyItem | None:
         updated = self._engine.toggle_strategy(
@@ -972,46 +1037,54 @@ class DashboardState:
 
     def close_all_and_reset(self) -> dict[str, object]:
         """Close all sandbox exchange positions & orders, reset PnL/fees/logs, and restart clean."""
-        exchange = self._exchange
-        closed_positions: list[str] = []
-        close_errors: list[str] = []
-        canceled_orders = 0
+        with self._step_lock:
+            exchange = self._exchange
+            closed_positions: list[str] = []
+            close_errors: list[str] = []
+            canceled_orders = 0
 
-        if self._mode == "live" and self._sandbox and exchange is not None:
-            closed_positions, canceled_orders, close_errors = self._flatten_exchange_book(
-                exchange
+            if self._mode == "live" and self._sandbox and exchange is not None:
+                closed_positions, canceled_orders, close_errors = self._flatten_exchange_book(
+                    exchange
+                )
+
+            self._engine.reset(clear_ticks=False)
+            self._live_equity_history.clear()
+            self._invalidate_live_eq_stats()
+            self._live_account_fees = 0.0
+            self._live_account_logs.clear()
+            self._live_open_orders = []
+            self._live_reset_epoch_ms = int(time.time() * 1000) + 1500
+            try:
+                self._db.set_setting("live_reset_epoch_ms", self._live_reset_epoch_ms)
+            except Exception:  # noqa: BLE001
+                pass
+            self._last_trades_fetch_ts = time.monotonic()
+            self._last_open_orders_ts = 0.0
+            self._last_error = f"部分平仓异常: {'; '.join(close_errors)}" if close_errors else None
+            self._demo_base_equity = self._initial_equity
+            self._equity_history = deque(
+                [EquityPoint(timestamp=_now_iso(), equity=self._initial_equity)], maxlen=90
             )
-
-        self._engine.reset(clear_ticks=False)
-        self._live_equity_history.clear()
-        self._invalidate_live_eq_stats()
-        self._live_account_fees = 0.0
-        self._live_account_logs.clear()
-        self._live_open_orders = []
-        self._live_reset_epoch_ms = int(time.time() * 1000) + 1500
-        self._last_trades_fetch_ts = time.monotonic()
-        self._last_open_orders_ts = 0.0
-        self._last_error = f"部分平仓异常: {'; '.join(close_errors)}" if close_errors else None
-        self._demo_base_equity = self._initial_equity
-        self._equity_history = deque(
-            [EquityPoint(timestamp=_now_iso(), equity=self._initial_equity)], maxlen=90
-        )
-        self._last_reconcile_report = None
-        self._last_reconcile_ts = 0.0
-        self._cached_live_balances = []
-        self._cached_live_positions = []
-        self._account_dirty = True
-        self._risk_guard.reset_breaker(self._initial_equity if self._mode == "demo" else 0.0)
-        self._engine.risk_halted = False
-        self._db.clear_all()
-        self._force_save_runtime_state()
-        self._invalidate_snapshot_cache()
-        return {
-            "ok": len(close_errors) == 0,
-            "closed_positions": closed_positions,
-            "canceled_orders": canceled_orders,
-            "close_errors": close_errors,
-        }
+            self._last_reconcile_report = None
+            self._last_reconcile_ts = 0.0
+            self._cached_live_balances = []
+            self._cached_live_positions = []
+            self._cached_live_total_eq = 0.0
+            self._live_zero_eq_streak = 0
+            self._last_positions_fetch_ok = True
+            self._account_dirty = True
+            self._risk_guard.reset_breaker(self._initial_equity if self._mode == "demo" else 0.0)
+            self._engine.risk_halted = False
+            self._db.clear_all()
+            self._force_save_runtime_state()
+            self._invalidate_snapshot_cache()
+            return {
+                "ok": len(close_errors) == 0,
+                "closed_positions": closed_positions,
+                "canceled_orders": canceled_orders,
+                "close_errors": close_errors,
+            }
 
     def current_available_capital(self) -> float:
         if self._mode == "live":
@@ -1058,6 +1131,7 @@ class DashboardState:
         if (
             self._live_eq_stats_cache is not None
             and self._live_eq_stats_day == today
+            and self._live_eq_stats_cache.get("today_start_equity", 0.0) > 0.0
             and (now - self._live_eq_stats_ts) < 30.0
         ):
             return self._live_eq_stats_cache
@@ -1102,6 +1176,19 @@ class DashboardState:
         self._worker_thread = t
         t.start()
 
+    def _lookup_asset_usd_price(self, asset: str) -> float:
+        ccy = asset.strip().upper()
+        if not ccy:
+            return 0.0
+        if ccy in {
+            "USDT", "USDC", "BUSD", "USD", "FDUSD", "TUSD", "BFUSD", "BNFCR", "LDUSDT", "USDE"
+        }:
+            return 1.0
+        p = float(self._prices.get(f"{ccy}/USDT") or 0.0)
+        if p > 0.0:
+            return p
+        return float(self._extra_price_cache.get(ccy) or 0.0)
+
     def _start_user_ws(self, exchange: ccxt.Exchange) -> None:
         self._stop_user_ws()
 
@@ -1134,6 +1221,8 @@ class DashboardState:
             proxy=self._proxy,
             on_account_event=_on_acc,
             on_order_fill=_on_fill,
+            exchange_lock=self._exchange_io_lock,
+            asset_price_lookup=self._lookup_asset_usd_price,
         )
         self._user_ws.start()
 
@@ -1144,12 +1233,14 @@ class DashboardState:
 
     def _on_order_error(self, message: str) -> None:
         self._last_error = message
+        self._tick_error = message
         self._invalidate_snapshot_cache()
         cfg = self._risk_guard.config
         if cfg.notify_alerts and cfg.webhook_url.strip():
+            norm_key = re.sub(r"\d+", "#", message[:40])
             self._notifier.notify_async(
                 cfg,
-                event_key=f"order_error:{message[:40]}",
+                event_key=f"order_error:{norm_key}",
                 title="交易下单失败告警",
                 message=message,
                 level="ALERT",
@@ -1214,6 +1305,18 @@ class DashboardState:
     def _evaluate_risk_and_record(
         self, total_equity: float, total_fees: float
     ) -> None:
+        if self._mode == "live":
+            if total_equity <= 0.0:
+                self._live_zero_eq_streak += 1
+                risk_now = self._risk_guard.status()
+                if self._live_zero_eq_streak < 2 or (
+                    self._cached_live_total_eq <= 0.0 and risk_now.peak_equity <= 0.0
+                ):
+                    self._engine.risk_halted = risk_now.tripped
+                    return
+            else:
+                self._live_zero_eq_streak = 0
+
         risk_st, newly_tripped = self._risk_guard.evaluate(total_equity)
         self._engine.risk_halted = risk_st.tripped
         if newly_tripped:
@@ -1237,12 +1340,14 @@ class DashboardState:
                     min_interval_sec=30.0,
                 )
         try:
-            self._db.record_equity(
+            wrote = self._db.record_equity(
                 mode=self._mode,
                 equity=total_equity,
                 strategy_pnl=self._engine.total_strategy_pnl,
                 total_fees=total_fees,
             )
+            if wrote and self._mode == "live" and self._live_eq_stats_day != today_ymd():
+                self._invalidate_live_eq_stats()
         except Exception:  # noqa: BLE001
             pass
 
@@ -1265,7 +1370,7 @@ class DashboardState:
     def update_database_settings(self, req: DatabaseSettingsRequest) -> dict[str, object]:
         password = req.password
         # 前端可能原样回传 GET 接口的掩码占位，此时保留当前真实密码
-        if _SECRET_MASK in password:
+        if password == _SECRET_MASK:
             password = _extract_db_password(self._database_url)
         url = build_database_url(
             dialect=req.dialect,
@@ -1281,19 +1386,31 @@ class DashboardState:
 
         migrated_rows = 0
         if url != self._database_url:
-            old_db = self._db
-            try:
-                new_db = Database(url)
-                if req.migrate:
-                    migrated_rows = new_db.import_all(old_db.export_all())
-                # Live switch: take effect immediately, no restart required.
-                self._db = new_db
-                self._database_url = url
-                self._invalidate_live_eq_stats()
-                self._force_save_runtime_state()
-                old_db.close()
-            except Exception as exc:  # noqa: BLE001
-                return {"ok": False, "detail": f"切换失败: {exc}", "url": _mask_db_url(url)}
+            with self._step_lock:
+                with self._rt_jobs_lock:
+                    old_db = self._db
+                    new_db: Database | None = None
+                    try:
+                        new_db = Database(url)
+                        if req.migrate:
+                            migrated_rows = new_db.import_all(old_db.export_all())
+                        # Live switch: take effect immediately, no restart required.
+                        self._db = new_db
+                        self._database_url = url
+                        self._invalidate_live_eq_stats()
+                        self._force_save_runtime_state()
+                        old_db.close()
+                    except Exception as exc:  # noqa: BLE001
+                        if new_db is not None and self._db is not new_db:
+                            try:
+                                new_db.close()
+                            except Exception:  # noqa: BLE001
+                                pass
+                        return {
+                            "ok": False,
+                            "detail": f"切换失败: {exc}",
+                            "url": _mask_db_url(url),
+                        }
 
         save_database_config(Path(os.environ.get("QUANT_STATE_DIR", ".")), url)
         return {
@@ -1311,11 +1428,20 @@ class DashboardState:
         return st
 
     def reset_risk_breaker(self) -> RiskStatus:
-        cur_eq = (
-            self._live_equity_history[-1].equity
-            if (self._mode == "live" and self._live_equity_history)
-            else (self._equity_history[-1].equity if self._equity_history else self._initial_equity)
-        )
+        if self._mode == "live":
+            if self._live_equity_history:
+                cur_eq = self._live_equity_history[-1].equity
+            elif self._cached_live_total_eq > 0.0:
+                cur_eq = self._cached_live_total_eq
+            else:
+                cur_eq = 0.0
+        else:
+            cur_eq = (
+                self._equity_history[-1].equity
+                if self._equity_history
+                else self._initial_equity
+            )
+        self._live_zero_eq_streak = 0
         st = self._risk_guard.reset_breaker(cur_eq)
         self._engine.risk_halted = False
         self._force_save_runtime_state()
@@ -1341,7 +1467,17 @@ class DashboardState:
             webhook_type=kind,
             chat_id=cfg.telegram_chat_id,
         )
-        return self._notifier.send_sync(norm_url, payload, kind=kind)
+        prev_err = self._notifier.last_error
+        ok, detail = self._notifier.send_sync(norm_url, payload, kind=kind)
+        if ok:
+            self._notifier.clear_error()
+            if self._last_error and (
+                self._last_error == prev_err
+                or "Webhook" in self._last_error
+                or "Chat ID" in self._last_error
+            ):
+                self._last_error = None
+        return ok, detail
 
     def get_equity_history(self, range_key: HistoryRange = "24h") -> list[EquityPoint]:
         rows = self._db.get_equity_history(self._mode, range_key)
@@ -1354,14 +1490,16 @@ class DashboardState:
         return self._db.get_strategy_analytics(days=days)
 
     def flush_state(self) -> None:
-        """Persist runtime state and close the DB engine (used before in-place restart).
-
-        Deliberately does NOT stop the worker/WebSocket threads: ``os.execv`` will
-        replace the whole process image anyway, and stopping those threads here can
-        block indefinitely on network teardown.
-        """
-        self._save_runtime_state()
-        self._db.close()
+        """Stop the background worker, persist runtime state, and close the DB engine."""
+        self._worker_stop_event.set()
+        t = self._worker_thread
+        if t is not None and t.is_alive():
+            t.join(timeout=2.0)
+        self._worker_thread = None
+        with self._step_lock:
+            with self._rt_jobs_lock:
+                self._save_runtime_state()
+                self._db.close()
 
     def stop_background_loop(self) -> None:
         """Gracefully stop the 7x24 worker and WebSocket streams, then flush state.
@@ -1671,18 +1809,52 @@ class DashboardState:
                 with self._lock:
                     prev_signals = dict(self._whale_signals)
                 now_ms = int(time.time() * 1000)
+                is_real_binance = isinstance(ex, ccxt.binance)
+                shared_markets = getattr(ex, "markets", None) if is_real_binance else None
+                proxy_snap = self._proxy
+
+                def _thread_exchange() -> ccxt.Exchange:
+                    if not is_real_binance:
+                        return ex
+                    local_ex: ccxt.Exchange | None = getattr(
+                        self._whale_thread_local, "ex", None
+                    )
+                    local_proxy = getattr(self._whale_thread_local, "proxy", None)
+                    if local_ex is None or local_proxy != proxy_snap:
+                        params: dict[str, object] = {
+                            "enableRateLimit": True,
+                            "timeout": 5000,
+                            "options": {"defaultType": "future"},
+                        }
+                        if proxy_snap:
+                            params["proxies"] = {"http": proxy_snap, "https": proxy_snap}
+                        local_ex = ccxt.binance(params)
+                        if isinstance(shared_markets, dict) and shared_markets:
+                            local_ex.markets = shared_markets
+                        self._whale_thread_local.ex = local_ex
+                        self._whale_thread_local.proxy = proxy_snap
+                    return local_ex
 
                 def _scan_one(sym: str) -> tuple[str, WhaleSignal | None, bool]:
                     perp_sym = f"{sym}:USDT"
                     market_sym = sym.replace("/", "")
                     t0 = time.monotonic()
+                    scan_ex = _thread_exchange()
+
+                    def _call(fn_name: str, *args: object, **kwargs: object) -> object:
+                        fn = getattr(scan_ex, fn_name)
+                        if is_real_binance:
+                            return fn(*args, **kwargs)
+                        with self._public_futures_io_lock:
+                            return fn(*args, **kwargs)
 
                     oi_chg_pct = 0.0
                     try:
-                        oi_hist = ex.fapiDataGetOpenInterestHist(
-                            {"symbol": market_sym, "period": "5m", "limit": 6}
+                        oi_hist = _call(
+                            "fapiDataGetOpenInterestHist",
+                            {"symbol": market_sym, "period": "5m", "limit": 6},
                         )
-                        if oi_hist and len(oi_hist) >= 2:
+                        if isinstance(oi_hist, list) and len(oi_hist) >= 2:
                             oi_0 = float(oi_hist[0].get("sumOpenInterest") or 0.0)
                             oi_1 = float(oi_hist[-1].get("sumOpenInterest") or 0.0)
                             if oi_0 > 0:
@@ -1692,10 +1864,11 @@ class DashboardState:
 
                     top_ls_delta = 0.0
                     try:
-                        top_pos = ex.fapiDataGetTopLongShortPositionRatio(
-                            {"symbol": market_sym, "period": "5m", "limit": 6}
+                        top_pos = _call(
+                            "fapiDataGetTopLongShortPositionRatio",
+                            {"symbol": market_sym, "period": "5m", "limit": 6},
                         )
-                        if top_pos and len(top_pos) >= 2:
+                        if isinstance(top_pos, list) and len(top_pos) >= 2:
                             r_0 = float(top_pos[0].get("longShortRatio") or 1.0)
                             r_1 = float(top_pos[-1].get("longShortRatio") or 1.0)
                             top_ls_delta = r_1 - r_0
@@ -1715,11 +1888,14 @@ class DashboardState:
                             return sym, micro_sig, False
 
                     try:
-                        klines = ex.fapiPublicGetKlines(
-                            {"symbol": market_sym, "interval": "5m", "limit": 37}
+                        klines = _call(
+                            "fapiPublicGetKlines",
+                            {"symbol": market_sym, "interval": "5m", "limit": 37},
                         )
-                        ob = ex.fetch_order_book(perp_sym, limit=20)
+                        ob = _call("fetch_order_book", perp_sym, limit=20)
                     except Exception:  # noqa: BLE001
+                        if is_real_binance:
+                            self._whale_thread_local.ex = None
                         return sym, None, True
 
                     latency_ms = (time.monotonic() - t0) * 1000.0
@@ -2158,26 +2334,35 @@ class DashboardState:
     def _label_signal_ledger(self) -> None:
         now_ms = int(time.time() * 1000)
         cutoff = now_ms - (60 + 15) * 60_000
+        expire_cutoff = cutoff - 2 * 3600 * 1000
         try:
             rows = self._db.get_unlabeled_signals(cutoff, limit=200)
         except Exception:  # noqa: BLE001
             return
+        expired_ids: list[int] = []
         for r in rows:
             sym = str(r["symbol"])
             ts = int(r["ts_ms"])
+            rid = int(r["id"])
             bars = self._db.get_micro_bars(
                 sym, start_ms=ts - 40 * 60_000, end_ms=ts + 70 * 60_000
             )
             if len(bars) < 20:
+                if ts <= expire_cutoff:
+                    expired_ids.append(rid)
                 continue
             dfi = pd.DataFrame(bars).sort_values("ts_ms").set_index("ts_ms")
             ms = dfi.index.to_numpy()
             pos = int(np.searchsorted(ms, ts, side="right")) - 1
             if pos < 0:
+                if ts <= expire_cutoff:
+                    expired_ids.append(rid)
                 continue
             entry_ts = int(ms[pos])
             atr = atr_1m(dfi.iloc[: pos + 1], 14)
             if atr <= 0.0:
+                if ts <= expire_cutoff:
+                    expired_ids.append(rid)
                 continue
             lbl = label_triple_barrier(
                 dfi,
@@ -2187,10 +2372,12 @@ class DashboardState:
                 horizon_min=int(r["horizon_min"]),
             )
             if lbl is None:
+                if ts <= expire_cutoff:
+                    expired_ids.append(rid)
                 continue
             try:
                 self._db.update_signal_labels(
-                    int(r["id"]),
+                    rid,
                     {
                         "label": lbl.label,
                         "label_touched": lbl.touched,
@@ -2203,6 +2390,11 @@ class DashboardState:
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.debug("label update failed: %s", exc)
+        if expired_ids:
+            try:
+                self._db.mark_signals_expired(expired_ids)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("mark_signals_expired failed: %s", exc)
 
     def get_micro_snapshot(self) -> dict[str, object]:
         if self._micro_feed is None:
@@ -2335,6 +2527,11 @@ class DashboardState:
         now = time.monotonic()
         if self._ws_feed is not None and self._ws_feed.is_fresh():
             ws_ticks = self._ws_feed.get_latest_tickers()
+            ws_funding = self._ws_feed.get_latest_funding_rates()
+            with self._lock:
+                if ws_funding:
+                    self._funding_rates_pct.update(ws_funding)
+                rates_copy = dict(self._funding_rates_pct)
             ws_markets: list[MarketTicker] = []
             for sym in DEFAULT_SYMBOLS:
                 tick = ws_ticks.get(sym)
@@ -2360,17 +2557,11 @@ class DashboardState:
                         high_24h=round(tick.high_24h, digits),
                         low_24h=round(tick.low_24h, digits),
                         quote_volume_24h=tick.quote_volume_24h,
-                        funding_rate_pct=self._funding_rates_pct.get(sym, 0.01),
+                        funding_rate_pct=rates_copy.get(sym, 0.01),
                         sparkline=list(spark),
                     )
                 )
             if ws_markets:
-                ws_funding = self._ws_feed.get_latest_funding_rates()
-                if ws_funding:
-                    with self._lock:
-                        self._funding_rates_pct.update(ws_funding)
-                    for m in ws_markets:
-                        m.funding_rate_pct = self._funding_rates_pct.get(m.symbol, 0.01)
                 self._cached_markets = ws_markets
                 self._last_market_fetch_ts = now
                 self._market_source = "BINANCE WebSocket 实时推送"
@@ -2421,6 +2612,8 @@ class DashboardState:
                     else:
                         spark.append(round(last_p, 4))
 
+                    with self._lock:
+                        rates_copy = dict(self._funding_rates_pct)
                     markets.append(
                         MarketTicker(
                             symbol=sym,
@@ -2433,7 +2626,7 @@ class DashboardState:
                                 float(t.get("low") or last_p), 4 if last_p < 10 else 2
                             ),
                             quote_volume_24h=round(float(t.get("quoteVolume") or 0.0), 0),
-                            funding_rate_pct=self._funding_rates_pct.get(sym, 0.01),
+                            funding_rate_pct=rates_copy.get(sym, 0.01),
                             sparkline=list(spark),
                         )
                     )
@@ -2500,12 +2693,25 @@ class DashboardState:
         self,
         exchange: ccxt.Exchange,
     ) -> tuple[list[MarketTicker], list[BalanceItem], float]:
-        use_public_ws = self._sandbox or self._exchange_id == "binance"
+        use_public_ws = (not self._sandbox) and self._exchange_id == "binance"
         markets = self._fetch_public_markets() if use_public_ws else None
         price_map: dict[str, float] = {}
 
         if markets is None:
-            tickers_raw = exchange.fetch_tickers(DEFAULT_SYMBOLS)
+            tickers_raw: dict[str, dict[str, object]] = {}
+            try:
+                tickers_raw = exchange.fetch_tickers(DEFAULT_SYMBOLS) or {}
+            except Exception:  # noqa: BLE001
+                if hasattr(exchange, "fetch_ticker"):
+                    for sym in DEFAULT_SYMBOLS:
+                        try:
+                            t_one = exchange.fetch_ticker(sym)
+                            if isinstance(t_one, dict):
+                                tickers_raw[sym] = t_one
+                        except Exception:  # noqa: BLE001
+                            continue
+            with self._lock:
+                rates_copy = dict(self._funding_rates_pct)
             markets = []
             for sym in DEFAULT_SYMBOLS:
                 t = tickers_raw.get(sym)
@@ -2525,11 +2731,16 @@ class DashboardState:
                         high_24h=round(float(t.get("high") or last_p), 4 if last_p < 10 else 2),
                         low_24h=round(float(t.get("low") or last_p), 4 if last_p < 10 else 2),
                         quote_volume_24h=round(float(t.get("quoteVolume") or 0.0), 0),
-                        funding_rate_pct=self._funding_rates_pct.get(sym, 0.01),
+                        funding_rate_pct=rates_copy.get(sym, 0.01),
                         sparkline=list(self._sparklines[sym]),
                     )
                 )
-            self._market_source = f"{self._exchange_id.upper()} 实时行情"
+            if markets:
+                self._market_source = f"{self._exchange_id.upper()} 实时行情"
+            else:
+                pub_fallback = self._fetch_public_markets()
+                if pub_fallback:
+                    markets = pub_fallback
 
         for m in markets:
             price_map[m.symbol.split("/")[0]] = m.price
@@ -2538,6 +2749,7 @@ class DashboardState:
         need_account_rest = (
             self._account_dirty
             or not self._cached_live_balances
+            or not self._last_positions_fetch_ok
             or (now - self._last_account_rest_ts) >= 10.0
         )
         if not need_account_rest:
@@ -2548,11 +2760,61 @@ class DashboardState:
             )
 
         bal_raw = exchange.fetch_balance()
-        totals = bal_raw.get("total", {}) or {}
-        frees = bal_raw.get("free", {}) or {}
-        useds = bal_raw.get("used", {}) or {}
+        totals = dict(bal_raw.get("total", {}) or {})
+        frees = dict(bal_raw.get("free", {}) or {})
+        useds = dict(bal_raw.get("used", {}) or {})
 
-        stablecoins = {"USDT", "USDC", "BUSD", "USD", "FDUSD", "TUSD"}
+        bal_info = bal_raw.get("info") if isinstance(bal_raw, dict) else None
+        has_binance_assets = isinstance(bal_info, dict) and isinstance(
+            bal_info.get("assets"), list
+        )
+        if self._market_type == "future" and has_binance_assets:
+            for item in bal_info["assets"]:  # type: ignore[index]
+                if not isinstance(item, dict):
+                    continue
+                asset_name = str(item.get("asset") or "").strip().upper()
+                if not asset_name:
+                    continue
+                if float(totals.get(asset_name) or 0.0) <= 1e-8:
+                    raw_tot = item.get("marginBalance")
+                    if raw_tot in (None, ""):
+                        raw_tot = item.get("walletBalance")
+                    if raw_tot not in (None, ""):
+                        try:
+                            tot_f = float(raw_tot)
+                        except (TypeError, ValueError):
+                            tot_f = 0.0
+                        if tot_f > 1e-8:
+                            totals[asset_name] = tot_f
+                            if asset_name not in frees and item.get("availableBalance") not in (
+                                None,
+                                "",
+                            ):
+                                try:
+                                    frees[asset_name] = float(item["availableBalance"])
+                                except (TypeError, ValueError):
+                                    pass
+                            if asset_name not in useds and item.get("initialMargin") not in (
+                                None,
+                                "",
+                            ):
+                                try:
+                                    useds[asset_name] = float(item["initialMargin"])
+                                except (TypeError, ValueError):
+                                    pass
+
+        stablecoins = {
+            "USDT",
+            "USDC",
+            "BUSD",
+            "USD",
+            "FDUSD",
+            "TUSD",
+            "BFUSD",
+            "BNFCR",
+            "LDUSDT",
+            "USDE",
+        }
         missing_assets = [
             asset
             for asset, val in totals.items()
@@ -2563,22 +2825,31 @@ class DashboardState:
 
         now = time.monotonic()
         if missing_assets and (now - self._last_extra_price_ts) > 15.0:
-            pricing_ex = self._public_exchange or exchange
+            pricing_ex = exchange if self._sandbox else (self._public_exchange or exchange)
             extra_syms = [f"{a}/USDT" for a in missing_assets[:30]]
+            extra_tickers: dict[str, dict[str, object]] = {}
             try:
-                extra_tickers = pricing_ex.fetch_tickers(extra_syms)
-                for sym, t in extra_tickers.items():
-                    p = float(t.get("last") or t.get("close") or 0.0)
-                    if p > 0:
-                        self._extra_price_cache[sym.split("/")[0]] = p
+                extra_tickers = pricing_ex.fetch_tickers(extra_syms) or {}
             except Exception:  # noqa: BLE001
-                pass
+                if hasattr(pricing_ex, "fetch_ticker"):
+                    for sym in extra_syms:
+                        try:
+                            t_one = pricing_ex.fetch_ticker(sym)
+                            if isinstance(t_one, dict):
+                                extra_tickers[sym] = t_one
+                        except Exception:  # noqa: BLE001
+                            continue
+            for sym, t in extra_tickers.items():
+                p = float(t.get("last") or t.get("close") or 0.0)
+                if p > 0:
+                    self._extra_price_cache[sym.split("/")[0]] = p
             self._last_extra_price_ts = now
 
         price_map.update(self._extra_price_cache)
 
         balances: list[BalanceItem] = []
         total_usd = 0.0
+        usdt_usd = 0.0
         for asset, tot_val in totals.items():
             tot = float(tot_val or 0.0)
             if tot <= 1e-8:
@@ -2587,6 +2858,8 @@ class DashboardState:
             used_v = float(useds.get(asset, 0.0) or 0.0)
             usd_val = tot if asset in stablecoins else tot * price_map.get(asset, 0.0)
             total_usd += usd_val
+            if asset == "USDT":
+                usdt_usd = usd_val
             balances.append(
                 BalanceItem(
                     asset=asset,
@@ -2598,10 +2871,6 @@ class DashboardState:
                 )
             )
 
-        if (now - self._last_trades_fetch_ts) > 30.0:
-            self._refresh_live_trades(exchange)
-            self._last_trades_fetch_ts = now
-
         free_usdt = float(frees.get("USDT", 0.0) or 0.0)
         if free_usdt > 1.0:
             self._live_available_capital = round(free_usdt, 2)
@@ -2609,35 +2878,32 @@ class DashboardState:
             free_stables = sum(float(frees.get(s, 0.0) or 0.0) for s in stablecoins)
             self._live_available_capital = round(free_stables, 2)
 
-        positions = self._fetch_live_positions(exchange)
-        self._cached_live_positions = positions
+        fetched_positions = self._fetch_live_positions(exchange)
+        if fetched_positions is None:
+            self._last_positions_fetch_ok = False
+            positions = list(self._cached_live_positions)
+        else:
+            self._last_positions_fetch_ok = True
+            self._cached_live_positions = fetched_positions
+            positions = fetched_positions
+
         if self._market_type == "future":
-            bal_info = bal_raw.get("info") if isinstance(bal_raw, dict) else None
             margin_bal = 0.0
-            wallet_bal = 0.0
-            has_binance_assets = isinstance(bal_info, dict) and isinstance(
-                bal_info.get("assets"), list
-            )
-            if isinstance(bal_info, dict):
-                if bal_info.get("totalMarginBalance"):
-                    try:
-                        margin_bal = float(bal_info["totalMarginBalance"])
-                    except (TypeError, ValueError):
-                        margin_bal = 0.0
-                if bal_info.get("totalWalletBalance"):
-                    try:
-                        wallet_bal = float(bal_info["totalWalletBalance"])
-                    except (TypeError, ValueError):
-                        wallet_bal = 0.0
+            if isinstance(bal_info, dict) and bal_info.get("totalMarginBalance"):
+                try:
+                    margin_bal = float(bal_info["totalMarginBalance"])
+                except (TypeError, ValueError):
+                    margin_bal = 0.0
 
             usdt_tot = float(totals.get("USDT", 0.0) or 0.0)
-            if margin_bal > 0.0 and wallet_bal > 0.0:
-                if abs(usdt_tot - margin_bal) <= 1e-2:
-                    pass  # CCXT Binance totals["USDT"] already uses marginBalance
-                elif abs(usdt_tot - wallet_bal) <= 1e-2:
-                    total_usd = max(0.0, total_usd + (margin_bal - wallet_bal))
-            elif margin_bal > 0.0 and not has_binance_assets:
-                total_usd = max(0.0, (total_usd - usdt_tot) + margin_bal)
+            non_usdt_usd = max(0.0, total_usd - usdt_usd)
+            if margin_bal > 0.0:
+                # Preserve multi-asset sums when info.totalMarginBalance is USDT-only
+                # while separate non-USDT margin assets (e.g. USDC) exist in assets[].
+                if has_binance_assets and non_usdt_usd > 1.0 and abs(usdt_tot - margin_bal) <= 1e-2:
+                    pass
+                else:
+                    total_usd = max(0.0, margin_bal)
             elif positions and not has_binance_assets:
                 total_usd = max(
                     0.0, total_usd + sum(float(p.unrealized_pnl) for p in positions)
@@ -2656,35 +2922,80 @@ class DashboardState:
         self._account_dirty = False
         return markets, trimmed, rounded_eq
 
+    def _convert_fee_to_usdt(
+        self, fee_cost: float, fee_ccy: str, sym: str, trade_price: float
+    ) -> float:
+        if fee_cost <= 0.0:
+            return 0.0
+        ccy = fee_ccy.strip().upper()
+        if not ccy or ccy in {
+            "USDT", "USDC", "BUSD", "USD", "FDUSD", "TUSD", "BFUSD", "BNFCR", "LDUSDT", "USDE"
+        }:
+            return fee_cost
+        base_asset = sym.split("/")[0] if "/" in sym else ""
+        if ccy == base_asset and trade_price > 0.0:
+            return fee_cost * trade_price
+        px = self._lookup_asset_usd_price(ccy)
+        return fee_cost * px if px > 0.0 else 0.0
+
+    def _refresh_live_trades_async(self, exchange: ccxt.Exchange) -> None:
+        now = time.monotonic()
+        if self._trades_fetching or (now - self._last_trades_fetch_ts) <= 30.0:
+            return
+        self._trades_fetching = True
+
+        def _worker() -> None:
+            try:
+                self._refresh_live_trades(exchange)
+                self._last_trades_fetch_ts = time.monotonic()
+            except Exception:  # noqa: BLE001
+                self._last_trades_fetch_ts = time.monotonic() - 15.0
+            finally:
+                self._trades_fetching = False
+
+        threading.Thread(target=_worker, name="quant-trades-refresh", daemon=True).start()
+
     def _refresh_live_trades(self, exchange: ccxt.Exchange) -> None:
         logs: list[ExecutionLog] = []
         total_fee = 0.0
+        seen_ids: set[str] = set()
         for sym in DEFAULT_SYMBOLS:
             query_sym = f"{sym}:USDT" if self._market_type == "future" else sym
+            trades: list[dict[str, object]] = []
             try:
-                trades = exchange.fetch_my_trades(query_sym, limit=25)
+                with self._exchange_io_lock:
+                    trades = exchange.fetch_my_trades(query_sym, limit=100) or []
             except Exception:  # noqa: BLE001
                 if query_sym != sym:
                     try:
-                        trades = exchange.fetch_my_trades(sym, limit=25)
+                        with self._exchange_io_lock:
+                            trades = exchange.fetch_my_trades(sym, limit=100) or []
                     except Exception:  # noqa: BLE001
                         continue
                 else:
                     continue
             for tr in trades:
+                tid = str(tr.get("id") or "")
+                if tid:
+                    dedup_key = f"{sym}:{tid}"
+                    if dedup_key in seen_ids:
+                        continue
+                    seen_ids.add(dedup_key)
                 ts_ms = tr.get("timestamp")
                 if ts_ms is not None and int(ts_ms) < self._live_reset_epoch_ms:
                     continue
                 ts_int = int(ts_ms) if ts_ms else now_epoch_ms()
                 ts_str = format_md_hms(ts_int)
-                fee_obj = tr.get("fee") or {}
-                fee_cost = float(fee_obj.get("cost") or 0.0)
-                total_fee += fee_cost
-                side_raw = str(tr.get("side") or "buy").upper()
-                side: Literal["BUY", "SELL"] = "SELL" if side_raw == "SELL" else "BUY"
                 tr_price = float(tr.get("price") or 0.0)
                 tr_qty = float(tr.get("amount") or 0.0)
                 tr_notional = float(tr.get("cost") or (tr_price * tr_qty))
+                fee_obj = tr.get("fee") or {}
+                fee_cost_raw = float(fee_obj.get("cost") or 0.0)
+                fee_ccy = str(fee_obj.get("currency") or "USDT")
+                fee_cost = self._convert_fee_to_usdt(fee_cost_raw, fee_ccy, sym, tr_price)
+                total_fee += fee_cost
+                side_raw = str(tr.get("side") or "buy").upper()
+                side: Literal["BUY", "SELL"] = "SELL" if side_raw == "SELL" else "BUY"
                 fee_pct = round((fee_cost / tr_notional) * 100.0, 4) if tr_notional > 0 else 0.0
                 logs.append(
                     ExecutionLog(
@@ -2708,8 +3019,9 @@ class DashboardState:
                     )
                 )
         logs.sort(key=lambda item: (item.timestamp_ms, item.timestamp), reverse=True)
-        self._live_account_logs = deque(logs[:50], maxlen=50)
-        self._live_account_fees = round(total_fee, 4)
+        with self._lock:
+            self._live_account_logs = deque(logs[:50], maxlen=50)
+            self._live_account_fees = round(total_fee, 4)
 
     def _overlay_strategy_positions(
         self, balances: list[BalanceItem], prices: dict[str, float]
@@ -2752,8 +3064,12 @@ class DashboardState:
         balances.sort(key=lambda b: (abs(b.strategy_pos) > 0, b.usd_value), reverse=True)
         return balances[:24]
 
-    def _fetch_live_positions(self, exchange: ccxt.Exchange) -> list[PositionItem]:
-        """Fetch real open perpetual futures positions when connected in futures mode."""
+    def _fetch_live_positions(self, exchange: ccxt.Exchange) -> list[PositionItem] | None:
+        """Fetch real open perpetual futures positions when connected in futures mode.
+
+        Returns ``None`` on transient transport/API errors so callers preserve the
+        cached positions and skip reconciliation rather than wiping ledgers.
+        """
         if self._market_type != "future":
             return []
         if not hasattr(exchange, "fetch_positions"):
@@ -2762,7 +3078,7 @@ class DashboardState:
         try:
             raw_positions = exchange.fetch_positions()
         except Exception:  # noqa: BLE001
-            return []
+            return None
 
         for p in raw_positions or []:
             contracts = float(p.get("contracts") or 0.0)
@@ -2862,39 +3178,66 @@ class DashboardState:
 
         实盘（非 sandbox/testnet）账户为只读监控模式：禁止撤单等账户级写操作。
         """
-        exchange = self._exchange
-        if exchange is None or self._mode != "live":
-            return False
-        if not self._sandbox:
-            self._last_error = (
-                f"实盘只读模式禁止手动撤单 ({symbol} #{order_id})，"
-                "请切换到 Testnet 沙箱或在交易所操作"
-            )
-            return False
-        target_sym = (
-            f"{symbol}:USDT"
-            if self._market_type == "future" and ":" not in symbol
-            else symbol
-        )
-        known = next((x for x in self._live_open_orders if x.order_id == order_id), None)
-        is_cond = bool(
-            known
-            and (
-                known.order_type in ALGO_ORDER_TYPES
-                or "STOP" in known.order_type
-                or "TAKE_PROFIT" in known.order_type
-            )
-        )
-        try:
-            LiveStrategyEngine._cancel_order_compat(
-                exchange, order_id, target_sym, is_conditional=is_cond
-            )
-            self._refresh_open_orders(exchange)
-            self._invalidate_snapshot_cache()
-            return True
-        except Exception as exc:  # noqa: BLE001
-            self._last_error = f"撤单失败 ({symbol} #{order_id}): {exc}"
-            return False
+        with self._step_lock:
+            with self._exchange_io_lock:
+                exchange = self._exchange
+                if exchange is None or self._mode != "live":
+                    return False
+                if not self._sandbox:
+                    self._last_error = (
+                        f"实盘只读模式禁止手动撤单 ({symbol} #{order_id})，"
+                        "请切换到 Testnet 沙箱或在交易所操作"
+                    )
+                    return False
+                target_sym = (
+                    f"{symbol}:USDT"
+                    if self._market_type == "future" and ":" not in symbol
+                    else symbol
+                )
+                known = next(
+                    (x for x in self._live_open_orders if x.order_id == order_id), None
+                )
+                is_cond = False
+                if known is not None:
+                    is_cond = (
+                        known.order_type in ALGO_ORDER_TYPES
+                        or "STOP" in known.order_type
+                        or "TAKE_PROFIT" in known.order_type
+                    )
+                else:
+                    try:
+                        merged = LiveStrategyEngine._fetch_open_orders_merged(
+                            exchange,
+                            target_sym,
+                            include_conditional=(self._market_type == "future"),
+                        )
+                        for o, flag_cond in merged:
+                            if str(o.get("id") or "") == order_id:
+                                info = (
+                                    o.get("info") if isinstance(o.get("info"), dict) else {}
+                                )
+                                otype = str(
+                                    o.get("type") or info.get("orderType") or ""
+                                ).upper()
+                                is_cond = bool(
+                                    flag_cond
+                                    or otype in ALGO_ORDER_TYPES
+                                    or "STOP" in otype
+                                    or "TAKE_PROFIT" in otype
+                                )
+                                break
+                    except Exception:  # noqa: BLE001
+                        pass
+                try:
+                    LiveStrategyEngine._cancel_order_compat(
+                        exchange, order_id, target_sym, is_conditional=is_cond
+                    )
+                    self._refresh_open_orders(exchange)
+                    self._invalidate_snapshot_cache()
+                    return True
+                except Exception as exc:  # noqa: BLE001
+                    self._last_error = f"撤单失败 ({symbol} #{order_id}): {exc}"
+                    return False
 
     @staticmethod
     def _base_symbol(sym: str) -> str:
@@ -3067,12 +3410,14 @@ class DashboardState:
         return {"ok": not errors, "canceled": canceled, "errors": errors}
 
     def _attach_market_indicators(self, markets: list[MarketTicker]) -> list[MarketTicker]:
+        with self._lock:
+            whale_copy = dict(self._whale_signals)
         for m in markets:
             ind = self._engine.get_market_indicators(m.symbol)
             m.tech_signal = ind.signal_label
             m.tech_tone = ind.signal_tone
             m.tech_detail = ind.detail
-            w = self._whale_signals.get(m.symbol)
+            w = whale_copy.get(m.symbol)
             if w is not None:
                 m.whale_signal = w.label
                 m.whale_tone = w.tone
@@ -3083,7 +3428,15 @@ class DashboardState:
         self, positions: list[PositionItem], repair: bool = False
     ) -> ReconcileReport:
         """Reconcile strategy expected positions vs exchange positions; repair only in sandbox."""
-        open_syms = {o.symbol for o in self._live_open_orders}
+        # Protective STOP/TAKE_PROFIT conditional orders sit on the exchange alongside
+        # open hedged legs; never treat them as in-flight fills that mask drift.
+        open_syms = {
+            o.symbol
+            for o in self._live_open_orders
+            if o.order_type not in ALGO_ORDER_TYPES
+            and "STOP" not in o.order_type
+            and "TAKE_PROFIT" not in o.order_type
+        }
         report = self._reconciler.reconcile(
             self._engine.strategies,
             positions,
@@ -3176,6 +3529,18 @@ class DashboardState:
         with self._step_lock:
             with self._exchange_io_lock:
                 positions = self._fetch_live_positions(self._exchange)
+                if positions is None:
+                    self._last_positions_fetch_ok = False
+                    rep = ReconcileReport(
+                        status="ERROR",
+                        summary="读取交易所持仓失败（已跳过对账以保护策略账本）",
+                        checked_at=_now_iso(),
+                    )
+                    self._last_reconcile_report = rep
+                    self._invalidate_snapshot_cache()
+                    return rep
+                self._last_positions_fetch_ok = True
+                self._cached_live_positions = positions
                 self._refresh_open_orders(self._exchange)
             report = self._run_reconcile(positions, repair=repair)
             self._invalidate_snapshot_cache()
@@ -3202,11 +3567,124 @@ class DashboardState:
         self._run_realtime_jobs()
         return snap
 
+    def _render_live_snapshot(
+        self,
+        markets: list[MarketTicker],
+        balances: list[BalanceItem],
+        positions: list[PositionItem],
+        total_eq: float,
+    ) -> DashboardSnapshot:
+        avail_cap = self.current_available_capital()
+        eq_values = [pt.equity for pt in self._live_equity_history]
+        eq_stats = self._get_live_equity_stats()
+        risk_st = self._risk_guard.status()
+        first_eq = (
+            eq_stats["first_equity"]
+            if eq_stats["first_equity"] > 0.0
+            else (eq_values[0] if eq_values else total_eq)
+        )
+        total_ret_pct = (
+            round(((total_eq / first_eq) - 1.0) * 100.0, 2) if first_eq > 0.0 else 0.0
+        )
+        peak_eq = max(
+            eq_stats["peak_equity"],
+            risk_st.peak_equity,
+            max(eq_values) if eq_values else 0.0,
+            total_eq,
+        )
+        current_dd_pct = (
+            round(((peak_eq - total_eq) / peak_eq) * 100.0, 2) if peak_eq > 0.0 else 0.0
+        )
+        max_dd_pct = round(
+            max(eq_stats["max_drawdown_pct"], current_dd_pct, self._calc_max_dd(eq_values)),
+            2,
+        )
+        today_start_eq = (
+            eq_stats["today_start_equity"]
+            if eq_stats["today_start_equity"] > 0.0
+            else (
+                risk_st.daily_start_equity
+                if risk_st.daily_start_equity > 0.0
+                else (eq_values[0] if eq_values else total_eq)
+            )
+        )
+        daily_pnl = round(total_eq - today_start_eq, 2)
+        daily_pct = (
+            round((daily_pnl / today_start_eq) * 100.0, 2) if today_start_eq > 0.0 else 0.0
+        )
+        positions_upnl = round(sum(float(p.unrealized_pnl) for p in positions), 2)
+        strat_items = [_to_strategy_item(s) for s in self._engine.strategies]
+        alloc_total = round(sum(s.allocated_capital for s in strat_items), 2)
+        rem_cap = round(max(0.0, avail_cap - alloc_total), 2)
+        total_fees = round(self._live_account_fees + self._engine.total_strategy_fees, 2)
+
+        return DashboardSnapshot(
+            connection=self._connection_status(),
+            pnl=PnLSummary(
+                total_equity=total_eq,
+                available_capital=avail_cap,
+                allocated_capital_total=alloc_total,
+                remaining_capital=rem_cap,
+                daily_pnl=daily_pnl,
+                daily_pnl_pct=daily_pct,
+                total_return_pct=total_ret_pct,
+                strategy_pnl=self._engine.active_strategy_pnl,
+                strategy_pnl_all=self._engine.total_strategy_pnl,
+                strategy_unrealized_pnl=self._engine.active_strategy_unrealized_pnl,
+                active_strategies_count=self._engine.active_strategies_count,
+                positions_unrealized_pnl=positions_upnl,
+                market_leader=self._find_market_leader(markets),
+                max_drawdown_pct=max_dd_pct,
+                sharpe_ratio=self._calc_sharpe(eq_values),
+                total_fees=total_fees,
+            ),
+            equity_curve=list(self._live_equity_history),
+            balances=balances,
+            positions=positions,
+            open_orders=list(self._live_open_orders),
+            markets=markets,
+            strategies=strat_items,
+            logs=self._merged_logs(),
+        )
+
+    def _build_cached_live_snapshot(self) -> DashboardSnapshot:
+        """Build a live-mode fallback snapshot from cached live state (never Demo $20k)."""
+        markets = [m.model_copy() for m in self._cached_markets] if self._cached_markets else []
+        if not markets:
+            for sym in DEFAULT_SYMBOLS:
+                p = float(self._prices.get(sym, 0.0))
+                chg = float(self._changes_24h.get(sym, 0.0))
+                spark = list(self._sparklines.get(sym, ()))
+                markets.append(
+                    MarketTicker(
+                        symbol=sym,
+                        price=round(p, 4 if p < 10 else 2),
+                        change_24h_pct=round(chg, 2),
+                        high_24h=round(max(spark) if spark else p, 4 if p < 10 else 2),
+                        low_24h=round(min(spark) if spark else p, 4 if p < 10 else 2),
+                        quote_volume_24h=0.0,
+                        funding_rate_pct=0.01,
+                        sparkline=spark,
+                    )
+                )
+        markets = self._attach_market_indicators(markets)
+        balances = [b.model_copy() for b in self._cached_live_balances]
+        positions = list(self._cached_live_positions)
+        total_eq = (
+            self._cached_live_total_eq
+            if self._cached_live_total_eq > 0.0
+            else (self._live_equity_history[-1].equity if self._live_equity_history else 0.0)
+        )
+        return self._render_live_snapshot(markets, balances, positions, total_eq)
+
     def _step_once_locked(self) -> DashboardSnapshot:
         exchange = self._exchange
         if self._resetting:
+            if self._mode == "live":
+                return self._build_cached_live_snapshot()
             return self._build_demo_snapshot(advance=False)
         if self._mode == "live" and exchange is not None:
+            self._tick_error = None
             try:
                 now = time.monotonic()
                 with self._exchange_io_lock:
@@ -3214,21 +3692,31 @@ class DashboardState:
                     positions = list(self._cached_live_positions)
                     if (now - self._last_open_orders_ts) > 6.0:
                         self._refresh_open_orders(exchange)
-                if self._market_type == "future" and (now - self._last_reconcile_ts) >= 30.0:
+                if (
+                    self._market_type == "future"
+                    and self._last_positions_fetch_ok
+                    and (now - self._last_reconcile_ts) >= 30.0
+                ):
                     self._run_reconcile(positions, repair=False)
                 avail_cap = self.current_available_capital()
                 self._engine.sync_capital_pool(avail_cap)
                 # Drive real-time strategies against live market prices!
+                self._refresh_live_trades_async(exchange)
                 self._refresh_futures_pro_targets_async()
                 self._refresh_whale_from_micro()
                 self._refresh_whale_flow_async()
+                with self._lock:
+                    funding_copy = dict(self._funding_rates_pct)
+                    fpro_copy = dict(self._futures_pro_targets)
+                    fusion_copy = dict(self._fusion_targets)
+                    whale_copy = dict(self._whale_signals)
                 self._engine.on_market_tick(
                     self._prices,
                     self._changes_24h,
-                    funding_rates_pct=self._funding_rates_pct,
-                    futures_pro_targets=dict(self._futures_pro_targets),
-                    fusion_targets=dict(self._fusion_targets),
-                    whale_signals=dict(self._whale_signals),
+                    funding_rates_pct=funding_copy,
+                    futures_pro_targets=fpro_copy,
+                    fusion_targets=fusion_copy,
+                    whale_signals=whale_copy,
                     micro_closes_1m=self._collect_micro_closes_1m(),
                     exchange=exchange,
                     is_sandbox=self._sandbox,
@@ -3254,87 +3742,18 @@ class DashboardState:
                     self._save_runtime_state()
                 total_fees = round(self._live_account_fees + self._engine.total_strategy_fees, 2)
                 self._evaluate_risk_and_record(total_eq, total_fees)
-                self._last_error = None
-                notify_err = self._notifier.last_error
-                if notify_err:
+                if self._tick_error is not None:
+                    self._last_error = self._tick_error
+                elif self._notifier.last_error:
                     # Webhook 发送失败/缺 Chat ID 让其在状态里可见
-                    self._last_error = notify_err
+                    self._last_error = self._notifier.last_error
+                else:
+                    self._last_error = None
             except Exception as exc:  # noqa: BLE001
                 self._last_error = f"实时刷新异常（保留最近数据）: {exc}"
-                return self._build_demo_snapshot(advance=False)
+                return self._build_cached_live_snapshot()
 
-            eq_values = [pt.equity for pt in self._live_equity_history]
-            eq_stats = self._get_live_equity_stats()
-            risk_st = self._risk_guard.status()
-            first_eq = (
-                eq_stats["first_equity"]
-                if eq_stats["first_equity"] > 0.0
-                else (eq_values[0] if eq_values else total_eq)
-            )
-            total_ret_pct = (
-                round(((total_eq / first_eq) - 1.0) * 100.0, 2) if first_eq > 0.0 else 0.0
-            )
-            peak_eq = max(
-                eq_stats["peak_equity"],
-                risk_st.peak_equity,
-                max(eq_values) if eq_values else 0.0,
-                total_eq,
-            )
-            current_dd_pct = (
-                round(((peak_eq - total_eq) / peak_eq) * 100.0, 2) if peak_eq > 0.0 else 0.0
-            )
-            max_dd_pct = round(
-                max(eq_stats["max_drawdown_pct"], current_dd_pct, self._calc_max_dd(eq_values)),
-                2,
-            )
-            today_start_eq = (
-                eq_stats["today_start_equity"]
-                if eq_stats["today_start_equity"] > 0.0
-                else (
-                    risk_st.daily_start_equity
-                    if risk_st.daily_start_equity > 0.0
-                    else (eq_values[0] if eq_values else total_eq)
-                )
-            )
-            daily_pnl = round(total_eq - today_start_eq, 2)
-            daily_pct = (
-                round((daily_pnl / today_start_eq) * 100.0, 2)
-                if today_start_eq > 0.0
-                else 0.0
-            )
-            positions_upnl = round(sum(float(p.unrealized_pnl) for p in positions), 2)
-            strat_items = [_to_strategy_item(s) for s in self._engine.strategies]
-            alloc_total = round(sum(s.allocated_capital for s in strat_items), 2)
-            rem_cap = round(max(0.0, avail_cap - alloc_total), 2)
-
-            return DashboardSnapshot(
-                connection=self._connection_status(),
-                pnl=PnLSummary(
-                    total_equity=total_eq,
-                    available_capital=avail_cap,
-                    allocated_capital_total=alloc_total,
-                    remaining_capital=rem_cap,
-                    daily_pnl=daily_pnl,
-                    daily_pnl_pct=daily_pct,
-                    total_return_pct=total_ret_pct,
-                    strategy_pnl=self._engine.active_strategy_pnl,
-                    strategy_pnl_all=self._engine.total_strategy_pnl,
-                    strategy_unrealized_pnl=self._engine.active_strategy_unrealized_pnl,
-                    active_strategies_count=self._engine.active_strategies_count,
-                    positions_unrealized_pnl=positions_upnl,
-                    market_leader=self._find_market_leader(markets),
-                    max_drawdown_pct=max_dd_pct,
-                    sharpe_ratio=self._calc_sharpe(eq_values),
-                    total_fees=total_fees,
-                ),
-                equity_curve=list(self._live_equity_history),
-                balances=balances,
-                positions=positions,
-                open_orders=list(self._live_open_orders),
-                markets=markets,
-                strategies=strat_items,
-                logs=self._merged_logs(),
-            )
+            return self._render_live_snapshot(markets, balances, positions, total_eq)
 
         return self._build_demo_snapshot(advance=True)
 
@@ -3351,13 +3770,18 @@ class DashboardState:
                     self._sparklines[sym].append(round(self._prices[sym], 4))
 
             self._refresh_whale_from_micro()
+            with self._lock:
+                funding_copy = dict(self._funding_rates_pct)
+                fpro_copy = dict(self._futures_pro_targets)
+                fusion_copy = dict(self._fusion_targets)
+                whale_copy = dict(self._whale_signals)
             self._engine.on_market_tick(
                 self._prices,
                 self._changes_24h,
-                funding_rates_pct=self._funding_rates_pct,
-                futures_pro_targets=dict(self._futures_pro_targets),
-                fusion_targets=dict(self._fusion_targets),
-                whale_signals=dict(self._whale_signals),
+                funding_rates_pct=funding_copy,
+                futures_pro_targets=fpro_copy,
+                fusion_targets=fusion_copy,
+                whale_signals=whale_copy,
                 micro_closes_1m=self._collect_micro_closes_1m(),
                 exchange=None,
                 is_sandbox=False,

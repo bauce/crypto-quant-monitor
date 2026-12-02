@@ -15,13 +15,15 @@ Supported dialects:
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 import time
+from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import quote_plus
+from urllib.parse import quote, quote_plus
 
 from pydantic import BaseModel
 from sqlalchemy import (
@@ -36,12 +38,18 @@ from sqlalchemy import (
     Text,
     create_engine,
     delete,
+    func,
     insert,
+    inspect,
     select,
     text,
     update,
 )
-from sqlalchemy.engine import Engine
+from sqlalchemy.dialects import mysql as mysql_dialect
+from sqlalchemy.dialects import postgresql as pg_dialect
+from sqlalchemy.dialects import sqlite as sqlite_dialect
+from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.pool import StaticPool
 
 from quant.web.timeutil import display_tz
@@ -99,6 +107,71 @@ def resolve_database_url(state_dir: Path | None = None) -> str:
     return f"sqlite:///{base / 'quant.db'}"
 
 
+def _clean_scalar(val: Any) -> Any:
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        return val
+    if hasattr(val, "item"):
+        try:
+            val = val.item()
+        except Exception:  # noqa: BLE001
+            pass
+    if isinstance(val, float) and not math.isfinite(val):
+        return None
+    return val
+
+
+def _clean_float(val: Any, default: float = 0.0) -> float:
+    val = _clean_scalar(val)
+    if val is None:
+        return default
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _clean_opt_float(val: Any) -> float | None:
+    val = _clean_scalar(val)
+    if val is None:
+        return None
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _clean_int(val: Any, default: int = 0) -> int:
+    val = _clean_scalar(val)
+    if val is None:
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _clean_opt_int(val: Any) -> int | None:
+    val = _clean_scalar(val)
+    if val is None:
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _sanitize_json_obj(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {str(k): _sanitize_json_obj(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json_obj(v) for v in obj]
+    return _clean_scalar(obj)
+
+
 def build_database_url(
     *,
     dialect: str,
@@ -122,7 +195,8 @@ def build_database_url(
     cred = f"{quote_plus(user)}:{quote_plus(password)}@" if user else ""
     host_part = host or "127.0.0.1"
     port_part = int(port) if port else (5432 if dialect == "postgresql" else 3306)
-    return f"{dialect}+{driver}://{cred}{host_part}:{port_part}/{database or 'quant'}"
+    db_part = quote(database or "quant", safe="")
+    return f"{dialect}+{driver}://{cred}{host_part}:{port_part}/{db_part}"
 
 
 def split_database_url(url: str) -> dict[str, Any]:
@@ -313,7 +387,89 @@ class Database:
         )
         Index("idx_ledger_ts", self._signal_ledger.c.ts_ms)
         Index("idx_ledger_unlabeled", self._signal_ledger.c.labeled, self._signal_ledger.c.ts_ms)
+        self._meta = meta
         meta.create_all(self._engine)
+        self._evolve_schema()
+
+    def _evolve_schema(self) -> None:
+        """Lightweight additive schema evolution for pre-existing tables missing columns."""
+        try:
+            insp = inspect(self._engine)
+            with self._engine.begin() as conn:
+                for table in self._meta.sorted_tables:
+                    if not insp.has_table(table.name):
+                        continue
+                    existing = {c["name"] for c in insp.get_columns(table.name)}
+                    for col in table.columns:
+                        if col.name in existing:
+                            continue
+                        col_type = col.type.compile(dialect=self._engine.dialect)
+                        if col.nullable:
+                            null_sql = "NULL"
+                        else:
+                            default_arg = col.default.arg if col.default is not None else None
+                            if default_arg is not None and not callable(default_arg):
+                                lit = (
+                                    f"'{default_arg}'"
+                                    if isinstance(default_arg, str)
+                                    else str(default_arg)
+                                )
+                            elif isinstance(col.type, (Integer, BigInteger, Float)):
+                                lit = "0"
+                            else:
+                                lit = "''"
+                            null_sql = f"NOT NULL DEFAULT {lit}"
+                        ddl = (
+                            f'ALTER TABLE "{table.name}" '
+                            f'ADD COLUMN "{col.name}" {col_type} {null_sql}'
+                        )
+                        conn.execute(text(ddl))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _upsert_row(
+        self,
+        conn: Connection,
+        table: Table,
+        index_elements: list[str],
+        values: dict[str, Any],
+        update_cols: list[str],
+    ) -> None:
+        """Atomic single-statement upsert across SQLite, PostgreSQL, and MySQL."""
+        dname = self._engine.dialect.name
+        if dname == "sqlite":
+            stmt = sqlite_dialect.insert(table).values(**values)
+            stmt = stmt.on_conflict_do_update(
+                index_elements=index_elements,
+                set_={c: getattr(stmt.excluded, c) for c in update_cols},
+            )
+            conn.execute(stmt)
+            return
+        if dname == "postgresql":
+            stmt_pg = pg_dialect.insert(table).values(**values)
+            stmt_pg = stmt_pg.on_conflict_do_update(
+                index_elements=index_elements,
+                set_={c: getattr(stmt_pg.excluded, c) for c in update_cols},
+            )
+            conn.execute(stmt_pg)
+            return
+        if dname == "mysql":
+            stmt_my = mysql_dialect.insert(table).values(**values)
+            stmt_my = stmt_my.on_duplicate_key_update(
+                {c: getattr(stmt_my.inserted, c) for c in update_cols}
+            )
+            conn.execute(stmt_my)
+            return
+        try:
+            with conn.begin_nested():
+                conn.execute(insert(table).values(**values))
+        except IntegrityError:
+            where_clauses = [getattr(table.c, k) == values[k] for k in index_elements]
+            conn.execute(
+                update(table)
+                .where(*where_clauses)
+                .values(**{c: values[c] for c in update_cols})
+            )
 
     # ------------------------------------------------------------------ settings
 
@@ -326,23 +482,17 @@ class Database:
         return json.loads(raw) if raw is not None else default
 
     def set_setting(self, key: str, value: Any) -> None:
-        payload = json.dumps(value, ensure_ascii=False)
+        payload = json.dumps(_sanitize_json_obj(value), ensure_ascii=False, allow_nan=False)
         now = int(time.time())
         with self._lock:
             with self._engine.begin() as conn:
-                exists = conn.execute(
-                    select(self._settings.c.key).where(self._settings.c.key == key)
-                ).scalar_one_or_none()
-                if exists is not None:
-                    conn.execute(
-                        update(self._settings)
-                        .where(self._settings.c.key == key)
-                        .values(value=payload, updated_at=now)
-                    )
-                else:
-                    conn.execute(
-                        insert(self._settings).values(key=key, value=payload, updated_at=now)
-                    )
+                self._upsert_row(
+                    conn,
+                    self._settings,
+                    ["key"],
+                    {"key": key, "value": payload, "updated_at": now},
+                    ["value", "updated_at"],
+                )
 
     def delete_setting(self, key: str) -> None:
         with self._lock:
@@ -352,23 +502,17 @@ class Database:
     # ------------------------------------------------------------- runtime state
 
     def save_runtime_state(self, payload: dict[str, Any]) -> None:
-        data = json.dumps(payload, ensure_ascii=False)
+        data = json.dumps(_sanitize_json_obj(payload), ensure_ascii=False, allow_nan=False)
         now = int(time.time())
         with self._lock:
             with self._engine.begin() as conn:
-                exists = conn.execute(
-                    select(self._runtime.c.id).where(self._runtime.c.id == 1)
-                ).scalar_one_or_none()
-                if exists is not None:
-                    conn.execute(
-                        update(self._runtime)
-                        .where(self._runtime.c.id == 1)
-                        .values(payload=data, updated_at=now)
-                    )
-                else:
-                    conn.execute(
-                        insert(self._runtime).values(id=1, payload=data, updated_at=now)
-                    )
+                self._upsert_row(
+                    conn,
+                    self._runtime,
+                    ["id"],
+                    {"id": 1, "payload": data, "updated_at": now},
+                    ["payload", "updated_at"],
+                )
 
     def load_runtime_state(self) -> dict[str, Any] | None:
         with self._lock:
@@ -390,31 +534,31 @@ class Database:
         min_interval_sec: int = 60,
     ) -> bool:
         now_s = int(ts if ts is not None else time.time())
+        tz = display_tz()
         with self._lock:
             last = self._last_eq_ts.get(mode, 0)
-            if min_interval_sec > 0 and (now_s - last) < min_interval_sec:
+            same_day = (
+                last > 0
+                and datetime.fromtimestamp(last, tz=UTC).astimezone(tz).date()
+                == datetime.fromtimestamp(now_s, tz=UTC).astimezone(tz).date()
+            )
+            if min_interval_sec > 0 and same_day and (now_s - last) < min_interval_sec:
                 return False
+            values = {
+                "ts": now_s,
+                "mode": mode,
+                "equity": _clean_float(equity),
+                "strategy_pnl": _clean_float(strategy_pnl),
+                "total_fees": _clean_float(total_fees),
+            }
             with self._engine.begin() as conn:
-                exists = conn.execute(
-                    select(self._equity.c.ts).where(
-                        self._equity.c.mode == mode, self._equity.c.ts == now_s
-                    )
-                ).scalar_one_or_none()
-                values = {
-                    "equity": float(equity),
-                    "strategy_pnl": float(strategy_pnl),
-                    "total_fees": float(total_fees),
-                }
-                if exists is not None:
-                    conn.execute(
-                        update(self._equity)
-                        .where(self._equity.c.mode == mode, self._equity.c.ts == now_s)
-                        .values(**values)
-                    )
-                else:
-                    conn.execute(
-                        insert(self._equity).values(ts=now_s, mode=mode, **values)
-                    )
+                self._upsert_row(
+                    conn,
+                    self._equity,
+                    ["ts", "mode"],
+                    values,
+                    ["equity", "strategy_pnl", "total_fees"],
+                )
             self._last_eq_ts[mode] = now_s
         return True
 
@@ -447,20 +591,20 @@ class Database:
                         strategy_name=strategy_name,
                         symbol=symbol,
                         side=side,
-                        price=float(price),
-                        signal_price=float(signal_price),
-                        qty=float(qty),
-                        notional_usdt=float(notional_usdt),
-                        fee=float(fee),
-                        slippage_bps=float(slippage_bps),
-                        realized_pnl=float(realized_pnl) if realized_pnl is not None else None,
+                        price=_clean_float(price),
+                        signal_price=_clean_float(signal_price),
+                        qty=_clean_float(qty),
+                        notional_usdt=_clean_float(notional_usdt),
+                        fee=_clean_float(fee),
+                        slippage_bps=_clean_float(slippage_bps),
+                        realized_pnl=_clean_opt_float(realized_pnl),
                         order_type=order_type,
                         is_maker=is_maker,
                     )
                 )
 
     def record_maker_attempt(self, ev: dict[str, Any]) -> None:
-        now_s = int(ev.get("ts") or time.time())
+        now_s = _clean_int(ev.get("ts") or time.time())
         with self._lock:
             with self._engine.begin() as conn:
                 conn.execute(
@@ -468,15 +612,15 @@ class Database:
                         ts=now_s,
                         symbol=str(ev.get("symbol", "")),
                         side=str(ev.get("side", "")),
-                        limit_price=float(ev.get("price") or 0.0),
-                        qty=float(ev.get("qty") or 0.0),
-                        best_bid=ev.get("best_bid"),
-                        best_ask=ev.get("best_ask"),
-                        bid_size=ev.get("bid_size"),
-                        ask_size=ev.get("ask_size"),
+                        limit_price=_clean_float(ev.get("price")),
+                        qty=_clean_float(ev.get("qty")),
+                        best_bid=_clean_opt_float(ev.get("best_bid")),
+                        best_ask=_clean_opt_float(ev.get("best_ask")),
+                        bid_size=_clean_opt_float(ev.get("bid_size")),
+                        ask_size=_clean_opt_float(ev.get("ask_size")),
                         outcome=str(ev.get("outcome", "unknown")),
-                        filled_qty=float(ev.get("filled_qty") or 0.0),
-                        timeout_sec=float(ev.get("timeout_sec") or 0.0),
+                        filled_qty=_clean_float(ev.get("filled_qty")),
+                        timeout_sec=_clean_float(ev.get("timeout_sec")),
                     )
                 )
 
@@ -504,31 +648,17 @@ class Database:
             with self._engine.begin() as conn:
                 for bar in bars:
                     symbol = str(bar.get("symbol", ""))
-                    ts_ms = int(bar.get("ts_ms") or 0)
+                    ts_ms = _clean_int(bar.get("ts_ms"))
                     if not symbol or ts_ms <= 0:
                         continue
-                    vals = {c: float(bar.get(c) or 0.0) for c in cols}
-                    exists = conn.execute(
-                        select(self._micro_bars.c.ts_ms).where(
-                            self._micro_bars.c.symbol == symbol,
-                            self._micro_bars.c.ts_ms == ts_ms,
-                        )
-                    ).scalar_one_or_none()
-                    if exists is not None:
-                        conn.execute(
-                            update(self._micro_bars)
-                            .where(
-                                self._micro_bars.c.symbol == symbol,
-                                self._micro_bars.c.ts_ms == ts_ms,
-                            )
-                            .values(**vals)
-                        )
-                    else:
-                        conn.execute(
-                            insert(self._micro_bars).values(
-                                symbol=symbol, ts_ms=ts_ms, **vals
-                            )
-                        )
+                    vals = {c: _clean_float(bar.get(c)) for c in cols}
+                    self._upsert_row(
+                        conn,
+                        self._micro_bars,
+                        ["symbol", "ts_ms"],
+                        {"symbol": symbol, "ts_ms": ts_ms, **vals},
+                        list(cols),
+                    )
                     written += 1
         return written
 
@@ -559,19 +689,20 @@ class Database:
         k_atr: float = 1.5,
         horizon_min: int = 15,
     ) -> None:
+        clean_feats = json.dumps(_sanitize_json_obj(features), ensure_ascii=False, allow_nan=False)
         with self._lock:
             with self._engine.begin() as conn:
                 conn.execute(
                     insert(self._signal_ledger).values(
-                        ts_ms=int(ts_ms),
+                        ts_ms=_clean_int(ts_ms),
                         symbol=str(symbol),
                         source=str(source),
-                        direction=int(direction),
-                        score=float(score) if score is not None else None,
-                        features=json.dumps(features, ensure_ascii=False),
-                        atr=float(atr),
-                        k_atr=float(k_atr),
-                        horizon_min=int(horizon_min),
+                        direction=_clean_int(direction),
+                        score=_clean_opt_float(score),
+                        features=clean_feats,
+                        atr=_clean_float(atr),
+                        k_atr=_clean_float(k_atr, 1.5),
+                        horizon_min=_clean_int(horizon_min, 15),
                         labeled=0,
                     )
                 )
@@ -592,13 +723,41 @@ class Database:
         return [dict(r._mapping) for r in rows]
 
     def update_signal_labels(self, row_id: int, labels: dict[str, Any]) -> None:
+        valid_cols = set(self._signal_ledger.c.keys()) - {"id"}
+        int_cols = {"label", "label_offset_min", "labeled", "direction", "horizon_min"}
+        str_cols = {"label_touched", "symbol", "source", "features"}
+        clean_labels: dict[str, Any] = {}
+        for k, v in labels.items():
+            if k not in valid_cols:
+                continue
+            if k in int_cols:
+                clean_labels[k] = _clean_opt_int(v)
+            elif k in str_cols:
+                clean_labels[k] = str(v) if v is not None else None
+            else:
+                clean_labels[k] = _clean_opt_float(v)
+        clean_labels.setdefault("labeled", 1)
         with self._lock:
             with self._engine.begin() as conn:
                 conn.execute(
                     update(self._signal_ledger)
-                    .where(self._signal_ledger.c.id == int(row_id))
-                    .values(labeled=1, **labels)
+                    .where(self._signal_ledger.c.id == _clean_int(row_id))
+                    .values(**clean_labels)
                 )
+
+    def mark_signals_expired(self, row_ids: list[int]) -> int:
+        """Mark old unlabelable signal_ledger rows as labeled=-1 to prevent queue starvation."""
+        ids = [_clean_int(r) for r in row_ids if r is not None]
+        if not ids:
+            return 0
+        with self._lock:
+            with self._engine.begin() as conn:
+                res = conn.execute(
+                    update(self._signal_ledger)
+                    .where(self._signal_ledger.c.id.in_(ids))
+                    .values(labeled=-1)
+                )
+                return int(res.rowcount or 0)
 
     def get_signal_ledger(
         self,
@@ -662,40 +821,82 @@ class Database:
     def get_equity_stats(
         self, mode: str, day_start_ts: int | None = None
     ) -> dict[str, float]:
-        """Compute historical baseline, today's opening equity, peak, and MaxDD."""
+        """Compute historical baseline, today's opening equity, peak, and MaxDD via SQL."""
         if day_start_ts is None:
             now_local = datetime.now(display_tz())
             day_start_ts = int(
                 now_local.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
             )
+        eq_col = self._equity.c.equity
+        ts_col = self._equity.c.ts
+        base_filter = (self._equity.c.mode == mode) & (eq_col > 0.0)
         with self._lock:
             with self._engine.connect() as conn:
-                rows = conn.execute(
-                    select(self._equity.c.ts, self._equity.c.equity)
-                    .where(self._equity.c.mode == mode, self._equity.c.equity > 0.0)
-                    .order_by(self._equity.c.ts.asc())
-                ).fetchall()
+                agg_row = conn.execute(
+                    select(func.max(eq_col), func.count()).where(base_filter)
+                ).fetchone()
+                peak = float(agg_row[0] or 0.0) if agg_row else 0.0
+                points = int(agg_row[1] or 0) if agg_row else 0
+                if points == 0:
+                    return {
+                        "first_equity": 0.0,
+                        "today_start_equity": 0.0,
+                        "peak_equity": 0.0,
+                        "max_drawdown_pct": 0.0,
+                        "points": 0.0,
+                    }
+                first_eq = float(
+                    conn.execute(
+                        select(eq_col).where(base_filter).order_by(ts_col.asc()).limit(1)
+                    ).scalar_one_or_none()
+                    or 0.0
+                )
+                today_start_eq = float(
+                    conn.execute(
+                        select(eq_col)
+                        .where(base_filter, ts_col >= int(day_start_ts))
+                        .order_by(ts_col.asc())
+                        .limit(1)
+                    ).scalar_one_or_none()
+                    or 0.0
+                )
+                max_dd = 0.0
+                try:
+                    running_peak = func.max(eq_col).over(
+                        order_by=ts_col.asc(),
+                        rows=(None, 0),
+                    )
+                    sub = (
+                        select(eq_col.label("eq"), running_peak.label("peak"))
+                        .where(base_filter)
+                        .subquery()
+                    )
+                    dd_val = conn.execute(
+                        select(func.max((sub.c.peak - sub.c.eq) / sub.c.peak)).where(
+                            sub.c.peak > 0.0
+                        )
+                    ).scalar_one_or_none()
+                    max_dd = max(0.0, float(dd_val or 0.0))
+                except Exception:  # noqa: BLE001
+                    rows = conn.execute(
+                        select(eq_col).where(base_filter).order_by(ts_col.asc())
+                    ).scalars()
+                    run_peak = 0.0
+                    for eq_val in rows:
+                        eq = float(eq_val)
+                        if eq > run_peak:
+                            run_peak = eq
+                        if run_peak > 0.0:
+                            dd = (run_peak - eq) / run_peak
+                            if dd > max_dd:
+                                max_dd = dd
 
-        first_eq = float(rows[0][1]) if rows else 0.0
-        today_start_eq = 0.0
-        peak = 0.0
-        max_dd = 0.0
-        for ts_val, eq_val in rows:
-            eq = float(eq_val)
-            if today_start_eq <= 0.0 and int(ts_val) >= int(day_start_ts):
-                today_start_eq = eq
-            if eq > peak:
-                peak = eq
-            if peak > 0.0:
-                dd = (peak - eq) / peak
-                if dd > max_dd:
-                    max_dd = dd
         return {
             "first_equity": round(first_eq, 2),
             "today_start_equity": round(today_start_eq, 2),
             "peak_equity": round(peak, 2),
             "max_drawdown_pct": round(max_dd * 100.0, 2),
-            "points": float(len(rows)),
+            "points": float(points),
         }
 
     def get_strategy_analytics(self, days: int = 30) -> list[StrategyAttribution]:
@@ -785,25 +986,28 @@ class Database:
         """Dump every persisted row into a JSON-serializable dict (for cross-DB migration)."""
         with self._lock:
             with self._engine.connect() as conn:
-                settings = [
-                    dict(r._mapping) for r in conn.execute(select(self._settings)).fetchall()
-                ]
-                runtime = [
-                    dict(r._mapping) for r in conn.execute(select(self._runtime)).fetchall()
-                ]
-                equity = [
-                    dict(r._mapping) for r in conn.execute(select(self._equity)).fetchall()
-                ]
-                trades = [
-                    dict(r._mapping) for r in conn.execute(select(self._trades)).fetchall()
-                ]
-        return {"settings": settings, "runtime": runtime, "equity": equity, "trades": trades}
+                def _dump(tbl: Table) -> list[dict[str, Any]]:
+                    return [
+                        {k: _clean_scalar(v) for k, v in dict(r._mapping).items()}
+                        for r in conn.execute(select(tbl)).fetchall()
+                    ]
+
+                return {
+                    "settings": _dump(self._settings),
+                    "runtime": _dump(self._runtime),
+                    "equity": _dump(self._equity),
+                    "trades": _dump(self._trades),
+                    "maker_attempts": _dump(self._maker_attempts),
+                    "micro_bars": _dump(self._micro_bars),
+                    "signal_ledger": _dump(self._signal_ledger),
+                }
 
     def import_all(self, data: dict[str, Any]) -> int:
-        """Import rows exported by :meth:`export_all` (merge/overwrite by primary key).
+        """Import rows exported by :meth:`export_all` (merge/dedup/upsert).
 
-        ``app_settings`` / ``runtime_state`` / ``equity_points`` are upserted by their
-        primary keys; ``trade_records`` are appended with a fresh autoincrement id.
+        ``app_settings`` / ``runtime_state`` / ``equity_points`` / ``micro_bars`` are
+        upserted by their primary keys; ``trade_records``, ``maker_attempts``, and
+        ``signal_ledger`` are deduplicated against existing rows before inserting.
         Returns the number of rows written.
         """
         written = 0
@@ -823,36 +1027,82 @@ class Database:
             "order_type",
             "is_maker",
         )
+        maker_cols = (
+            "ts",
+            "symbol",
+            "side",
+            "limit_price",
+            "qty",
+            "best_bid",
+            "best_ask",
+            "bid_size",
+            "ask_size",
+            "outcome",
+            "filled_qty",
+            "timeout_sec",
+        )
+        micro_cols = (
+            "open",
+            "high",
+            "low",
+            "close",
+            "volume",
+            "quote_volume",
+            "taker_buy_base",
+            "taker_buy_quote",
+            "cvd_usd",
+            "big_buy_usd",
+            "big_sell_usd",
+            "ofi",
+            "liq_buy_usd",
+            "liq_sell_usd",
+        )
+
+        def _trade_sig(row: dict[str, Any]) -> tuple[Any, ...]:
+            return (
+                _clean_int(row.get("ts")),
+                str(row.get("strategy_id") or ""),
+                str(row.get("symbol") or ""),
+                str(row.get("side") or ""),
+                round(_clean_float(row.get("price")), 8),
+                round(_clean_float(row.get("qty")), 8),
+                round(_clean_float(row.get("fee")), 8),
+                str(row.get("order_type") or ""),
+            )
+
+        def _maker_sig(row: dict[str, Any]) -> tuple[Any, ...]:
+            return (
+                _clean_int(row.get("ts")),
+                str(row.get("symbol") or ""),
+                str(row.get("side") or ""),
+                round(_clean_float(row.get("limit_price")), 8),
+                round(_clean_float(row.get("qty")), 8),
+                str(row.get("outcome") or ""),
+                round(_clean_float(row.get("filled_qty")), 8),
+            )
+
         with self._lock:
             with self._engine.begin() as conn:
                 for row in data.get("settings", []):
                     key = row.get("key")
                     if key is None:
                         continue
-                    vals = {"value": row.get("value"), "updated_at": row.get("updated_at", 0)}
-                    exists = conn.execute(
-                        select(self._settings.c.key).where(self._settings.c.key == key)
-                    ).scalar_one_or_none()
-                    if exists is not None:
-                        conn.execute(
-                            update(self._settings).where(self._settings.c.key == key).values(**vals)
-                        )
-                    else:
-                        conn.execute(insert(self._settings).values(key=key, **vals))
+                    vals = {
+                        "key": str(key),
+                        "value": str(row.get("value") or "{}"),
+                        "updated_at": _clean_int(row.get("updated_at")),
+                    }
+                    self._upsert_row(conn, self._settings, ["key"], vals, ["value", "updated_at"])
                     written += 1
 
                 for row in data.get("runtime", []):
-                    rid = int(row.get("id", 1))
-                    vals = {"payload": row.get("payload"), "updated_at": row.get("updated_at", 0)}
-                    exists = conn.execute(
-                        select(self._runtime.c.id).where(self._runtime.c.id == rid)
-                    ).scalar_one_or_none()
-                    if exists is not None:
-                        conn.execute(
-                            update(self._runtime).where(self._runtime.c.id == rid).values(**vals)
-                        )
-                    else:
-                        conn.execute(insert(self._runtime).values(id=rid, **vals))
+                    rid = _clean_int(row.get("id"), 1)
+                    vals = {
+                        "id": rid,
+                        "payload": str(row.get("payload") or "{}"),
+                        "updated_at": _clean_int(row.get("updated_at")),
+                    }
+                    self._upsert_row(conn, self._runtime, ["id"], vals, ["payload", "updated_at"])
                     written += 1
 
                 for row in data.get("equity", []):
@@ -861,31 +1111,188 @@ class Database:
                     if ts is None or mode is None:
                         continue
                     vals = {
-                        "equity": row.get("equity"),
-                        "strategy_pnl": row.get("strategy_pnl"),
-                        "total_fees": row.get("total_fees"),
+                        "ts": _clean_int(ts),
+                        "mode": str(mode),
+                        "equity": _clean_float(row.get("equity")),
+                        "strategy_pnl": _clean_float(row.get("strategy_pnl")),
+                        "total_fees": _clean_float(row.get("total_fees")),
                     }
-                    exists = conn.execute(
-                        select(self._equity.c.ts).where(
-                            self._equity.c.mode == mode, self._equity.c.ts == ts
-                        )
-                    ).scalar_one_or_none()
-                    if exists is not None:
-                        conn.execute(
-                            update(self._equity)
-                            .where(self._equity.c.mode == mode, self._equity.c.ts == ts)
-                            .values(**vals)
-                        )
-                    else:
-                        conn.execute(insert(self._equity).values(ts=ts, mode=mode, **vals))
+                    self._upsert_row(
+                        conn,
+                        self._equity,
+                        ["ts", "mode"],
+                        vals,
+                        ["equity", "strategy_pnl", "total_fees"],
+                    )
                     written += 1
 
+                existing_trade_counts: Counter[tuple[Any, ...]] = Counter(
+                    _trade_sig(dict(r._mapping))
+                    for r in conn.execute(
+                        select(
+                            self._trades.c.ts,
+                            self._trades.c.strategy_id,
+                            self._trades.c.symbol,
+                            self._trades.c.side,
+                            self._trades.c.price,
+                            self._trades.c.qty,
+                            self._trades.c.fee,
+                            self._trades.c.order_type,
+                        )
+                    ).fetchall()
+                )
                 for row in data.get("trades", []):
-                    conn.execute(
-                        insert(self._trades).values(
-                            **{c: row.get(c) for c in trade_cols if c in row}
+                    sig = _trade_sig(row)
+                    if existing_trade_counts[sig] > 0:
+                        existing_trade_counts[sig] -= 1
+                        continue
+                    clean_row: dict[str, Any] = {}
+                    for c in trade_cols:
+                        if c not in row:
+                            continue
+                        if c in ("ts", "is_maker"):
+                            clean_row[c] = _clean_int(row.get(c))
+                        elif c in ("strategy_id", "strategy_name", "symbol", "side", "order_type"):
+                            clean_row[c] = str(row.get(c) or "")
+                        elif c == "realized_pnl":
+                            clean_row[c] = _clean_opt_float(row.get(c))
+                        else:
+                            clean_row[c] = _clean_float(row.get(c))
+                    conn.execute(insert(self._trades).values(**clean_row))
+                    written += 1
+
+                existing_maker_counts: Counter[tuple[Any, ...]] = Counter(
+                    _maker_sig(dict(r._mapping))
+                    for r in conn.execute(
+                        select(
+                            self._maker_attempts.c.ts,
+                            self._maker_attempts.c.symbol,
+                            self._maker_attempts.c.side,
+                            self._maker_attempts.c.limit_price,
+                            self._maker_attempts.c.qty,
+                            self._maker_attempts.c.outcome,
+                            self._maker_attempts.c.filled_qty,
+                        )
+                    ).fetchall()
+                )
+                for row in data.get("maker_attempts", []):
+                    sig = _maker_sig(row)
+                    if existing_maker_counts[sig] > 0:
+                        existing_maker_counts[sig] -= 1
+                        continue
+                    clean_maker: dict[str, Any] = {}
+                    for c in maker_cols:
+                        if c not in row:
+                            continue
+                        if c == "ts":
+                            clean_maker[c] = _clean_int(row.get(c))
+                        elif c in ("symbol", "side", "outcome"):
+                            clean_maker[c] = str(row.get(c) or "")
+                        elif c in ("best_bid", "best_ask", "bid_size", "ask_size"):
+                            clean_maker[c] = _clean_opt_float(row.get(c))
+                        else:
+                            clean_maker[c] = _clean_float(row.get(c))
+                    conn.execute(insert(self._maker_attempts).values(**clean_maker))
+                    written += 1
+
+                for row in data.get("micro_bars", []):
+                    symbol = str(row.get("symbol") or "")
+                    ts_ms = _clean_int(row.get("ts_ms"))
+                    if not symbol or ts_ms <= 0:
+                        continue
+                    vals = {c: _clean_float(row.get(c)) for c in micro_cols}
+                    self._upsert_row(
+                        conn,
+                        self._micro_bars,
+                        ["symbol", "ts_ms"],
+                        {"symbol": symbol, "ts_ms": ts_ms, **vals},
+                        list(micro_cols),
+                    )
+                    written += 1
+
+                existing_signals: dict[tuple[int, str, str, int], tuple[int, int]] = {}
+                for r in conn.execute(
+                    select(
+                        self._signal_ledger.c.id,
+                        self._signal_ledger.c.ts_ms,
+                        self._signal_ledger.c.symbol,
+                        self._signal_ledger.c.source,
+                        self._signal_ledger.c.direction,
+                        self._signal_ledger.c.labeled,
+                    )
+                ).fetchall():
+                    key_s = (int(r[1]), str(r[2]), str(r[3]), int(r[4]))
+                    existing_signals[key_s] = (int(r[0]), int(r[5]))
+
+                for row in data.get("signal_ledger", []):
+                    ts_ms = _clean_int(row.get("ts_ms"))
+                    symbol = str(row.get("symbol") or "")
+                    source = str(row.get("source") or "")
+                    direction = _clean_int(row.get("direction"))
+                    if ts_ms <= 0 or not symbol:
+                        continue
+                    sig_key = (ts_ms, symbol, source, direction)
+                    incoming_labeled = _clean_int(row.get("labeled"))
+                    existing = existing_signals.get(sig_key)
+                    if existing is not None:
+                        ex_id, ex_labeled = existing
+                        if ex_labeled == 0 and incoming_labeled != 0:
+                            conn.execute(
+                                update(self._signal_ledger)
+                                .where(self._signal_ledger.c.id == ex_id)
+                                .values(
+                                    labeled=incoming_labeled,
+                                    label=_clean_opt_int(row.get("label")),
+                                    label_touched=(
+                                        str(row["label_touched"])
+                                        if row.get("label_touched") is not None
+                                        else None
+                                    ),
+                                    label_offset_min=_clean_opt_int(row.get("label_offset_min")),
+                                    ret_5m=_clean_opt_float(row.get("ret_5m")),
+                                    ret_15m=_clean_opt_float(row.get("ret_15m")),
+                                    ret_30m=_clean_opt_float(row.get("ret_30m")),
+                                    ret_60m=_clean_opt_float(row.get("ret_60m")),
+                                )
+                            )
+                            existing_signals[sig_key] = (ex_id, incoming_labeled)
+                            written += 1
+                        continue
+
+                    feats_raw = row.get("features")
+                    if isinstance(feats_raw, dict):
+                        feats_str = json.dumps(
+                            _sanitize_json_obj(feats_raw), ensure_ascii=False, allow_nan=False
+                        )
+                    else:
+                        feats_str = str(feats_raw or "{}")
+                    res = conn.execute(
+                        insert(self._signal_ledger).values(
+                            ts_ms=ts_ms,
+                            symbol=symbol,
+                            source=source,
+                            direction=direction,
+                            score=_clean_opt_float(row.get("score")),
+                            features=feats_str,
+                            atr=_clean_float(row.get("atr")),
+                            k_atr=_clean_float(row.get("k_atr"), 1.5),
+                            horizon_min=_clean_int(row.get("horizon_min"), 15),
+                            labeled=incoming_labeled,
+                            label=_clean_opt_int(row.get("label")),
+                            label_touched=(
+                                str(row["label_touched"])
+                                if row.get("label_touched") is not None
+                                else None
+                            ),
+                            label_offset_min=_clean_opt_int(row.get("label_offset_min")),
+                            ret_5m=_clean_opt_float(row.get("ret_5m")),
+                            ret_15m=_clean_opt_float(row.get("ret_15m")),
+                            ret_30m=_clean_opt_float(row.get("ret_30m")),
+                            ret_60m=_clean_opt_float(row.get("ret_60m")),
                         )
                     )
+                    new_id = int(res.inserted_primary_key[0]) if res.inserted_primary_key else 0
+                    existing_signals[sig_key] = (new_id, incoming_labeled)
                     written += 1
         return written
 

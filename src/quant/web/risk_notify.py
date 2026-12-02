@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import threading
@@ -38,7 +39,7 @@ def mask_webhook_url(url: str) -> str:
     clean = (url or "").strip()
     if not clean:
         return ""
-    if SECRET_MASK in clean:
+    if clean == SECRET_MASK:
         return clean
     # Bare Telegram bot token (e.g. "123456:ABC...")
     if WebhookNotifier._TG_TOKEN_RE.match(clean):
@@ -132,7 +133,13 @@ class AccountRiskGuard:
         day = today_str or _today_ymd()
         newly_tripped = False
         with self._lock:
+            if not math.isfinite(eq):
+                return self._build_status_locked(), False
             if eq <= 0.0:
+                # Ignore 0.0 before any positive equity baseline has been established
+                # (e.g., fresh connect where CCXT filtered uninitialized assets).
+                if eq == 0.0 and self._peak_equity <= 0.0 and self._daily_start_equity <= 0.0:
+                    return self._build_status_locked(), False
                 # 穿仓/净值归零是最极端的触发条件，必须熔断而非跳过
                 if self._config.enabled and not self._tripped:
                     self._tripped = True
@@ -189,7 +196,11 @@ class AccountRiskGuard:
         with self._lock:
             new_cfg = cfg.model_copy()
             # 前端会原样回传 GET 接口里的掩码占位；此时保留真实凭证
-            if SECRET_MASK in new_cfg.webhook_url:
+            clean_new = new_cfg.webhook_url.strip()
+            current_masked = mask_webhook_url(self._config.webhook_url)
+            if clean_new == SECRET_MASK or (
+                self._config.webhook_url.strip() and clean_new == current_masked
+            ):
                 new_cfg.webhook_url = self._config.webhook_url
             self._config = new_cfg
             if not self._config.enabled and self._tripped:
@@ -262,6 +273,10 @@ class WebhookNotifier:
     def _record_error(self, message: str) -> None:
         with self._lock:
             self._last_error = message
+
+    def clear_error(self) -> None:
+        with self._lock:
+            self._last_error = ""
 
     def set_proxy(self, proxy: str | None) -> None:
         with self._lock:
@@ -473,15 +488,32 @@ class WebhookNotifier:
         )
 
         def _deliver() -> None:
-            ok, detail = self.send_sync(norm_url, payload, kind)
-            with self._lock:
-                self._sending.discard(event_key)
-                if ok:
-                    # 仅在发送成功后记录节流时间，失败时不占用节流窗口
-                    self._last_sent[event_key] = time.monotonic()
-                    self._last_error = ""
-                else:
-                    self._last_error = f"Webhook 推送失败({kind}): {detail}"
+            ok = False
+            detail = ""
+            try:
+                ok, detail = self.send_sync(norm_url, payload, kind)
+            except Exception as exc:  # noqa: BLE001
+                ok, detail = False, str(exc)
+            finally:
+                with self._lock:
+                    self._sending.discard(event_key)
+                    if ok:
+                        # 仅在发送成功后记录节流时间，失败时不占用节流窗口
+                        now_mono = time.monotonic()
+                        self._last_sent[event_key] = now_mono
+                        if len(self._last_sent) > 256:
+                            cutoff = now_mono - 3600.0
+                            stale = [k for k, ts in self._last_sent.items() if ts < cutoff]
+                            for k in stale:
+                                self._last_sent.pop(k, None)
+                            if len(self._last_sent) > 256:
+                                for k in sorted(self._last_sent, key=self._last_sent.__getitem__)[
+                                    : len(self._last_sent) - 256
+                                ]:
+                                    self._last_sent.pop(k, None)
+                        self._last_error = ""
+                    else:
+                        self._last_error = f"Webhook 推送失败({kind}): {detail}"
 
         threading.Thread(
             target=_deliver,
