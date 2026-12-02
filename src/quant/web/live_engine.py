@@ -1449,6 +1449,7 @@ class LiveStrategyEngine:
                 on_notice=self._push_notice,
                 on_exec_fail=on_fail_cb,
                 on_alert=self._handle_stop_alert,
+                on_maker_attempt=self._forward_maker_attempt,
                 stop_order_tag=self._stop_tag_for(s.id),
             )
             self._record_log_locked(
@@ -3817,6 +3818,7 @@ class LiveStrategyEngine:
                             order_symbol, "limit", side_lower, capped_qty, limit_p, maker_params
                         )
                 except Exception:  # noqa: BLE001
+                    _record_attempt("rejected", 0.0)
                     mkt_resp = _place_market(capped_qty)
                     if _is_reconciled_flat(mkt_resp):
                         _post_execution(0.0)

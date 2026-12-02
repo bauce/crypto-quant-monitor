@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+
 import pandas as pd
 import pytest
 
@@ -211,3 +213,64 @@ def test_dispatch_records_immediate_maker_fill() -> None:
     assert len(attempts) == 1
     assert attempts[0]["outcome"] == "filled"
     assert attempts[0]["filled_qty"] == 5.0
+
+
+def test_futures_pro_forwards_maker_attempts_and_records_gtx_rejection() -> None:
+    """FuturesPro V5 must forward every Post-Only attempt (including GTX rejections)."""
+
+    class _RejectOnceThenFillExchange:
+        def __init__(self) -> None:
+            self.limit_calls = 0
+
+        def fetch_order_book(self, sym, limit=5):  # type: ignore[no-untyped-def]
+            return {"bids": [[99.5, 2.0]], "asks": [[100.5, 3.0]]}
+
+        def create_order(self, sym, order_type, side, amount, price=None, params=None):  # type: ignore[no-untyped-def]
+            if order_type == "limit":
+                self.limit_calls += 1
+                if self.limit_calls == 1:
+                    raise RuntimeError("Post Only order would immediately match")
+                return {
+                    "id": "lim-ok",
+                    "status": "closed",
+                    "average": 99.5,
+                    "filled": amount,
+                    "remaining": 0.0,
+                    "fee": {"cost": 0.001},
+                }
+            return {
+                "id": "mkt-fb",
+                "status": "closed",
+                "average": 100.0,
+                "filled": amount,
+                "remaining": 0.0,
+                "fee": {"cost": 0.01},
+            }
+
+    attempts: list[dict] = []
+    done = threading.Event()
+
+    def _on_attempt(ev: dict) -> None:
+        attempts.append(ev)
+        if len(attempts) >= 2:
+            done.set()
+
+    engine = LiveStrategyEngine(["BTC/USDT", "ETH/USDT"])
+    engine.market_type = "future"
+    engine.use_maker_orders = True
+    engine.testnet_order_enabled = True
+    engine.set_maker_attempt_callback(_on_attempt)
+    pro = next(s for s in engine.strategies if s.id == "futures-pro-v4")
+    pro.status = "running"
+
+    ex = _RejectOnceThenFillExchange()
+    engine.on_market_tick(
+        {"BTC/USDT": 100.0, "ETH/USDT": 100.0},
+        {"BTC/USDT": 0.0, "ETH/USDT": 0.0},
+        futures_pro_targets={"BTC/USDT": 0.30, "ETH/USDT": -0.30},
+        exchange=ex,  # type: ignore[arg-type]
+        is_sandbox=True,
+    )
+    assert done.wait(timeout=2.0), f"expected 2 maker attempts, got {attempts}"
+    outcomes = {a["outcome"] for a in attempts}
+    assert outcomes == {"rejected", "filled"}
