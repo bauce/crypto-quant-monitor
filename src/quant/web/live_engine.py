@@ -323,6 +323,7 @@ class LiveStrategyEngine:
         # Tracks partial/terminal fill history per order_id to prevent double-count
         # while allowing terminal fills to supersede partial chunks.
         self._applied_fill_state: dict[str, dict[str, float | bool]] = {}
+        self._order_id_aliases: dict[str, str] = {}
         self._strategies: list[RuntimeStrategy] = self._build_default_strategies()
 
     def set_exchange_io_lock(self, lock: threading.Lock | None) -> None:
@@ -371,6 +372,39 @@ class LiveStrategyEngine:
                 pass
 
         return _on_fill, _on_exec_fail
+
+    def _bind_log_order_id_locked(self, rec: LiveLogRecord, oid: str) -> None:
+        clean_oid = str(oid or "").strip()
+        if not clean_oid:
+            return
+        prev_oid = str(rec.order_id or "").strip()
+        if prev_oid and prev_oid != clean_oid:
+            if len(self._order_id_aliases) >= 500 and clean_oid not in self._order_id_aliases:
+                self._order_id_aliases.pop(next(iter(self._order_id_aliases)), None)
+            self._order_id_aliases[clean_oid] = prev_oid
+        rec.order_id = clean_oid
+
+    def _make_oid_tracker(
+        self, log_box: list[LiveLogRecord], oid_box: list[str]
+    ) -> Callable[[str], None]:
+        def _on_oid(oid: str) -> None:
+            clean_oid = str(oid or "").strip()
+            if not clean_oid:
+                return
+            if oid_box and oid_box[-1] != clean_oid:
+                with self._lock:
+                    if (
+                        len(self._order_id_aliases) >= 500
+                        and clean_oid not in self._order_id_aliases
+                    ):
+                        self._order_id_aliases.pop(next(iter(self._order_id_aliases)), None)
+                    self._order_id_aliases[clean_oid] = oid_box[-1]
+            oid_box.append(clean_oid)
+            if log_box:
+                with self._lock:
+                    self._bind_log_order_id_locked(log_box[0], clean_oid)
+
+        return _on_oid
 
     @staticmethod
     def _snapshot_position(s: RuntimeStrategy) -> dict[str, object]:
@@ -643,6 +677,7 @@ class LiveStrategyEngine:
             self._close_inflight.clear()
             self._carry_inflight = False
             self._applied_fill_state.clear()
+            self._order_id_aliases.clear()
             self._last_stop_reconcile_ts = time.monotonic()
             self._strategies = self._build_default_strategies()
 
@@ -935,6 +970,10 @@ class LiveStrategyEngine:
                 return False
 
             prev_state = self._applied_fill_state.get(oid) if oid else None
+            if prev_state is None and oid:
+                alias = self._order_id_aliases.get(oid)
+                if alias:
+                    prev_state = self._applied_fill_state.get(alias)
             if target_rec.fill_confirmed:
                 if (
                     not oid
@@ -1629,16 +1668,7 @@ class LiveStrategyEngine:
             on_fill_cb, on_fail_cb = self._guarded_fill(_rollback_leg)
             oid_box: list[str] = []
             log_box: list[LiveLogRecord] = []
-
-            def _on_oid(
-                oid: str,
-                _lbox: list[LiveLogRecord] = log_box,
-                _obox: list[str] = oid_box,
-            ) -> None:
-                _obox.append(oid)
-                if _lbox:
-                    with self._lock:
-                        _lbox[0].order_id = oid
+            _on_oid = self._make_oid_tracker(log_box, oid_box)
 
             eff_lev = self.leverage if self.market_type == "future" else 1
             is_flat_after = is_exit or abs(new_qty) * exec_p < DUST_NOTIONAL_USD
@@ -1753,16 +1783,7 @@ class LiveStrategyEngine:
         on_fill_cb, on_fail_cb = self._guarded_fill(_rollback_close)
         oid_box: list[str] = []
         log_box: list[LiveLogRecord] = []
-
-        def _on_oid(
-            oid: str,
-            _lbox: list[LiveLogRecord] = log_box,
-            _obox: list[str] = oid_box,
-        ) -> None:
-            _obox.append(oid)
-            if _lbox:
-                with self._lock:
-                    _lbox[0].order_id = oid
+        _on_oid = self._make_oid_tracker(log_box, oid_box)
 
         eff_lev = self.leverage if self.market_type == "future" else 1
         status = self._dispatch_testnet_order(
@@ -2895,11 +2916,11 @@ class LiveStrategyEngine:
 
             def _on_spot_oid(oid: str) -> None:
                 with self._lock:
-                    spot_rec.order_id = oid
+                    self._bind_log_order_id_locked(spot_rec, oid)
 
             def _on_perp_oid(oid: str) -> None:
                 with self._lock:
-                    perp_rec.order_id = oid
+                    self._bind_log_order_id_locked(perp_rec, oid)
 
             def _aborted() -> bool:
                 return self._strategy_generations.get(s.id, 0) != strat_gen
@@ -3126,11 +3147,11 @@ class LiveStrategyEngine:
 
             def _on_spot_oid(oid: str) -> None:
                 with self._lock:
-                    spot_rec.order_id = oid
+                    self._bind_log_order_id_locked(spot_rec, oid)
 
             def _on_perp_oid(oid: str) -> None:
                 with self._lock:
-                    perp_rec.order_id = oid
+                    self._bind_log_order_id_locked(perp_rec, oid)
 
             try:
                 if has_spot_leg:
@@ -3359,16 +3380,7 @@ class LiveStrategyEngine:
         on_fill_cb, on_fail_cb = self._guarded_fill(_rb)
         oid_box: list[str] = []
         log_box: list[LiveLogRecord] = []
-
-        def _on_oid(
-            oid: str,
-            _lbox: list[LiveLogRecord] = log_box,
-            _obox: list[str] = oid_box,
-        ) -> None:
-            _obox.append(oid)
-            if _lbox:
-                with self._lock:
-                    _lbox[0].order_id = oid
+        _on_oid = self._make_oid_tracker(log_box, oid_box)
 
         s.pos_symbol = symbol
         s.pos_side = side_int
@@ -3478,16 +3490,7 @@ class LiveStrategyEngine:
 
         oid_box: list[str] = []
         log_box: list[LiveLogRecord] = []
-
-        def _on_oid(
-            oid: str,
-            _lbox: list[LiveLogRecord] = log_box,
-            _obox: list[str] = oid_box,
-        ) -> None:
-            _obox.append(oid)
-            if _lbox:
-                with self._lock:
-                    _lbox[0].order_id = oid
+        _on_oid = self._make_oid_tracker(log_box, oid_box)
 
         s.realized_pnl += pnl
         s.unrealized_pnl = 0.0
@@ -3632,16 +3635,7 @@ class LiveStrategyEngine:
         on_fill_cb, on_fail_cb = self._guarded_fill(_rb_grid)
         oid_box: list[str] = []
         log_box: list[LiveLogRecord] = []
-
-        def _on_oid(
-            oid: str,
-            _lbox: list[LiveLogRecord] = log_box,
-            _obox: list[str] = oid_box,
-        ) -> None:
-            _obox.append(oid)
-            if _lbox:
-                with self._lock:
-                    _lbox[0].order_id = oid
+        _on_oid = self._make_oid_tracker(log_box, oid_box)
 
         notional = qty * exec_p
         s.fees_paid += fee

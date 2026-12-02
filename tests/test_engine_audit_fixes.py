@@ -905,3 +905,145 @@ def test_p2_45_46_48_grid_pending_spot_and_pairs_missing_price() -> None:
     engine._ticks["BTC/USDT"].extend([60000.0] * 20)
     engine._eval_pairs(pairs, {"BTC/USDT": 60000.0}, None, False)
     assert pairs.pos_side == 0
+
+
+def test_integration_ws_partial_cancel_then_market_fallback_oid_alias() -> None:
+    """WS CANCELED partial Maker fill is superseded when Market fallback binds a new oid."""
+    from quant.web.ws_feed import BinanceUserDataStream
+
+    engine = LiveStrategyEngine(SYMS)
+    pro = next(s for s in engine.strategies if s.id == "futures-pro-v4")
+    pro.status = "running"
+    pro.pro_legs["BTC/USDT"] = (1.0, 100.0)
+    pro.fees_paid = 0.05
+
+    rec = LiveLogRecord(
+        timestamp="00:00:00",
+        strategy_id="futures-pro-v4",
+        strategy_name=pro.name,
+        symbol="BTC/USDT",
+        side="BUY",
+        price=100.0,
+        signal_price=100.0,
+        qty=1.0,
+        notional_usdt=100.0,
+        fee=0.05,
+        fee_rate_pct=0.05,
+        slippage_usdt=0.0,
+        slippage_bps=0.0,
+        realized_pnl=None,
+        order_type="LIMIT (Post-Only)",
+        status="FILLED",
+        order_id="",
+    )
+    engine._logs.appendleft(rec)
+
+    log_box: list[LiveLogRecord] = [rec]
+    oid_box: list[str] = []
+    on_oid = engine._make_oid_tracker(log_box, oid_box)
+
+    def _on_ws_fill(ev: dict[str, object]) -> None:
+        side_raw = str(ev.get("side") or "BUY").upper()
+        engine.apply_exchange_fill(
+            ExchangeFill(
+                symbol=str(ev.get("symbol") or ""),
+                side="SELL" if side_raw == "SELL" else "BUY",
+                avg_price=float(ev.get("avg_price") or 0.0),
+                filled_qty=float(ev.get("filled_qty") or 0.0),
+                fee_usdt=float(ev.get("fee_usdt") or 0.0),
+                is_maker=bool(ev.get("is_maker", False)),
+                order_id=str(ev.get("order_id") or ""),
+                realized_pnl=(
+                    float(ev["realized_pnl"]) if ev.get("realized_pnl") is not None else None
+                ),
+            )
+        )
+
+    uds = BinanceUserDataStream(object(), on_order_fill=_on_ws_fill)
+
+    # 1) Maker order placed -> binds maker-1
+    on_oid("maker-1")
+    # 2) Maker fills 0.4 @ 99.0 then is CANCELED by timeout -> WS delivers partial maker fill
+    uds.ingest_event(
+        {
+            "e": "ORDER_TRADE_UPDATE",
+            "o": {
+                "s": "BTCUSDT",
+                "S": "BUY",
+                "i": "maker-1",
+                "x": "TRADE",
+                "X": "PARTIALLY_FILLED",
+                "ap": "99.0",
+                "z": "0.4",
+                "l": "0.4",
+                "L": "99.0",
+                "n": "0.008",
+                "N": "USDT",
+                "m": True,
+                "rp": "0",
+            },
+        }
+    )
+    uds.ingest_event(
+        {
+            "e": "ORDER_TRADE_UPDATE",
+            "o": {
+                "s": "BTCUSDT",
+                "S": "BUY",
+                "i": "maker-1",
+                "x": "CANCELED",
+                "X": "CANCELED",
+                "ap": "99.0",
+                "z": "0.4",
+            },
+        }
+    )
+    assert rec.fill_confirmed is True
+    assert engine.maker_fills_count == 1
+    assert engine.taker_fills_count == 0
+
+    # 3) Market fallback order mkt-2 fills remaining 0.6 @ 101.0 -> blended avg 100.2, fee 0.038
+    on_oid("mkt-2")
+    assert rec.order_id == "mkt-2"
+    applied = engine.apply_exchange_fill(
+        ExchangeFill(
+            symbol="BTC/USDT",
+            side="BUY",
+            avg_price=100.2,
+            filled_qty=1.0,
+            fee_usdt=0.038,
+            is_maker=False,
+            order_id="mkt-2",
+        )
+    )
+    assert applied is True
+    assert engine.maker_fills_count == 0
+    assert engine.taker_fills_count == 1
+    assert rec.order_type == "MARKET (Taker-Fill)"
+    assert rec.price == pytest.approx(100.2)
+    assert rec.fee == pytest.approx(0.0379, abs=1e-4)
+    assert pro.pro_legs["BTC/USDT"][1] == pytest.approx(100.2)
+
+    # 4) Late WS FILLED event for mkt-2 (0.6 <= 1.0) must be deduplicated
+    uds.ingest_event(
+        {
+            "e": "ORDER_TRADE_UPDATE",
+            "o": {
+                "s": "BTCUSDT",
+                "S": "BUY",
+                "i": "mkt-2",
+                "x": "TRADE",
+                "X": "FILLED",
+                "ap": "101.0",
+                "z": "0.6",
+                "l": "0.6",
+                "L": "101.0",
+                "n": "0.03",
+                "N": "USDT",
+                "m": False,
+                "rp": "0",
+            },
+        }
+    )
+    assert engine.taker_fills_count == 1
+    assert rec.price == pytest.approx(100.2)

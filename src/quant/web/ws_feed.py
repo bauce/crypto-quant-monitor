@@ -393,6 +393,7 @@ class BinanceUserDataStream:
                 avg_price = 0.0
                 fee_usdt = 0.0
                 rp_val: float | None = None
+                is_maker_val = bool(raw_o.get("m", False))
 
                 if is_trade and status in ("PARTIALLY_FILLED", "FILLED"):
                     try:
@@ -418,15 +419,18 @@ class BinanceUserDataStream:
                                 if len(self._order_acc) >= 1000:
                                     oldest = next(iter(self._order_acc))
                                     self._order_acc.pop(oldest, None)
-                                acc = {"fee_usdt": 0.0, "rp": 0.0}
+                                acc = {"fee_usdt": 0.0, "rp": 0.0, "is_maker": 0.0}
                                 self._order_acc[oid] = acc
                             acc["fee_usdt"] += fee_usdt_inc
                             acc["rp"] += rp_inc
+                            if raw_o.get("m") is not None:
+                                acc["is_maker"] = 1.0 if raw_o.get("m") else 0.0
                             if status == "FILLED":
                                 popped = self._order_acc.pop(oid, acc)
                                 fee_usdt = popped["fee_usdt"]
                                 rp_sum = popped["rp"]
                                 rp_val = rp_sum if abs(rp_sum) > 1e-12 else None
+                                is_maker_val = bool(popped.get("is_maker", 0.0)) or is_maker_val
                                 emit_fill = True
                         elif status == "FILLED":
                             fee_usdt = fee_usdt_inc
@@ -445,6 +449,7 @@ class BinanceUserDataStream:
                         fee_usdt = popped["fee_usdt"]
                         rp_sum = popped["rp"]
                         rp_val = rp_sum if abs(rp_sum) > 1e-12 else None
+                        is_maker_val = bool(popped.get("is_maker", 0.0)) or is_maker_val
                         emit_fill = filled_qty > 0.0 and avg_price > 0.0
 
                 if (
@@ -461,7 +466,7 @@ class BinanceUserDataStream:
                         "avg_price": avg_price,
                         "filled_qty": filled_qty,
                         "fee_usdt": fee_usdt,
-                        "is_maker": bool(raw_o.get("m", False)),
+                        "is_maker": is_maker_val,
                         "realized_pnl": rp_val,
                     }
                     try:
