@@ -12,7 +12,7 @@
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="Quant Monitor" />
-  <link rel="stylesheet" href="/static/styles.css?v=11" />
+  <link rel="stylesheet" href="/static/styles.css?v=12" />
 </head>
 <body data-active-view="overview">
   <div class="app-shell">
@@ -20,7 +20,7 @@
     <header class="topbar">
       <div class="brand">
         <div class="brand-dot"></div>
-        <div>
+        <div class="brand-copy">
           <h1>Quant Local Monitor</h1>
           <span class="subtitle">Crypto 实时大盘追击 · 动量轮动 / 秒级突破 / 动态网格</span>
         </div>
@@ -31,8 +31,9 @@
         <span id="updated-at" class="meta-text">更新于 --:--:--</span>
         <button id="btn-auth" class="btn btn-outline">🔒 登录</button>
         <button id="btn-toggle-settings" class="btn btn-outline">⚙️ 设置</button>
-        <button id="btn-refresh" class="btn btn-primary">立即刷新</button>
       </div>
+
+      <button id="btn-refresh" class="btn btn-primary topbar-refresh">立即刷新</button>
     </header>
 
     <!-- Error / Notice Banner -->
@@ -245,12 +246,12 @@
         <span id="kpi-total-ret" class="kpi-sub mono">账户变动 --</span>
       </div>
       <div class="card kpi-card">
-        <span class="kpi-label">策略独立实战盈亏 (Active PnL)</span>
+        <span class="kpi-label">运行中策略盈亏 (Active PnL)</span>
         <div id="kpi-strategy-pnl" class="kpi-value mono">--</div>
-        <span class="kpi-sub">仅统计运行中策略实时开平仓与浮盈</span>
+        <span id="kpi-strategy-sub" class="kpi-sub mono">仅统计运行中策略账本净盈亏与浮盈</span>
       </div>
       <div class="card kpi-card">
-        <span class="kpi-label">账户持仓净值波动</span>
+        <span class="kpi-label">今日净值变动 / 持仓浮盈</span>
         <div id="kpi-daily-pnl" class="kpi-value mono">--</div>
         <span id="kpi-daily-pct" class="kpi-sub mono">--</span>
       </div>
@@ -506,6 +507,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=28"></script>
+  <script src="/static/app.js?v=29"></script>
 </body>
 </html>

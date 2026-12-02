@@ -830,6 +830,22 @@ class LiveStrategyEngine:
         return round(sum(s.total_pnl for s in self._strategies), 2)
 
     @property
+    def active_strategy_pnl(self) -> float:
+        return round(
+            sum(s.total_pnl for s in self._strategies if s.status == "running"), 2
+        )
+
+    @property
+    def active_strategy_unrealized_pnl(self) -> float:
+        return round(
+            sum(s.unrealized_pnl for s in self._strategies if s.status == "running"), 2
+        )
+
+    @property
+    def active_strategies_count(self) -> int:
+        return sum(1 for s in self._strategies if s.status == "running")
+
+    @property
     def total_strategy_fees(self) -> float:
         return round(sum(s.fees_paid for s in self._strategies), 2)
 

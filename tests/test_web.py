@@ -3202,3 +3202,108 @@ def test_place_hard_stop_sweeps_and_recovers_on_4045_limit() -> None:
     assert errs == []
     assert len(ex.canceled_ids) == 10
     assert ex.created == [("SOL/USDT:USDT", "sell", 5.0)]
+
+
+def test_live_kpi_cards_use_db_history_running_strategies_and_exchange_upnl(
+    tmp_path: Path,
+) -> None:
+    from datetime import datetime, timedelta
+
+    from quant.web.timeutil import display_tz
+
+    class _FakeKpiExchange:
+        def fetch_tickers(self, symbols: list[str]) -> dict[str, dict[str, float]]:
+            return {
+                sym: {"last": 100.0, "percentage": 0.0, "high": 105.0, "low": 95.0}
+                for sym in symbols
+            }
+
+        def fetch_balance(self) -> dict[str, object]:
+            return {
+                "total": {"USDT": 11000.0},
+                "free": {"USDT": 10000.0},
+                "used": {"USDT": 1000.0},
+                "info": {
+                    "totalMarginBalance": "11000.0",
+                    "totalWalletBalance": "10900.0",
+                    "assets": [{"asset": "USDT"}],
+                },
+            }
+
+        def fetch_positions(self) -> list[dict[str, object]]:
+            return [
+                {
+                    "symbol": "BTC/USDT:USDT",
+                    "side": "long",
+                    "contracts": 0.5,
+                    "entryPrice": 100.0,
+                    "markPrice": 120.0,
+                    "liquidationPrice": 50.0,
+                    "leverage": 3,
+                    "unrealizedPnl": 100.0,
+                    "initialMargin": 200.0,
+                }
+            ]
+
+        def fetch_my_trades(self, symbol: str, limit: int = 8) -> list[dict[str, object]]:
+            return []
+
+        def fetch_open_orders(
+            self, symbol: str | None = None, params: dict[str, object] | None = None
+        ) -> list[dict[str, object]]:
+            return []
+
+    db_file = tmp_path / "kpi_test.db"
+    state = DashboardState(
+        seed=1,
+        enable_public_market_fetch=False,
+        database_url=f"sqlite:///{db_file}",
+        auto_load_saved=False,
+        enable_background_worker=False,
+    )
+    day_start = datetime.now(display_tz()).replace(hour=0, minute=0, second=0, microsecond=0)
+    y_base = int((day_start - timedelta(hours=12)).timestamp())
+    state._db.record_equity("live", 10000.0, 0.0, 0.0, ts=y_base, min_interval_sec=0)
+    state._db.record_equity("live", 12000.0, 0.0, 0.0, ts=y_base + 300, min_interval_sec=0)
+    state._db.record_equity("live", 9600.0, 0.0, 0.0, ts=y_base + 600, min_interval_sec=0)
+    state._db.record_equity(
+        "live", 10500.0, 0.0, 0.0, ts=int(day_start.timestamp()), min_interval_sec=0
+    )
+
+    state._mode = "live"
+    state._market_type = "future"
+    state._sandbox = True
+    state._exchange = _FakeKpiExchange()  # type: ignore[assignment]
+    state._live_equity_history.clear()
+    state._live_account_fees = 0.0
+    state._live_account_logs.clear()
+    state._engine.reset(clear_ticks=True)
+    state._engine.set_all_aggressive(False, {})
+    state._invalidate_live_eq_stats()
+
+    by_id = {s.id: s for s in state._engine.strategies}
+    running_strat = by_id["futures-pro-v4"]
+    running_strat.status = "running"
+    running_strat.realized_pnl = 80.0
+    running_strat.fees_paid = 5.0
+    running_strat.pro_legs = {"BTC/USDT": (1.0, 80.0)}
+
+    paused_strat = by_id["grid-eth"]
+    paused_strat.status = "paused"
+    paused_strat.realized_pnl = -40.0
+    paused_strat.fees_paid = 2.0
+
+    snap = state.get_snapshot()
+    # Card 1: historical baseline (10000 -> 11000 = +10%) & MaxDD (12000 -> 9600 = 20%)
+    assert snap.pnl.total_equity == 11000.0
+    assert snap.pnl.total_return_pct == 10.0
+    assert snap.pnl.max_drawdown_pct == 20.0
+    # Card 2: Active PnL reflects running strategies (95), separate from all-strategy ledger (53)
+    assert snap.pnl.active_strategies_count == 1
+    assert snap.pnl.strategy_unrealized_pnl == 20.0
+    assert snap.pnl.strategy_pnl == 95.0
+    assert snap.pnl.strategy_pnl_all == 53.0
+    # Card 3: today's DB baseline (10500 -> 11000 = +500 / +4.76%) & exchange positions total uPnL
+    assert snap.pnl.daily_pnl == 500.0
+    assert snap.pnl.daily_pnl_pct == 4.76
+    assert snap.pnl.positions_unrealized_pnl == 100.0

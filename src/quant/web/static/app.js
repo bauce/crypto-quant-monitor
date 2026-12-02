@@ -355,21 +355,35 @@ function renderSnapshot(data) {
   // KPIs
   const pnl = data.pnl;
   latestAvailableCapital = Math.max(0, Number(pnl.available_capital || 0));
+  const fmtSignedUsd = (v) => `${Number(v || 0) >= 0 ? "+" : "-"}$${fmtUsd(Math.abs(Number(v || 0)))}`;
   document.getElementById("kpi-equity").textContent = `$${fmtUsd(pnl.total_equity)}`;
   const totalRetEl = document.getElementById("kpi-total-ret");
-  totalRetEl.textContent = `累计 ${fmtSigned(pnl.total_return_pct, "%")} · MaxDD -${pnl.max_drawdown_pct.toFixed(2)}%`;
+  totalRetEl.textContent = `历史累计 ${fmtSigned(pnl.total_return_pct, "%")} · MaxDD -${pnl.max_drawdown_pct.toFixed(2)}%`;
   totalRetEl.className = `kpi-sub mono ${pnl.total_return_pct >= 0 ? "up" : "down"}`;
 
   const stratPnlEl = document.getElementById("kpi-strategy-pnl");
-  stratPnlEl.textContent = `${pnl.strategy_pnl >= 0 ? "+" : "-"}$${fmtUsd(Math.abs(pnl.strategy_pnl))}`;
+  stratPnlEl.textContent = fmtSignedUsd(pnl.strategy_pnl);
   stratPnlEl.className = `kpi-value mono ${pnl.strategy_pnl >= 0 ? "up" : "down"}`;
 
+  const stratSubEl = document.getElementById("kpi-strategy-sub");
+  if (stratSubEl) {
+    const activeCnt = Number(pnl.active_strategies_count || 0);
+    const upnl = Number(pnl.strategy_unrealized_pnl || 0);
+    const allPnl = Number(pnl.strategy_pnl_all ?? pnl.strategy_pnl);
+    if (Math.abs(allPnl - pnl.strategy_pnl) >= 0.01) {
+      stratSubEl.textContent = `运行中 ${activeCnt} 个（浮盈 ${fmtSignedUsd(upnl)}）· 含已停 ${fmtSignedUsd(allPnl)}`;
+    } else {
+      stratSubEl.textContent = `运行中 ${activeCnt} 个 · 账本净盈亏（浮盈 ${fmtSignedUsd(upnl)}）`;
+    }
+  }
+
   const dailyPnlEl = document.getElementById("kpi-daily-pnl");
-  dailyPnlEl.textContent = `${pnl.daily_pnl >= 0 ? "+" : "-"}$${fmtUsd(Math.abs(pnl.daily_pnl))}`;
+  dailyPnlEl.textContent = fmtSignedUsd(pnl.daily_pnl);
   dailyPnlEl.className = `kpi-value mono ${pnl.daily_pnl >= 0 ? "up" : "down"}`;
 
+  const posUpnl = Number(pnl.positions_unrealized_pnl || 0);
   const dailyPctEl = document.getElementById("kpi-daily-pct");
-  dailyPctEl.textContent = `区间幅度 ${fmtSigned(pnl.daily_pnl_pct, "%")}`;
+  dailyPctEl.textContent = `今日 ${fmtSigned(pnl.daily_pnl_pct, "%")} · 持仓浮盈 ${fmtSignedUsd(posUpnl)}`;
   dailyPctEl.className = `kpi-sub mono ${pnl.daily_pnl_pct >= 0 ? "up" : "down"}`;
 
   const leaderEl = document.getElementById("kpi-leader");

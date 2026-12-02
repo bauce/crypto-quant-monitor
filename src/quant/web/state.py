@@ -48,7 +48,7 @@ from quant.web.live_engine import (
 )
 from quant.web.reconciler import PositionReconciler, ReconcileReport
 from quant.web.risk_notify import AccountRiskGuard, RiskConfig, RiskStatus, WebhookNotifier
-from quant.web.timeutil import display_tz, format_hms, format_md_hms, now_epoch_ms
+from quant.web.timeutil import display_tz, format_hms, format_md_hms, now_epoch_ms, today_ymd
 from quant.web.ws_feed import BinanceUserDataStream, BinanceWebSocketFeed
 
 logger = logging.getLogger("quant.web")
@@ -220,6 +220,10 @@ class PnLSummary(BaseModel):
     daily_pnl_pct: float
     total_return_pct: float
     strategy_pnl: float = 0.0
+    strategy_pnl_all: float = 0.0
+    strategy_unrealized_pnl: float = 0.0
+    active_strategies_count: int = 0
+    positions_unrealized_pnl: float = 0.0
     market_leader: str = "--"
     max_drawdown_pct: float
     sharpe_ratio: float
@@ -467,6 +471,9 @@ class DashboardState:
 
         # Live mode state (strictly separated from Demo mock equity)
         self._live_equity_history: deque[EquityPoint] = deque(maxlen=120)
+        self._live_eq_stats_cache: dict[str, float] | None = None
+        self._live_eq_stats_ts: float = 0.0
+        self._live_eq_stats_day: str = ""
         self._live_available_capital: float = 10_000.0
         self._live_account_fees: float = 0.0
         self._live_account_logs: deque[ExecutionLog] = deque(maxlen=40)
@@ -778,6 +785,7 @@ class DashboardState:
 
             # Cleanly reset live account history, risk baseline & strategy PnL upon fresh connection
             self._live_equity_history.clear()
+            self._invalidate_live_eq_stats()
             self._risk_guard.reset_breaker(0.0)
             self._engine.risk_halted = False
             self._live_account_fees = 0.0
@@ -831,6 +839,7 @@ class DashboardState:
         self._exchange = None
         self._futures_public_exchange = None
         self._live_equity_history.clear()
+        self._invalidate_live_eq_stats()
         self._live_account_logs.clear()
         self._live_open_orders = []
         self._live_account_fees = 0.0
@@ -975,6 +984,7 @@ class DashboardState:
 
         self._engine.reset(clear_ticks=False)
         self._live_equity_history.clear()
+        self._invalidate_live_eq_stats()
         self._live_account_fees = 0.0
         self._live_account_logs.clear()
         self._live_open_orders = []
@@ -1036,6 +1046,35 @@ class DashboardState:
     def _invalidate_snapshot_cache(self) -> None:
         with self._snapshot_lock:
             self._latest_snapshot = None
+
+    def _invalidate_live_eq_stats(self) -> None:
+        self._live_eq_stats_cache = None
+        self._live_eq_stats_ts = 0.0
+        self._live_eq_stats_day = ""
+
+    def _get_live_equity_stats(self) -> dict[str, float]:
+        today = today_ymd()
+        now = time.monotonic()
+        if (
+            self._live_eq_stats_cache is not None
+            and self._live_eq_stats_day == today
+            and (now - self._live_eq_stats_ts) < 30.0
+        ):
+            return self._live_eq_stats_cache
+        try:
+            stats = self._db.get_equity_stats("live")
+        except Exception:  # noqa: BLE001
+            stats = {
+                "first_equity": 0.0,
+                "today_start_equity": 0.0,
+                "peak_equity": 0.0,
+                "max_drawdown_pct": 0.0,
+                "points": 0.0,
+            }
+        self._live_eq_stats_cache = stats
+        self._live_eq_stats_ts = now
+        self._live_eq_stats_day = today
+        return stats
 
     def is_background_worker_running(self) -> bool:
         t = self._worker_thread
@@ -1250,6 +1289,7 @@ class DashboardState:
                 # Live switch: take effect immediately, no restart required.
                 self._db = new_db
                 self._database_url = url
+                self._invalidate_live_eq_stats()
                 self._force_save_runtime_state()
                 old_db.close()
             except Exception as exc:  # noqa: BLE001
@@ -3213,9 +3253,45 @@ class DashboardState:
                 return self._build_demo_snapshot(advance=False)
 
             eq_values = [pt.equity for pt in self._live_equity_history]
-            start_eq = eq_values[0] if eq_values else total_eq
-            session_pnl = round(total_eq - start_eq, 2)
-            session_pct = round((session_pnl / start_eq) * 100.0, 2) if start_eq > 0 else 0.0
+            eq_stats = self._get_live_equity_stats()
+            risk_st = self._risk_guard.status()
+            first_eq = (
+                eq_stats["first_equity"]
+                if eq_stats["first_equity"] > 0.0
+                else (eq_values[0] if eq_values else total_eq)
+            )
+            total_ret_pct = (
+                round(((total_eq / first_eq) - 1.0) * 100.0, 2) if first_eq > 0.0 else 0.0
+            )
+            peak_eq = max(
+                eq_stats["peak_equity"],
+                risk_st.peak_equity,
+                max(eq_values) if eq_values else 0.0,
+                total_eq,
+            )
+            current_dd_pct = (
+                round(((peak_eq - total_eq) / peak_eq) * 100.0, 2) if peak_eq > 0.0 else 0.0
+            )
+            max_dd_pct = round(
+                max(eq_stats["max_drawdown_pct"], current_dd_pct, self._calc_max_dd(eq_values)),
+                2,
+            )
+            today_start_eq = (
+                eq_stats["today_start_equity"]
+                if eq_stats["today_start_equity"] > 0.0
+                else (
+                    risk_st.daily_start_equity
+                    if risk_st.daily_start_equity > 0.0
+                    else (eq_values[0] if eq_values else total_eq)
+                )
+            )
+            daily_pnl = round(total_eq - today_start_eq, 2)
+            daily_pct = (
+                round((daily_pnl / today_start_eq) * 100.0, 2)
+                if today_start_eq > 0.0
+                else 0.0
+            )
+            positions_upnl = round(sum(float(p.unrealized_pnl) for p in positions), 2)
             strat_items = [_to_strategy_item(s) for s in self._engine.strategies]
             alloc_total = round(sum(s.allocated_capital for s in strat_items), 2)
             rem_cap = round(max(0.0, avail_cap - alloc_total), 2)
@@ -3227,12 +3303,16 @@ class DashboardState:
                     available_capital=avail_cap,
                     allocated_capital_total=alloc_total,
                     remaining_capital=rem_cap,
-                    daily_pnl=session_pnl,
-                    daily_pnl_pct=session_pct,
-                    total_return_pct=session_pct,
-                    strategy_pnl=self._engine.total_strategy_pnl,
+                    daily_pnl=daily_pnl,
+                    daily_pnl_pct=daily_pct,
+                    total_return_pct=total_ret_pct,
+                    strategy_pnl=self._engine.active_strategy_pnl,
+                    strategy_pnl_all=self._engine.total_strategy_pnl,
+                    strategy_unrealized_pnl=self._engine.active_strategy_unrealized_pnl,
+                    active_strategies_count=self._engine.active_strategies_count,
+                    positions_unrealized_pnl=positions_upnl,
                     market_leader=self._find_market_leader(markets),
-                    max_drawdown_pct=self._calc_max_dd(eq_values),
+                    max_drawdown_pct=max_dd_pct,
                     sharpe_ratio=self._calc_sharpe(eq_values),
                     total_fees=total_fees,
                 ),
@@ -3283,7 +3363,12 @@ class DashboardState:
 
         eq_values = [pt.equity for pt in self._equity_history]
         total_eq = eq_values[-1]
-        daily_base = eq_values[max(0, len(eq_values) - 20)]
+        risk_st = self._risk_guard.status()
+        daily_base = (
+            risk_st.daily_start_equity
+            if risk_st.daily_start_equity > 0.0
+            else self._initial_equity
+        )
         daily_pnl = round(total_eq - daily_base, 2)
         daily_pct = round((daily_pnl / daily_base) * 100.0, 2) if daily_base > 0 else 0.0
         total_ret_pct = round(((total_eq / self._initial_equity) - 1.0) * 100.0, 2)
@@ -3360,7 +3445,11 @@ class DashboardState:
                 daily_pnl=daily_pnl,
                 daily_pnl_pct=daily_pct,
                 total_return_pct=total_ret_pct,
-                strategy_pnl=self._engine.total_strategy_pnl,
+                strategy_pnl=self._engine.active_strategy_pnl,
+                strategy_pnl_all=self._engine.total_strategy_pnl,
+                strategy_unrealized_pnl=self._engine.active_strategy_unrealized_pnl,
+                active_strategies_count=self._engine.active_strategies_count,
+                positions_unrealized_pnl=self._engine.active_strategy_unrealized_pnl,
                 market_leader=self._find_market_leader(markets),
                 max_drawdown_pct=self._calc_max_dd(eq_values),
                 sharpe_ratio=self._calc_sharpe(eq_values),

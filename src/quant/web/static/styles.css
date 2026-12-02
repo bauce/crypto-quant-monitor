@@ -70,12 +70,18 @@ h2 {
   display: flex;
   align-items: center;
   gap: 12px;
+  min-inline-size: 0;
+}
+
+.brand-copy {
+  min-inline-size: 0;
 }
 
 .brand-dot {
   width: 12px;
   height: 12px;
   border-radius: 50%;
+  flex-shrink: 0;
   background: var(--up);
   box-shadow: 0 0 12px var(--up);
 }
@@ -97,6 +103,12 @@ h2 {
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
+  margin-inline-start: auto;
+}
+
+.topbar-refresh {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .badge {
@@ -811,6 +823,32 @@ th {
   }
 }
 
+@media (max-width: 900px) {
+  .topbar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "brand refresh"
+      "actions actions";
+    align-items: center;
+    gap: 10px 8px;
+  }
+  .brand {
+    grid-area: brand;
+  }
+  .topbar-refresh {
+    grid-area: refresh;
+    justify-self: end;
+  }
+  .topbar-actions {
+    grid-area: actions;
+    inline-size: 100%;
+    margin-inline-start: 0;
+    justify-content: flex-start;
+    gap: 8px;
+  }
+}
+
 /* Mobile App Mode (Phones & Small Tablets <= 768px) */
 @media (max-width: 768px) {
   html {
@@ -901,7 +939,7 @@ th {
     gap: 12px;
   }
   .topbar {
-    align-items: flex-start;
+    align-items: center;
     gap: 8px;
     padding-bottom: 10px;
   }
@@ -913,8 +951,12 @@ th {
   }
   .topbar-actions {
     width: 100%;
-    justify-content: space-between;
+    justify-content: flex-start;
     gap: 8px;
+  }
+  .topbar-refresh {
+    padding: 8px 12px;
+    font-size: 13px;
   }
   .card {
     padding: 12px 13px;

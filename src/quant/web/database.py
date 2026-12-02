@@ -659,6 +659,45 @@ class Database:
             out.append(HistoryEquityPoint(timestamp=ts_str, equity=round(float(eq_val), 2)))
         return out
 
+    def get_equity_stats(
+        self, mode: str, day_start_ts: int | None = None
+    ) -> dict[str, float]:
+        """Compute historical baseline, today's opening equity, peak, and MaxDD."""
+        if day_start_ts is None:
+            now_local = datetime.now(display_tz())
+            day_start_ts = int(
+                now_local.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+            )
+        with self._lock:
+            with self._engine.connect() as conn:
+                rows = conn.execute(
+                    select(self._equity.c.ts, self._equity.c.equity)
+                    .where(self._equity.c.mode == mode, self._equity.c.equity > 0.0)
+                    .order_by(self._equity.c.ts.asc())
+                ).fetchall()
+
+        first_eq = float(rows[0][1]) if rows else 0.0
+        today_start_eq = 0.0
+        peak = 0.0
+        max_dd = 0.0
+        for ts_val, eq_val in rows:
+            eq = float(eq_val)
+            if today_start_eq <= 0.0 and int(ts_val) >= int(day_start_ts):
+                today_start_eq = eq
+            if eq > peak:
+                peak = eq
+            if peak > 0.0:
+                dd = (peak - eq) / peak
+                if dd > max_dd:
+                    max_dd = dd
+        return {
+            "first_equity": round(first_eq, 2),
+            "today_start_equity": round(today_start_eq, 2),
+            "peak_equity": round(peak, 2),
+            "max_drawdown_pct": round(max_dd * 100.0, 2),
+            "points": float(len(rows)),
+        }
+
     def get_strategy_analytics(self, days: int = 30) -> list[StrategyAttribution]:
         cutoff = int(time.time()) - max(1, days) * 86_400
         with self._lock:
@@ -882,6 +921,9 @@ class HistoryStore:
 
     def get_equity_history(self, *args: Any, **kwargs: Any) -> Any:
         return self._db.get_equity_history(*args, **kwargs)
+
+    def get_equity_stats(self, *args: Any, **kwargs: Any) -> Any:
+        return self._db.get_equity_stats(*args, **kwargs)
 
     def get_strategy_analytics(self, *args: Any, **kwargs: Any) -> Any:
         return self._db.get_strategy_analytics(*args, **kwargs)
