@@ -1107,7 +1107,7 @@ class LiveStrategyEngine:
                             pnl_adj = (old_price - float(fill.avg_price)) * adj_qty
                         strat.realized_pnl += pnl_adj
                         target_rec.realized_pnl = round(
-                            float(target_rec.realized_pnl) + pnl_adj + (old_fee - new_fee), 2
+                            float(target_rec.realized_pnl) + pnl_adj + (old_fee - new_fee), 4
                         )
                     if fill.symbol in strat.pro_legs:
                         sq, cur_avg = strat.pro_legs[fill.symbol]
@@ -1694,6 +1694,23 @@ class LiveStrategyEngine:
 
             if trade_qty * exec_p < 5.0:
                 continue
+            prelim_signed = trade_qty if side_str == "BUY" else -trade_qty
+            prelim_new_qty = 0.0 if is_exit else (cur_qty + prelim_signed)
+            if not is_exit and abs(prelim_new_qty) * exec_p < DUST_NOTIONAL_USD:
+                if abs(cur_qty) <= 1e-8:
+                    continue
+                if (cur_qty * prelim_signed) < 0:
+                    is_exit = True
+                    side_str = "SELL" if cur_qty > 0 else "BUY"
+                    exec_p = (
+                        cur_p * (1.0 + slip_ratio)
+                        if side_str == "BUY"
+                        else cur_p * (1.0 - slip_ratio)
+                    )
+                    trade_qty = abs(cur_qty)
+                    is_reduce_only = True
+                else:
+                    continue
             if not is_reduce_only and not self._passes_live_entry_limits(
                 exchange, send_order, sym, trade_qty, exec_p
             ):
@@ -1723,7 +1740,7 @@ class LiveStrategyEngine:
                 gross_pnl = pnl_dir * closed_qty_val * (exec_p - cur_entry)
                 s.realized_pnl += gross_pnl
                 pnl_added = gross_pnl
-                realized = round(gross_pnl - fee, 2)
+                realized = round(gross_pnl - fee, 4)
                 alloc_ef, alloc_es, alloc_fp = self._allocate_entry_costs_on_close(
                     s, sym, abs(cur_qty), closed_qty_val
                 )
@@ -1733,7 +1750,7 @@ class LiveStrategyEngine:
                 s.leg_entry_fee.pop(sym, None)
                 s.leg_entry_slip.pop(sym, None)
                 s.leg_funding_pnl.pop(sym, None)
-                action_lbl = "CLOSE"
+                action_lbl = "CLOSE" if abs(cur_qty) > 1e-8 else "OPEN"
             elif abs(cur_qty) <= 1e-8:
                 s.pro_legs[sym] = (new_qty, exec_p)
                 s.leg_entry_fee[sym] = fee
@@ -1973,7 +1990,7 @@ class LiveStrategyEngine:
             fee_rate_pct=round(self._fee_rate * 100.0, 3),
             slippage_usdt=round(notional * slip_ratio, 4),
             slippage_bps=slip_bps,
-            realized_pnl=round(gross_pnl - fee, 2),
+            realized_pnl=round(gross_pnl - fee, 4),
             order_type="MARKET",
             status=status,
             order_id=oid_box[-1] if oid_box else "",
@@ -3754,7 +3771,7 @@ class LiveStrategyEngine:
             fee_rate_pct=round(self._fee_rate * 100.0, 3),
             slippage_usdt=round(slippage_usdt, 4),
             slippage_bps=slip_bps,
-            realized_pnl=round(pnl - fee, 2),
+            realized_pnl=round(pnl - fee, 4),
             order_type="MARKET",
             status=status,
             order_id=oid_box[-1] if oid_box else "",

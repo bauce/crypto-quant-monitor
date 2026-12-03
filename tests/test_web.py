@@ -3750,3 +3750,141 @@ def test_tg_notifications_only_fire_on_confirmed_fills_with_cost_breakdown() -> 
         is False
     )
     assert len(sent) == 2
+
+
+def test_futures_pro_skips_sub_dust_open_and_upgrades_sub_dust_reduce_to_exit() -> None:
+    class _SpyExchange:
+        def __init__(self) -> None:
+            self.orders: list[tuple[str, str, str, float, object]] = []
+
+        def create_order(
+            self,
+            sym: str,
+            order_type: str,
+            side: str,
+            amount: float,
+            price: float | None = None,
+            params: dict[str, object] | None = None,
+        ) -> dict[str, object]:
+            self.orders.append((sym, order_type, side, amount, params))
+            return {
+                "id": f"ord-{len(self.orders)}",
+                "status": "closed",
+                "average": 1.0,
+                "filled": amount,
+                "fee": {"cost": amount * 0.0002},
+            }
+
+        def fetch_open_orders(
+            self, sym: str | None = None, **kwargs: object
+        ) -> list[dict[str, object]]:
+            return []
+
+    prices = {sym: 1.0 for sym in DEFAULT_SYMBOLS}
+    chgs = {sym: 0.0 for sym in DEFAULT_SYMBOLS}
+    engine = LiveStrategyEngine(DEFAULT_SYMBOLS)
+    engine.use_maker_orders = False
+    engine.hard_stop_enabled = False
+    ex = _SpyExchange()
+    pro = next(s for s in engine.strategies if s.id == "futures-pro-v4")
+    pro.status = "running"
+    pro.allocated_capital = 100.0
+
+    # 1. Sub-dust opening target (-0.09 -> $9 < $10 DUST_NOTIONAL_USD) MUST NOT send or log
+    engine.on_market_tick(
+        prices,
+        chgs,
+        futures_pro_targets={"APT/USDT": -0.09},
+        exchange=ex,  # type: ignore[arg-type]
+        is_sandbox=False,
+    )
+    assert ex.orders == []
+    assert list(engine.logs) == []
+    assert "APT/USDT" not in pro.pro_legs
+
+    # 2. Above-dust target (-0.15 -> $15) opens cleanly and records OPEN
+    pro.last_trade_mono = 0.0
+    engine.on_market_tick(
+        prices,
+        chgs,
+        futures_pro_targets={"APT/USDT": -0.15},
+        exchange=ex,  # type: ignore[arg-type]
+        is_sandbox=False,
+    )
+    assert "APT/USDT" in pro.pro_legs
+    assert engine.logs[0].trade_action == "OPEN"
+    assert len(ex.orders) == 1
+
+    # 3. Partial reduce leaving < $10 (-0.07 -> $7 remaining) upgrades to full CLOSE
+    pro.last_trade_mono = 0.0
+    engine.on_market_tick(
+        prices,
+        chgs,
+        futures_pro_targets={"APT/USDT": -0.07},
+        exchange=ex,  # type: ignore[arg-type]
+        is_sandbox=False,
+    )
+    assert "APT/USDT" not in pro.pro_legs
+    assert engine.logs[0].trade_action == "CLOSE"
+    assert abs(engine.logs[0].closed_qty - 15.0) < 0.05
+
+
+def test_tg_close_notification_formats_small_fees_without_zero_truncation() -> None:
+    from quant.web.live_engine import ExchangeFill, LiveLogRecord
+    from quant.web.risk_notify import RiskConfig
+
+    state = _demo_state()
+    state._risk_guard.update_config(
+        RiskConfig(notify_trades=True, webhook_url="tg://123456:tok/999")
+    )
+    sent: list[dict[str, object]] = []
+    state._notifier.notify_async = lambda cfg, **kw: sent.append(kw)  # type: ignore[method-assign]
+
+    strat = next(s for s in state._engine.strategies if s.id == "futures-pro-v4")
+    strat.status = "running"
+    rec = LiveLogRecord(
+        timestamp="01-01 12:30:00",
+        strategy_id=strat.id,
+        strategy_name=strat.name,
+        symbol="APT/USDT",
+        side="BUY",
+        price=0.3729,
+        signal_price=0.3729,
+        qty=24.3188,
+        notional_usdt=9.07,
+        fee=0.0018,
+        fee_rate_pct=0.02,
+        slippage_usdt=0.0009,
+        slippage_bps=1.0,
+        realized_pnl=0.0102,
+        order_type="LIMIT (Post-Only)",
+        status="FILLED",
+        order_id="oid-small-1",
+        closed_qty=24.3188,
+        trade_action="CLOSE",
+        funding_pnl=-0.0025,
+        entry_fee=0.0018,
+        entry_slippage_usdt=0.0009,
+    )
+    state._engine._record_log_locked(rec)
+    assert (
+        state._engine.apply_exchange_fill(
+            ExchangeFill(
+                symbol="APT/USDT",
+                side="BUY",
+                avg_price=0.3729,
+                filled_qty=24.3188,
+                fee_usdt=0.0018,
+                is_maker=True,
+                is_partial=False,
+                order_id="oid-small-1",
+            )
+        )
+        is True
+    )
+    assert len(sent) == 1
+    msg = str(sent[0]["message"])
+    assert "0.0036" in msg
+    assert "0.0018" in msg
+    assert "-0.0025U" in msg
+    assert "+0.0120U" in msg

@@ -1297,7 +1297,18 @@ class DashboardState:
             return
         action = rec.trade_action or ("CLOSE" if rec.realized_pnl is not None else "OPEN")
         side_cn = "买入(做多/平空)" if rec.side == "BUY" else "卖出(做空/平多)"
-        if rec.realized_pnl is not None or action in ("CLOSE", "REDUCE", "FLIP"):
+
+        def _fmt_u(v: float, signed: bool = False) -> str:
+            av = abs(v)
+            fmt = "+.4f" if signed else ".4f"
+            if av == 0.0 or av >= 0.05:
+                fmt = "+.2f" if signed else ".2f"
+            return format(v, fmt)
+
+        is_close_event = rec.realized_pnl is not None or (
+            action in ("CLOSE", "REDUCE", "FLIP") and rec.closed_qty > 0.0
+        )
+        if is_close_event:
             gross_pnl = float(rec.realized_pnl or 0.0) + float(rec.fee)
             total_fees = float(rec.entry_fee) + float(rec.fee)
             total_slip = float(rec.entry_slippage_usdt) + float(rec.slippage_usdt)
@@ -1308,12 +1319,13 @@ class DashboardState:
             msg = (
                 f"{icon} [{rec.strategy_name}] {side_cn} {rec.symbol}\n"
                 f"成交价: ${rec.price:,.4f} | 数量: {rec.qty:g} | 名义: ${rec.notional_usdt:,.2f}\n"
-                f"净盈亏(含全部损耗): {net_all_in:+.2f} USDT\n"
-                f"明细: 价差 {gross_pnl:+.2f}U | 手续费 -{total_fees:.2f}U "
-                f"(开{rec.entry_fee:.2f}/平{rec.fee:.2f}) | "
-                f"滑点损耗 ${total_slip:.2f}U "
-                f"(开{rec.entry_slippage_usdt:.2f}/平{rec.slippage_usdt:.2f}) | "
-                f"资金费率 {funding_pnl:+.2f}U"
+                f"净盈亏(含全部损耗): {_fmt_u(net_all_in, signed=True)} USDT\n"
+                f"明细: 价差 {_fmt_u(gross_pnl, signed=True)}U | "
+                f"手续费 -{_fmt_u(total_fees)}U "
+                f"(开{_fmt_u(rec.entry_fee)}/平{_fmt_u(rec.fee)}) | "
+                f"滑点损耗 ${_fmt_u(total_slip)}U "
+                f"(开{_fmt_u(rec.entry_slippage_usdt)}/平{_fmt_u(rec.slippage_usdt)}) | "
+                f"资金费率 {_fmt_u(funding_pnl, signed=True)}U"
             )
         else:
             icon = "📈" if rec.side == "BUY" else "📉"
