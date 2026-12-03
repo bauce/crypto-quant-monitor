@@ -254,6 +254,10 @@ def create_app(state: DashboardState | None = None) -> FastAPI:
     def reset_all() -> dict[str, object]:
         return dashboard_state.close_all_and_reset()
 
+    @app.post("/api/flat-and-rest")
+    def flat_and_rest() -> dict[str, object]:
+        return dashboard_state.flat_and_rest()
+
     @app.post("/api/execution/testnet-order/toggle", response_model=ConnectionStatus)
     def toggle_testnet_order() -> ConnectionStatus:
         return dashboard_state.toggle_testnet_auto_order()

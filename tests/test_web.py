@@ -594,14 +594,13 @@ def test_live_mode_recovers_open_orders_and_supports_cancel() -> None:
     assert r_cancel.status_code == 200
     assert len(state._live_open_orders) == 0
 
-    # 实盘（非沙箱）只读模式：禁止撤单
+    # 实盘（非沙箱）也允许手动撤单
     state._exchange = _FakeOrderExchange()  # type: ignore[assignment]
-    state._live_open_orders = list(state._exchange.orders)  # type: ignore[attr-defined]
     state._sandbox = False
-    r_ro = client.post("/api/orders/ord-101/cancel?symbol=BTC/USDT")
-    assert r_ro.status_code == 400
-    assert state._last_error is not None and "只读" in state._last_error
-    assert len(state._exchange.orders) == 1  # type: ignore[attr-defined]
+    state.get_snapshot()
+    r_live_cancel = client.post("/api/orders/ord-101/cancel?symbol=BTC/USDT")
+    assert r_live_cancel.status_code == 200
+    assert len(state._exchange.orders) == 0  # type: ignore[attr-defined]
 
 
 def test_whale_flow_strategy_follows_smart_money_and_filters_noise() -> None:
@@ -1259,14 +1258,22 @@ def test_position_reconciler_detects_drift_and_auto_heals_missing_legs() -> None
     pro_st.pro_legs["BTC/USDT"] = (5.0, 100.0)
     pro_st.last_trade_mono = 0.0
 
-    # Mainnet (sandbox=False) MUST remain strictly read-only even with repair=True
+    # Disabled API auto-order flag stays read-only even with repair=True
     state._sandbox = False
+    state._engine.testnet_order_enabled = False
     client = TestClient(create_app(state))
-    rep_main = client.post("/api/reconcile?repair=true").json()
-    assert rep_main["status"] == "DRIFT"
+    rep_off = client.post("/api/reconcile?repair=true").json()
+    assert rep_off["status"] == "DRIFT"
     assert ex.repaired_orders == []
 
-    # Sandbox (sandbox=True) repairs the delta (5.0 * 1.0 - 0.1 = 4.9)
+    # Real live account (sandbox=False) repairs drift when API auto-order is enabled
+    state._engine.testnet_order_enabled = True
+    rep_main = client.post("/api/reconcile?repair=true").json()
+    assert rep_main["status"] == "REPAIRED"
+    assert ex.repaired_orders == [("BTC/USDT:USDT", "market", "buy", 4.9)]
+
+    # Sandbox (sandbox=True) also repairs drift cleanly
+    ex.repaired_orders.clear()
     state._sandbox = True
     rep_sbx = client.post("/api/reconcile?repair=true").json()
     assert rep_sbx["status"] == "REPAIRED"
@@ -2024,7 +2031,20 @@ def test_pause_stop_all_and_circuit_breaker_send_real_close_orders_on_sandbox() 
             self.orders.append((sym, order_type, side, amount, params))
             return {"id": "cls-1", "status": "closed", "average": 100.0, "filled": amount}
 
-    # Mainnet (sandbox=False) must stay strictly read-only even on pause/stop/circuit breaker
+    # When auto-order toggle is OFF, pausing never dispatches exchange orders
+    ex_off = _CloseExchange()
+    st_off = _demo_state()
+    st_off._mode = "live"
+    st_off._sandbox = False
+    st_off._engine.testnet_order_enabled = False
+    st_off._exchange = ex_off  # type: ignore[assignment]
+    pro_off = next(s for s in st_off._engine.strategies if s.id == "futures-pro-v4")
+    pro_off.status = "running"
+    pro_off.pro_legs["BTC/USDT"] = (5.0, 100.0)
+    st_off.toggle_strategy("futures-pro-v4")
+    assert ex_off.orders == []
+
+    # Live mainnet (sandbox=False) with auto-order ON dispatches reduceOnly close & cancels stops
     ex_main = _CloseExchange()
     st_main = _demo_state()
     st_main._mode = "live"
@@ -2033,8 +2053,11 @@ def test_pause_stop_all_and_circuit_breaker_send_real_close_orders_on_sandbox() 
     pro_m = next(s for s in st_main._engine.strategies if s.id == "futures-pro-v4")
     pro_m.status = "running"
     pro_m.pro_legs["BTC/USDT"] = (5.0, 100.0)
+    st_main._engine._exchange_io_lock = None
     st_main.toggle_strategy("futures-pro-v4")
-    assert ex_main.orders == []
+    time.sleep(0.08)
+    assert any(o[2] == "sell" and o[4] == {"reduceOnly": True} for o in ex_main.orders)
+    assert ("sl-1", "BTC/USDT:USDT") in ex_main.canceled
 
     # Sandbox must dispatch reduceOnly market close & cancel stop orders
     ex_sb = _CloseExchange()
@@ -3014,7 +3037,7 @@ def test_connect_without_flatten_flag_keeps_exchange_untouched(
     assert state._exchange.orders == []
 
 
-def test_connect_real_account_flatten_flag_is_read_only_refused(
+def test_connect_real_account_flatten_flag_flattens_positions(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import ccxt
@@ -3034,8 +3057,9 @@ def test_connect_real_account_flatten_flag_is_read_only_refused(
             flatten_on_leverage_change=True,
         )
     )
-    assert "实盘为只读" in resp.notice
-    assert state._exchange.orders == []
+    assert "实盘为只读" not in resp.notice
+    assert "已平掉" in resp.notice
+    assert any(o[0] == "BTC/USDT:USDT" and o[1] == "sell" for o in state._exchange.orders)
 
 
 def test_binance_algo_stop_orders_fetched_and_canceled_with_stop_param() -> None:
@@ -3395,3 +3419,334 @@ def test_protective_stop_check_detects_algo_orders_and_cleans_legacy_ccxt_ids() 
     )
     assert ex.canceled == ["algo-own", "algo-legacy-ccxt"]
     assert [o["id"] for o in ex.algo_orders] == ["algo-other-strat"]
+
+
+def test_flat_and_rest_flattens_cancels_pauses_but_preserves_db_and_collection(
+    tmp_path: Path,
+) -> None:
+    class _RestExchange:
+        def __init__(self) -> None:
+            self.orders: list[tuple[str, str, str, float, object]] = []
+            self.canceled: list[tuple[str, str]] = []
+            self.open_regular: list[dict[str, object]] = [
+                {
+                    "id": "lim-1",
+                    "symbol": "ETH/USDT:USDT",
+                    "side": "buy",
+                    "type": "limit",
+                    "price": 1800.0,
+                    "amount": 0.2,
+                    "status": "open",
+                }
+            ]
+            self.open_algo: list[dict[str, object]] = [
+                {
+                    "id": "sl-1",
+                    "symbol": "BTC/USDT:USDT",
+                    "side": "sell",
+                    "type": "stop_market",
+                    "triggerPrice": 55000.0,
+                    "amount": 0.05,
+                    "status": "open",
+                    "info": {"algoId": 1, "orderType": "STOP_MARKET"},
+                }
+            ]
+            self.positions: list[dict[str, object]] = [
+                {
+                    "symbol": "BTC/USDT:USDT",
+                    "contracts": 0.05,
+                    "side": "long",
+                    "entryPrice": 60000.0,
+                    "markPrice": 60500.0,
+                }
+            ]
+
+        def fetch_balance(self) -> dict[str, object]:
+            return {"USDT": {"total": 1000.0, "free": 900.0, "used": 100.0}}
+
+        def fetch_positions(self) -> list[dict[str, object]]:
+            return list(self.positions)
+
+        def fetch_open_orders(
+            self,
+            sym: str | None = None,
+            since: int | None = None,
+            limit: int | None = None,
+            params: dict[str, object] | None = None,
+        ) -> list[dict[str, object]]:
+            src = self.open_algo if (params and params.get("stop")) else self.open_regular
+            if sym is None:
+                return list(src)
+            return [o for o in src if o["symbol"] == sym]
+
+        def cancel_order(
+            self, oid: str, sym: str, params: dict[str, object] | None = None
+        ) -> dict[str, object]:
+            self.canceled.append((oid, sym))
+            self.open_regular = [o for o in self.open_regular if o["id"] != oid]
+            self.open_algo = [o for o in self.open_algo if o["id"] != oid]
+            return {"id": oid, "status": "canceled"}
+
+        def create_order(
+            self,
+            sym: str,
+            order_type: str,
+            side: str,
+            amount: float,
+            price: float | None = None,
+            params: dict[str, object] | None = None,
+        ) -> dict[str, object]:
+            self.orders.append((sym, order_type, side, amount, params))
+            self.positions = []
+            return {
+                "id": f"close-{len(self.orders)}",
+                "status": "closed",
+                "average": 60500.0,
+                "filled": amount,
+            }
+
+    db_file = tmp_path / "rest.db"
+    state = DashboardState(
+        seed=1,
+        enable_public_market_fetch=False,
+        database_url=f"sqlite:///{db_file}",
+        auto_load_saved=False,
+    )
+    ex = _RestExchange()
+    state._mode = "live"
+    state._sandbox = False
+    state._market_type = "future"
+    state._exchange = ex  # type: ignore[assignment]
+    strat = next(s for s in state._engine.strategies if s.id == "breakout-btc")
+    strat.status = "running"
+    strat.pos_symbol = "BTC/USDT"
+    strat.pos_side = 1
+    strat.pos_qty = 0.05
+    strat.entry_price = 60000.0
+    strat.realized_pnl = 42.5
+
+    # Seed historical micro_bars + maker_attempts so we prove DB preservation
+    state._db.record_maker_attempt(
+        {
+            "ts": 1_700_000_000.0,
+            "symbol": "BTC/USDT:USDT",
+            "side": "buy",
+            "price": 60000.0,
+            "qty": 0.01,
+            "outcome": "filled",
+            "filled_qty": 0.01,
+            "timeout_sec": 20.0,
+        }
+    )
+    state._db.upsert_micro_bars(
+        [
+            {
+                "symbol": "BTC/USDT",
+                "ts_ms": 1_700_000_000_000,
+                "open": 60000.0,
+                "high": 60000.0,
+                "low": 60000.0,
+                "close": 60000.0,
+            }
+        ]
+    )
+
+    client = TestClient(create_app(state))
+    res = client.post("/api/flat-and-rest")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["ok"] is True
+    assert body["canceled_orders"] >= 1
+    assert len(ex.canceled) >= 2
+    assert all(s.status == "paused" for s in state._engine.strategies)
+    assert all(s.pos_side == 0 and not s.pro_legs for s in state._engine.strategies)
+    assert any(o[0] == "BTC/USDT:USDT" and o[2] == "sell" for o in ex.orders)
+    assert ex.open_regular == [] and ex.open_algo == []
+    # Historical PnL and DB data MUST survive flat-and-rest
+    assert strat.realized_pnl != 0.0
+    assert len(state._engine.logs) >= 1
+    assert len(state._db.get_maker_attempts()) >= 1
+    assert len(state._db.get_micro_bars("BTC/USDT")) >= 1
+
+    # Background market tick continues updating signals while keeping strategies paused
+    state._engine.on_market_tick(
+        state._prices,
+        state._changes_24h,
+        exchange=ex,  # type: ignore[arg-type]
+        is_sandbox=False,
+    )
+    assert all(s.status == "paused" for s in state._engine.strategies)
+    assert strat.signal_summary != ""
+
+
+def test_live_manual_cancel_works_when_sandbox_false() -> None:
+    class _CancelLiveEx:
+        def __init__(self) -> None:
+            self.canceled: list[tuple[str, str]] = []
+
+        def fetch_open_orders(
+            self, sym: str | None = None, **kwargs: object
+        ) -> list[dict[str, object]]:
+            return []
+
+        def cancel_order(
+            self, oid: str, sym: str, params: dict[str, object] | None = None
+        ) -> dict[str, object]:
+            self.canceled.append((oid, sym))
+            return {"id": oid, "status": "canceled"}
+
+    state = _demo_state()
+    ex = _CancelLiveEx()
+    state._mode = "live"
+    state._sandbox = False
+    state._market_type = "future"
+    state._exchange = ex  # type: ignore[assignment]
+    assert state.cancel_open_order("ord-live-1", "ETH/USDT") is True
+    assert ("ord-live-1", "ETH/USDT:USDT") in ex.canceled
+
+
+def test_tg_notifications_only_fire_on_confirmed_fills_with_cost_breakdown() -> None:
+    from quant.web.live_engine import ExchangeFill, LiveLogRecord
+    from quant.web.risk_notify import RiskConfig
+
+    state = _demo_state()
+    state._risk_guard.update_config(
+        RiskConfig(notify_trades=True, webhook_url="tg://123456:tok/999")
+    )
+    sent: list[dict[str, object]] = []
+    state._notifier.notify_async = lambda cfg, **kw: sent.append(kw)  # type: ignore[method-assign]
+
+    # 1. Resting live order (status="FILLED", fill_confirmed=False) MUST NOT trigger TG alert
+    strat = next(s for s in state._engine.strategies if s.id == "breakout-btc")
+    strat.status = "running"
+    open_rec = LiveLogRecord(
+        timestamp="01-01 12:00:00",
+        strategy_id=strat.id,
+        strategy_name=strat.name,
+        symbol="BTC/USDT",
+        side="BUY",
+        price=60000.0,
+        signal_price=60000.0,
+        qty=0.1,
+        notional_usdt=6000.0,
+        fee=3.0,
+        fee_rate_pct=0.05,
+        slippage_usdt=0.9,
+        slippage_bps=1.5,
+        realized_pnl=None,
+        order_type="LIMIT (Post-Only)",
+        status="FILLED",
+        order_id="oid-open-1",
+        trade_action="OPEN",
+    )
+    strat.leg_entry_fee["BTC/USDT"] = 3.0
+    strat.leg_entry_slip["BTC/USDT"] = 0.9
+    state._engine._record_log_locked(open_rec)
+    assert sent == []
+
+    # 2. Partial fill MUST NOT notify
+    assert (
+        state._engine.apply_exchange_fill(
+            ExchangeFill(
+                symbol="BTC/USDT",
+                side="BUY",
+                avg_price=60010.0,
+                filled_qty=0.05,
+                fee_usdt=0.6,
+                is_maker=True,
+                is_partial=True,
+                order_id="oid-open-1",
+            )
+        )
+        is True
+    )
+    assert sent == []
+
+    # 3. Terminal confirmed fill notifies TG once for OPEN
+    assert (
+        state._engine.apply_exchange_fill(
+            ExchangeFill(
+                symbol="BTC/USDT",
+                side="BUY",
+                avg_price=60005.0,
+                filled_qty=0.1,
+                fee_usdt=1.2,
+                is_maker=True,
+                is_partial=False,
+                order_id="oid-open-1",
+            )
+        )
+        is True
+    )
+    assert len(sent) == 1
+    assert "建仓" in str(sent[0]["title"])
+    assert "手续费" in str(sent[0]["message"])
+
+    # 4. Resting close skips notify; confirmed close fires once with PnL & cost breakdown
+    close_rec = LiveLogRecord(
+        timestamp="01-01 12:30:00",
+        strategy_id=strat.id,
+        strategy_name=strat.name,
+        symbol="BTC/USDT",
+        side="SELL",
+        price=61000.0,
+        signal_price=61000.0,
+        qty=0.1,
+        notional_usdt=6100.0,
+        fee=3.05,
+        fee_rate_pct=0.05,
+        slippage_usdt=0.9,
+        slippage_bps=1.5,
+        realized_pnl=96.45,
+        order_type="LIMIT (Post-Only)",
+        status="FILLED",
+        order_id="oid-close-1",
+        closed_qty=0.1,
+        trade_action="CLOSE",
+        funding_pnl=-1.25,
+        entry_fee=float(strat.leg_entry_fee.get("BTC/USDT", 1.2)),
+        entry_slippage_usdt=float(strat.leg_entry_slip.get("BTC/USDT", 0.5)),
+    )
+    state._engine._record_log_locked(close_rec)
+    assert len(sent) == 1
+    assert (
+        state._engine.apply_exchange_fill(
+            ExchangeFill(
+                symbol="BTC/USDT",
+                side="SELL",
+                avg_price=61005.0,
+                filled_qty=0.1,
+                fee_usdt=1.22,
+                is_maker=True,
+                is_partial=False,
+                order_id="oid-close-1",
+            )
+        )
+        is True
+    )
+    assert len(sent) == 2
+    close_msg = str(sent[1]["message"])
+    assert "平仓" in str(sent[1]["title"])
+    assert "价差" in close_msg
+    assert "手续费" in close_msg
+    assert "滑点损耗" in close_msg
+    assert "资金费率" in close_msg
+    assert "-1.25U" in close_msg
+
+    # Duplicate fill event does not double-notify
+    assert (
+        state._engine.apply_exchange_fill(
+            ExchangeFill(
+                symbol="BTC/USDT",
+                side="SELL",
+                avg_price=61005.0,
+                filled_qty=0.1,
+                fee_usdt=1.22,
+                is_maker=True,
+                is_partial=False,
+                order_id="oid-close-1",
+            )
+        )
+        is False
+    )
+    assert len(sent) == 2

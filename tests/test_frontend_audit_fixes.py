@@ -55,8 +55,8 @@ def test_asset_cache_busters_and_sw_version_aligned() -> None:
     sw = SW_JS.read_text(encoding="utf-8")
 
     assert "/static/styles.css?v=13" in html
-    assert "/static/app.js?v=31" in html
-    assert 'CACHE_NAME = "quant-monitor-shell-v4"' in sw
+    assert "/static/app.js?v=32" in html
+    assert 'CACHE_NAME = "quant-monitor-shell-v5"' in sw
     assert 'cache: "reload"' in sw
 
 
@@ -244,7 +244,7 @@ def test_app_js_dom_xss_auth_ws_alloc_and_fetch_behaviors() -> None:
       "strategy-filter-bar", "strategies-list", "logs-body", "log-tooltip",
       "attribution-body", "btn-auth", "btn-toggle-settings", "settings-panel",
       "btn-refresh", "btn-start-all", "btn-start-agg", "btn-stop-all",
-      "btn-reset-all", "api-form", "btn-connect", "btn-disconnect",
+      "btn-flat-rest", "btn-reset-all", "api-form", "btn-connect", "btn-disconnect",
       "auth-modal", "auth-username", "auth-password", "auth-submit",
       "auth-cancel", "auth-error", "risk-form", "db-form",
     ].forEach((id) => getEl(id));
@@ -578,8 +578,8 @@ def test_service_worker_rejects_error_caching_and_falls_back_offline() -> None:
       fetch: (...args) => nextFetch(...args),
       caches: {{
         async open() {{ return fakeCache; }},
-        async keys() {{ return ["quant-monitor-shell-v3", "quant-monitor-shell-v4"]; }},
-        async delete(k) {{ return k !== "quant-monitor-shell-v4"; }},
+        async keys() {{ return ["quant-monitor-shell-v4", "quant-monitor-shell-v5"]; }},
+        async delete(k) {{ return k !== "quant-monitor-shell-v5"; }},
         async match(k) {{ return cacheStore.get(typeof k === "string" ? k : k.url); }},
       }},
       self: {{
@@ -641,7 +641,7 @@ def test_service_worker_rejects_error_caching_and_falls_back_offline() -> None:
       listeners.fetch({{
         request: {{
           method: "GET",
-          url: "http://127.0.0.1:8000/static/app.js?v=31",
+          url: "http://127.0.0.1:8000/static/app.js?v=32",
           mode: "no-cors",
         }},
         respondWith(p) {{ respPromise = p; }},

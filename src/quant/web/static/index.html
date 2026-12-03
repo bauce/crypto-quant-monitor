@@ -51,7 +51,7 @@
         <div class="card-header">
           <div>
             <h2>交易所 API 连接配置</h2>
-            <p class="hint">勾选「记住配置」后会保存到数据库 <code>app_settings</code> 表，重启服务自动重连。模拟盘支持真实 API 下单；实盘连接自动锁定只读安全保护。</p>
+            <p class="hint">勾选「记住配置」后会保存到数据库 <code>app_settings</code> 表，重启服务自动重连。模拟盘与实盘均支持通过「模拟盘/实盘API发单」开关控制是否向交易所真实发单。</p>
           </div>
           <span id="masked-key-display" class="meta-text"></span>
         </div>
@@ -425,11 +425,12 @@
             <span id="alloc-total-summary" class="meta-text">每秒扫描真实盘口自动计算信号、追踪持仓与移动止盈</span>
           </div>
           <div class="btn-group strategy-btn-grid">
-            <button id="btn-testnet-order" class="btn btn-outline btn-sm" title="连接 Testnet 模拟盘时同步发送真实测试网订单">模拟盘API发单: 开启</button>
+            <button id="btn-testnet-order" class="btn btn-outline btn-sm" title="连接 Testnet 或实盘账户时同步向交易所发送真实订单">模拟盘API发单: 开启</button>
             <button id="btn-start-all" class="btn btn-primary btn-sm">一键全开</button>
             <button id="btn-start-agg" class="btn btn-outline btn-sm">全开激进</button>
             <button id="btn-stop-all" class="btn btn-ghost btn-sm">一键全平</button>
-            <button id="btn-reset-all" class="btn btn-ghost btn-sm" title="平掉模拟盘全部持仓并清零历史盈亏与日志重新开始">全平清零</button>
+            <button id="btn-flat-rest" class="btn btn-outline btn-sm" title="全部平仓、撤销全部挂单并暂停所有策略，同时保留历史盈亏且后台继续采集行情数据">🛋️ 一键躺平</button>
+            <button id="btn-reset-all" class="btn btn-ghost btn-sm" title="平掉全部持仓并清零历史盈亏与日志重新开始">全平清零</button>
           </div>
         </div>
         <div id="strategy-filter-bar" class="filter-bar" role="group" aria-label="策略状态筛选">
@@ -515,6 +516,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=31"></script>
+  <script src="/static/app.js?v=32"></script>
 </body>
 </html>

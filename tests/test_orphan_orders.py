@@ -83,7 +83,7 @@ def test_scan_classifies_orphans_and_protects_live_tags() -> None:
     assert "lim-4" not in ids, "plain limit orders are out of scope"
 
 
-def test_cleanup_requires_confirmation_set_and_blocks_real_accounts() -> None:
+def test_cleanup_requires_confirmation_set_and_allows_real_accounts() -> None:
     st, ex = _live_state()
     # Stale/protected refs are refused server-side; only live orphans cancel.
     rep = st.cleanup_orphan_stop_orders(
@@ -100,15 +100,14 @@ def test_cleanup_requires_confirmation_set_and_blocks_real_accounts() -> None:
     assert any("gone-9" in e for e in rep["errors"])
     assert [o["id"] for o in ex.orders] == ["old-2", "keep-3", "lim-4"]
 
-    # Read-only mainnet mode: cleanup refused, nothing canceled.
+    # Mainnet (sandbox=False) also permits operator-confirmed orphan cleanup.
     st2, ex2 = _live_state()
     st2._sandbox = False
     rep2 = st2.cleanup_orphan_stop_orders(
         [{"order_id": "man-1", "symbol": "DOT/USDT"}]
     )
-    assert rep2["ok"] is False and rep2["canceled"] == 0
-    assert "只读" in str(rep2["error"])
-    assert ex2.canceled == []
+    assert rep2["ok"] is True and rep2["canceled"] == 1
+    assert ex2.canceled == [("man-1", "DOT/USDT:USDT")]
 
     # Not connected -> graceful error, no exception.
     st3 = _state()

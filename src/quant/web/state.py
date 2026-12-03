@@ -549,6 +549,7 @@ class DashboardState:
         self._engine.set_exchange_io_lock(self._exchange_io_lock)
         self._engine.set_order_error_callback(self._on_order_error)
         self._engine.set_maker_attempt_callback(self._record_maker_attempt)
+        self._engine.set_fill_confirmed_callback(self._on_fill_confirmed)
         self._engine._on_trade_callback = self._on_engine_trade
 
         # Fallback prices & sparklines (used before first live fetch or in offline tests)
@@ -769,12 +770,8 @@ class DashboardState:
                 self._mode = "live"
                 self._last_error = None
 
-                # 账户级写设置（持仓模式）仅在 Testnet 沙箱执行；实盘为只读监控
-                if (
-                    self._market_type == "future"
-                    and self._sandbox
-                    and hasattr(ex, "set_position_mode")
-                ):
+                # 账户级写设置（单向持仓模式）
+                if self._market_type == "future" and hasattr(ex, "set_position_mode"):
                     try:
                         with self._exchange_io_lock:
                             ex.set_position_mode(False)
@@ -793,28 +790,22 @@ class DashboardState:
                 # strategy ledger while exchange positions remain, which used to orphan
                 # them: close ledger legs first, then sweep the leftover exchange book.
                 if req.flatten_on_leverage_change and self._market_type == "future":
-                    if self._sandbox:
-                        n_ledger = self._engine.flatten_all_positions(
-                            self._prices, exchange=ex, is_sandbox=True
-                        )
-                        closed_syms, canceled, errs = self._flatten_exchange_book(ex)
-                        parts = [
-                            f"杠杆 {prev_leverage}x→{req.leverage}x: 已平掉 {n_ledger} 个策略仓位"
-                        ]
-                        if closed_syms:
-                            parts.append(f"另平掉 {len(closed_syms)} 个交易所遗留持仓")
-                        if canceled:
-                            parts.append(f"撤销 {canceled} 笔挂单")
-                        if errs:
-                            parts.append(f"部分操作异常: {'; '.join(errs[:3])}")
-                        self._connect_notice = "；".join(parts)
-                        if errs:
-                            self._last_error = f"杠杆变更自动平仓异常: {'; '.join(errs)}"
-                    else:
-                        self._connect_notice = (
-                            f"杠杆 {prev_leverage}x→{req.leverage}x: 实盘为只读模式，"
-                            "未自动平仓，旧持仓将脱离策略管理，请手动处理"
-                        )
+                    n_ledger = self._engine.flatten_all_positions(
+                        self._prices, exchange=ex, is_sandbox=self._sandbox
+                    )
+                    closed_syms, canceled, errs = self._flatten_exchange_book(ex)
+                    parts = [
+                        f"杠杆 {prev_leverage}x→{req.leverage}x: 已平掉 {n_ledger} 个策略仓位"
+                    ]
+                    if closed_syms:
+                        parts.append(f"另平掉 {len(closed_syms)} 个交易所遗留持仓")
+                    if canceled:
+                        parts.append(f"撤销 {canceled} 笔挂单")
+                    if errs:
+                        parts.append(f"部分操作异常: {'; '.join(errs[:3])}")
+                    self._connect_notice = "；".join(parts)
+                    if errs:
+                        self._last_error = f"杠杆变更自动平仓异常: {'; '.join(errs)}"
 
                 # Cleanly reset live account history, risk baseline & strategy PnL on connect
                 self._live_equity_history.clear()
@@ -962,8 +953,7 @@ class DashboardState:
     ) -> tuple[list[str], int, list[str]]:
         """Cancel all open orders, then market-close every position on the exchange.
 
-        Sandbox/testnet only (callers enforce). Returns (closed_symbols,
-        canceled_orders, errors).
+        Returns (closed_symbols, canceled_orders, errors).
         """
         closed_positions: list[str] = []
         close_errors: list[str] = []
@@ -1036,14 +1026,14 @@ class DashboardState:
         return closed_positions, canceled_orders, close_errors
 
     def close_all_and_reset(self) -> dict[str, object]:
-        """Close all sandbox exchange positions & orders, reset PnL/fees/logs, and restart clean."""
+        """Close all exchange positions & orders, reset PnL/fees/logs, and restart clean."""
         with self._step_lock:
             exchange = self._exchange
             closed_positions: list[str] = []
             close_errors: list[str] = []
             canceled_orders = 0
 
-            if self._mode == "live" and self._sandbox and exchange is not None:
+            if self._mode == "live" and exchange is not None:
                 closed_positions, canceled_orders, close_errors = self._flatten_exchange_book(
                     exchange
                 )
@@ -1081,6 +1071,49 @@ class DashboardState:
             self._invalidate_snapshot_cache()
             return {
                 "ok": len(close_errors) == 0,
+                "closed_positions": closed_positions,
+                "canceled_orders": canceled_orders,
+                "close_errors": close_errors,
+            }
+
+    def flat_and_rest(self) -> dict[str, object]:
+        """Flatten all positions, cancel all orders, and pause strategies while keeping
+        historical PnL, trade logs, DB collection, and live indicator evaluation running."""
+        with self._step_lock:
+            exchange = self._exchange
+            closed_positions: list[str] = []
+            close_errors: list[str] = []
+            canceled_orders = 0
+
+            closed_ledger = self._engine.flatten_all_positions(
+                self._prices, exchange=exchange, is_sandbox=self._sandbox
+            )
+            self._engine.set_all_strategies(
+                False, self._prices, exchange=exchange, is_sandbox=self._sandbox
+            )
+            if self._mode == "live" and exchange is not None:
+                closed_positions, canceled_orders, close_errors = self._flatten_exchange_book(
+                    exchange
+                )
+
+            paused_count = sum(1 for s in self._engine.strategies if s.status == "paused")
+            self._live_open_orders = []
+            self._last_open_orders_ts = 0.0
+            self._account_dirty = True
+            self._last_error = (
+                f"一键躺平部分异常: {'; '.join(close_errors)}" if close_errors else None
+            )
+            total_closed = closed_ledger + len(closed_positions)
+            self._connect_notice = (
+                f"🛋️ 已一键躺平：停止 {paused_count} 个策略，平仓 {total_closed} 笔，"
+                f"撤单 {canceled_orders} 笔（保留历史盈亏，后台行情与数据采集继续运行）"
+            )
+            self._force_save_runtime_state()
+            self._invalidate_snapshot_cache()
+            return {
+                "ok": len(close_errors) == 0,
+                "paused_strategies": paused_count,
+                "closed_ledger": closed_ledger,
                 "closed_positions": closed_positions,
                 "canceled_orders": canceled_orders,
                 "close_errors": close_errors,
@@ -1254,8 +1287,61 @@ class DashboardState:
         except Exception as exc:  # noqa: BLE001
             logger.warning("record_maker_attempt failed: %s", exc)
 
+    def _emit_trade_notification(self, rec: LiveLogRecord) -> None:
+        """Send Telegram/Webhook alert for a confirmed fill with cost breakdown."""
+        cfg = self._risk_guard.config
+        if not (cfg.notify_trades and cfg.webhook_url.strip()):
+            return
+        strat = next((s for s in self._engine.strategies if s.id == rec.strategy_id), None)
+        if strat is not None and not strat.notify_enabled:
+            return
+        action = rec.trade_action or ("CLOSE" if rec.realized_pnl is not None else "OPEN")
+        side_cn = "买入(做多/平空)" if rec.side == "BUY" else "卖出(做空/平多)"
+        if rec.realized_pnl is not None or action in ("CLOSE", "REDUCE", "FLIP"):
+            gross_pnl = float(rec.realized_pnl or 0.0) + float(rec.fee)
+            total_fees = float(rec.entry_fee) + float(rec.fee)
+            total_slip = float(rec.entry_slippage_usdt) + float(rec.slippage_usdt)
+            funding_pnl = float(rec.funding_pnl)
+            net_all_in = gross_pnl - total_fees + funding_pnl
+            icon = "🟢" if net_all_in > 0 else ("🔴" if net_all_in < 0 else "⚪")
+            title = "策略平仓成交通知" if action != "FLIP" else "策略反手平仓成交通知"
+            msg = (
+                f"{icon} [{rec.strategy_name}] {side_cn} {rec.symbol}\n"
+                f"成交价: ${rec.price:,.4f} | 数量: {rec.qty:g} | 名义: ${rec.notional_usdt:,.2f}\n"
+                f"净盈亏(含全部损耗): {net_all_in:+.2f} USDT\n"
+                f"明细: 价差 {gross_pnl:+.2f}U | 手续费 -{total_fees:.2f}U "
+                f"(开{rec.entry_fee:.2f}/平{rec.fee:.2f}) | "
+                f"滑点损耗 ${total_slip:.2f}U "
+                f"(开{rec.entry_slippage_usdt:.2f}/平{rec.slippage_usdt:.2f}) | "
+                f"资金费率 {funding_pnl:+.2f}U"
+            )
+        else:
+            icon = "📈" if rec.side == "BUY" else "📉"
+            title = "策略加仓成交通知" if action == "ADD" else "策略建仓成交通知"
+            msg = (
+                f"{icon} [{rec.strategy_name}] {side_cn} {rec.symbol}\n"
+                f"成交价: ${rec.price:,.4f} | 数量: {rec.qty:g} | 名义: ${rec.notional_usdt:,.2f}\n"
+                f"类型: {rec.order_type} | 手续费: -{rec.fee:.4f}U | "
+                f"滑点: {rec.slippage_bps:+.1f}bps (${rec.slippage_usdt:.4f}U)"
+            )
+        evt_id = rec.order_id or rec.timestamp_ms
+        self._notifier.notify_async(
+            cfg,
+            event_key=f"fill:{rec.strategy_id}:{rec.symbol}:{action}:{evt_id}",
+            title=title,
+            message=msg,
+            level="INFO",
+            min_interval_sec=1.0,
+        )
+
+    def _on_fill_confirmed(self, rec: LiveLogRecord) -> None:
+        """Triggered once an exchange order reaches a confirmed non-partial fill."""
+        self._account_dirty = True
+        self._emit_trade_notification(rec)
+
     def _on_engine_trade(self, rec: LiveLogRecord) -> None:
-        """Persist executed trades to the database and emit optional Webhook notification."""
+        """Persist executed trades to the database; notify TG only for simulated fills
+        (live exchange orders notify upon actual fill confirmation)."""
         if rec.status == "FILLED":
             self._account_dirty = True
         try:
@@ -1276,31 +1362,9 @@ class DashboardState:
         except Exception:  # noqa: BLE001
             pass
 
-        cfg = self._risk_guard.config
-        if cfg.notify_trades and cfg.webhook_url.strip():
-            strat = next((s for s in self._engine.strategies if s.id == rec.strategy_id), None)
-            if strat is not None and not strat.notify_enabled:
-                return
-            if rec.realized_pnl is not None and rec.realized_pnl > 0:
-                icon = "🟢"
-            elif rec.realized_pnl is not None and rec.realized_pnl < 0:
-                icon = "🔴"
-            else:
-                icon = "⚪"
-            pnl_txt = f" · 结算 {rec.realized_pnl:+.2f}U" if rec.realized_pnl is not None else ""
-            msg = (
-                f"{icon} [{rec.strategy_name}] {rec.side} {rec.symbol}\n"
-                f"价格: ${rec.price:,.4f} | 名义金额: ${rec.notional_usdt:,.2f} | "
-                f"类型: {rec.order_type}{pnl_txt}"
-            )
-            self._notifier.notify_async(
-                cfg,
-                event_key=f"trade:{rec.strategy_id}:{rec.symbol}:{rec.side}",
-                title="策略交易执行通知",
-                message=msg,
-                level="INFO",
-                min_interval_sec=2.0,
-            )
+        if rec.status == "SIMULATED" and not rec.notified:
+            rec.notified = True
+            self._emit_trade_notification(rec)
 
     def _evaluate_risk_and_record(
         self, total_equity: float, total_fees: float
@@ -3174,20 +3238,11 @@ class DashboardState:
         self._last_open_orders_ts = time.monotonic()
 
     def cancel_open_order(self, order_id: str, symbol: str) -> bool:
-        """Cancel an open order on the connected exchange and refresh open orders.
-
-        实盘（非 sandbox/testnet）账户为只读监控模式：禁止撤单等账户级写操作。
-        """
+        """Cancel an open order on the connected exchange and refresh open orders."""
         with self._step_lock:
             with self._exchange_io_lock:
                 exchange = self._exchange
                 if exchange is None or self._mode != "live":
-                    return False
-                if not self._sandbox:
-                    self._last_error = (
-                        f"实盘只读模式禁止手动撤单 ({symbol} #{order_id})，"
-                        "请切换到 Testnet 沙箱或在交易所操作"
-                    )
                     return False
                 target_sym = (
                     f"{symbol}:USDT"
@@ -3366,13 +3421,6 @@ class DashboardState:
         exchange = self._exchange
         if exchange is None or self._mode != "live":
             return {"ok": False, "error": "未连接交易所", "canceled": 0, "errors": []}
-        if not self._sandbox:
-            return {
-                "ok": False,
-                "error": "实盘只读模式禁止批量撤单，请切换到 Testnet 沙箱或在交易所操作",
-                "canceled": 0,
-                "errors": [],
-            }
         scan = self.scan_orphan_stop_orders()
         if not scan.get("ok"):
             return {"ok": False, "error": scan.get("error"), "canceled": 0, "errors": []}
@@ -3427,7 +3475,7 @@ class DashboardState:
     def _run_reconcile(
         self, positions: list[PositionItem], repair: bool = False
     ) -> ReconcileReport:
-        """Reconcile strategy expected positions vs exchange positions; repair only in sandbox."""
+        """Reconcile strategy expected positions vs exchange positions; repair when enabled."""
         # Protective STOP/TAKE_PROFIT conditional orders sit on the exchange alongside
         # open hedged legs; never treat them as in-flight fills that mask drift.
         open_syms = {
@@ -3456,7 +3504,6 @@ class DashboardState:
 
         if (
             repair
-            and self._sandbox
             and self._engine.testnet_order_enabled
             and self._exchange is not None
         ):

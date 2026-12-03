@@ -450,13 +450,10 @@ function renderSnapshot(data) {
 
   const orderBtn = document.getElementById("btn-testnet-order");
   if (orderBtn) {
-    if (conn.mode === "live" && !conn.sandbox) {
-      orderBtn.textContent = "实盘只读保护中";
-      orderBtn.disabled = true;
-    } else {
-      orderBtn.disabled = _isLocked();
-      orderBtn.textContent = `模拟盘API发单: ${conn.testnet_auto_order ? "开启" : "关闭"}`;
-    }
+    orderBtn.disabled = _isLocked();
+    const isLiveReal = conn.mode === "live" && !conn.sandbox;
+    const prefix = isLiveReal ? "实盘API发单" : "模拟盘API发单";
+    orderBtn.textContent = `${prefix}: ${conn.testnet_auto_order ? "开启" : "关闭"}`;
   }
 
   _syncErrorBanner(conn);
@@ -605,9 +602,9 @@ function renderSnapshot(data) {
       recBadge.title = conn.reconcile_detail || "尚未执行对账";
     }
     if (recBtn) {
-      recBtn.dataset.repair = conn.sandbox ? "1" : "0";
+      recBtn.dataset.repair = "1";
       if (recBtn.dataset.busy !== "1") {
-        recBtn.textContent = conn.sandbox ? "仓位对账/修复" : "仅审计对账";
+        recBtn.textContent = "仓位对账/修复";
         recBtn.disabled = _isLocked();
       }
     }
@@ -1323,7 +1320,7 @@ function switchSettingsTab(tab) {
 }
 
 const _OP_BUTTON_IDS = [
-  "btn-start-all", "btn-start-agg", "btn-stop-all", "btn-reset-all",
+  "btn-start-all", "btn-start-agg", "btn-stop-all", "btn-flat-rest", "btn-reset-all",
   "btn-connect", "btn-disconnect", "btn-reconcile", "btn-testnet-order",
   "btn-save-risk", "btn-reset-risk", "btn-test-webhook", "btn-restart-server",
   "btn-save-db",
@@ -1368,15 +1365,9 @@ function _applyAuthState() {
   }
   const settingsBtn = document.getElementById("btn-toggle-settings");
   if (settingsBtn) settingsBtn.classList.toggle("hidden", locked);
-  const liveReadonlyOrderBtn = lastConn && lastConn.mode === "live" && !lastConn.sandbox;
   for (const id of _OP_BUTTON_IDS) {
     const b = document.getElementById(id);
-    if (!b) continue;
-    if (id === "btn-testnet-order" && liveReadonlyOrderBtn) {
-      b.disabled = true;
-    } else {
-      b.disabled = locked;
-    }
+    if (b) b.disabled = locked;
   }
   document.querySelectorAll("[data-op]").forEach((el) => {
     if (el.dataset.runningLocked === "1") {
@@ -1486,6 +1477,22 @@ document.getElementById("btn-stop-all").addEventListener("click", async () => {
   await fetchSnapshot();
 });
 
+const flatRestBtnEl = document.getElementById("btn-flat-rest");
+if (flatRestBtnEl) {
+  flatRestBtnEl.addEventListener("click", async () => {
+    flatRestBtnEl.disabled = true;
+    flatRestBtnEl.textContent = "躺平中...";
+    try {
+      const res = await fetch("/api/flat-and-rest", { method: "POST" });
+      if (!res.ok) _showBannerError(`一键躺平失败: ${await _readErrorDetail(res)}`);
+      await fetchSnapshot();
+    } finally {
+      flatRestBtnEl.disabled = _isLocked();
+      flatRestBtnEl.textContent = "🛋️ 一键躺平";
+    }
+  });
+}
+
 document.getElementById("btn-reset-all").addEventListener("click", async () => {
   const btn = document.getElementById("btn-reset-all");
   btn.disabled = true;
@@ -1519,8 +1526,7 @@ if (recBtnEl) {
       await fetchSnapshot();
     } finally {
       delete recBtnEl.dataset.busy;
-      const isSandbox = lastConn ? !!lastConn.sandbox : recBtnEl.dataset.repair === "1";
-      recBtnEl.textContent = isSandbox ? "仓位对账/修复" : "仅审计对账";
+      recBtnEl.textContent = "仓位对账/修复";
       recBtnEl.disabled = _isLocked();
     }
   });
@@ -1550,7 +1556,6 @@ document.getElementById("api-form").addEventListener("submit", async (e) => {
       lastConn &&
       lastConn.connected &&
       payload.market_type === "future" &&
-      payload.sandbox &&
       lastConn.leverage !== payload.leverage &&
       openCount > 0
     ) {

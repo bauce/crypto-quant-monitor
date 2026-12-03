@@ -209,6 +209,11 @@ class LiveLogRecord:
     fill_confirmed: bool = False
     order_id: str = ""
     closed_qty: float = 0.0
+    trade_action: str = ""
+    funding_pnl: float = 0.0
+    entry_fee: float = 0.0
+    entry_slippage_usdt: float = 0.0
+    notified: bool = False
 
 
 @dataclass(frozen=True)
@@ -271,6 +276,10 @@ class RuntimeStrategy:
     ema_since_mono: float = 0.0  # when the current streak began
     ema_fired: bool = False  # this streak already produced its one entry/flip
     ema_block_until_mono: float = 0.0  # stop-out re-entry block expiry
+    # Open-leg accumulated cost/funding ledger for closed-trade breakdowns (symbol -> USDT)
+    leg_funding_pnl: dict[str, float] = field(default_factory=dict)
+    leg_entry_fee: dict[str, float] = field(default_factory=dict)
+    leg_entry_slip: dict[str, float] = field(default_factory=dict)
 
     @property
     def total_pnl(self) -> float:
@@ -302,6 +311,7 @@ class LiveStrategyEngine:
         self.maker_fills_count: int = 0
         self.taker_fills_count: int = 0
         self._on_trade_callback: Callable[[LiveLogRecord], None] | None = None
+        self._on_fill_confirmed_callback: Callable[[LiveLogRecord], None] | None = None
         self._on_order_error_callback: Callable[[str], None] | None = None
         self._on_maker_attempt_callback: Callable[[dict], None] | None = None
         self._exchange_io_lock: threading.Lock | None = None
@@ -335,6 +345,11 @@ class LiveStrategyEngine:
     def set_maker_attempt_callback(self, cb: Callable[[dict], None] | None) -> None:
         self._on_maker_attempt_callback = cb
 
+    def set_fill_confirmed_callback(
+        self, cb: Callable[[LiveLogRecord], None] | None
+    ) -> None:
+        self._on_fill_confirmed_callback = cb
+
     def _forward_maker_attempt(self, ev: dict) -> None:
         cb = self._on_maker_attempt_callback
         if cb is None:
@@ -353,7 +368,9 @@ class LiveStrategyEngine:
         return f"{STOP_ORDER_ID_PREFIX}-{clean}"
 
     def _guarded_fill(
-        self, rollback: Callable[[], None] | None
+        self,
+        rollback: Callable[[], None] | None,
+        pending_fills: list[ExchangeFill] | None = None,
     ) -> tuple[Callable[[ExchangeFill], bool], Callable[[], None]]:
         """Pair on_fill with an async-failure rollback: roll back pre-booked state
         only when the exchange order failed with ZERO confirmed fills (ghost fix)."""
@@ -361,7 +378,10 @@ class LiveStrategyEngine:
 
         def _on_fill(fill: ExchangeFill) -> bool:
             seen["filled"] = True
-            return self.apply_exchange_fill(fill)
+            ok = self.apply_exchange_fill(fill)
+            if not ok and pending_fills is not None:
+                pending_fills.append(fill)
+            return ok
 
         def _on_exec_fail() -> None:
             if seen["filled"] or rollback is None:
@@ -426,6 +446,9 @@ class LiveStrategyEngine:
             "ema_fired": s.ema_fired,
             "grid_anchor": s.grid_anchor,
             "grid_last_slot": s.grid_last_slot,
+            "leg_funding_pnl": dict(s.leg_funding_pnl),
+            "leg_entry_fee": dict(s.leg_entry_fee),
+            "leg_entry_slip": dict(s.leg_entry_slip),
         }
 
     @staticmethod
@@ -446,6 +469,9 @@ class LiveStrategyEngine:
         s.ema_fired = bool(snap["ema_fired"])
         s.grid_anchor = float(snap.get("grid_anchor") or 0.0)  # type: ignore[arg-type]
         s.grid_last_slot = int(snap.get("grid_last_slot", -1))  # type: ignore[arg-type]
+        s.leg_funding_pnl = dict(snap.get("leg_funding_pnl") or {})  # type: ignore[arg-type]
+        s.leg_entry_fee = dict(snap.get("leg_entry_fee") or {})  # type: ignore[arg-type]
+        s.leg_entry_slip = dict(snap.get("leg_entry_slip") or {})  # type: ignore[arg-type]
 
     def _flag_carry_spot_failed(self, s: RuntimeStrategy, symbol: str) -> None:
         """Carry-open spot leg failed: the hedge does not exist; keep perp-only truth."""
@@ -734,7 +760,7 @@ class LiveStrategyEngine:
         is_sandbox: bool = False,
     ) -> RuntimeStrategy | None:
         with self._lock:
-            can_send = exchange is not None and is_sandbox and self.testnet_order_enabled
+            can_send = exchange is not None and self.testnet_order_enabled
             for s in self._strategies:
                 if s.id == strategy_id:
                     if s.status == "running":
@@ -765,7 +791,7 @@ class LiveStrategyEngine:
         is_sandbox: bool = False,
     ) -> None:
         with self._lock:
-            can_send = exchange is not None and is_sandbox and self.testnet_order_enabled
+            can_send = exchange is not None and self.testnet_order_enabled
             for s in self._strategies:
                 if s.tier != "aggressive":
                     continue
@@ -784,7 +810,7 @@ class LiveStrategyEngine:
         is_sandbox: bool = False,
     ) -> None:
         with self._lock:
-            can_send = exchange is not None and is_sandbox and self.testnet_order_enabled
+            can_send = exchange is not None and self.testnet_order_enabled
             for s in self._strategies:
                 if not running:
                     self._close_strategy_positions_locked(s, prices, exchange, can_send)
@@ -808,7 +834,7 @@ class LiveStrategyEngine:
         """
         closed = 0
         with self._lock:
-            can_send = exchange is not None and is_sandbox and self.testnet_order_enabled
+            can_send = exchange is not None and self.testnet_order_enabled
             for s in self._strategies:
                 if self._close_strategy_positions_locked(
                     s, prices, exchange, can_send, sync_exec=True
@@ -925,8 +951,37 @@ class LiveStrategyEngine:
         total = self.maker_fills_count + self.taker_fills_count
         return round((self.maker_fills_count / total) * 100.0, 1) if total > 0 else 0.0
 
-    def _record_log_locked(self, rec: LiveLogRecord) -> None:
+    @staticmethod
+    def _allocate_entry_costs_on_close(
+        s: RuntimeStrategy, sym: str, prev_abs_qty: float, closed_abs_qty: float
+    ) -> tuple[float, float, float]:
+        """Allocate entry fee, entry slippage, and funding proportionally on close/reduce."""
+        if prev_abs_qty <= 1e-12 or closed_abs_qty <= 1e-12:
+            return 0.0, 0.0, 0.0
+        ratio = min(1.0, closed_abs_qty / prev_abs_qty)
+        e_fee_tot = float(s.leg_entry_fee.get(sym, 0.0))
+        e_slip_tot = float(s.leg_entry_slip.get(sym, 0.0))
+        f_tot = float(s.leg_funding_pnl.get(sym, 0.0))
+        alloc_fee = e_fee_tot * ratio
+        alloc_slip = e_slip_tot * ratio
+        alloc_fund = f_tot * ratio
+        if ratio >= 0.999999:
+            s.leg_entry_fee.pop(sym, None)
+            s.leg_entry_slip.pop(sym, None)
+            s.leg_funding_pnl.pop(sym, None)
+        else:
+            s.leg_entry_fee[sym] = max(0.0, e_fee_tot - alloc_fee)
+            s.leg_entry_slip[sym] = max(0.0, e_slip_tot - alloc_slip)
+            s.leg_funding_pnl[sym] = f_tot - alloc_fund
+        return alloc_fee, alloc_slip, alloc_fund
+
+    def _finalize_log_locked(
+        self, rec: LiveLogRecord, pending_fills: list[ExchangeFill] | None = None
+    ) -> None:
         self._logs.appendleft(rec)
+        if pending_fills:
+            for pf in pending_fills:
+                self.apply_exchange_fill(pf)
         cb = self._on_trade_callback
         if cb is not None:
             try:
@@ -934,8 +989,12 @@ class LiveStrategyEngine:
             except Exception:  # noqa: BLE001
                 pass
 
+    def _record_log_locked(self, rec: LiveLogRecord) -> None:
+        self._finalize_log_locked(rec)
+
     def apply_exchange_fill(self, fill: ExchangeFill) -> bool:
         """Backfill real exchange avg fill price, fee, and slippage onto strategy ledger."""
+        confirmed_rec: LiveLogRecord | None = None
         with self._lock:
             oid = str(fill.order_id or "").strip()
             target_rec: LiveLogRecord | None = None
@@ -1082,6 +1141,7 @@ class LiveStrategyEngine:
                             else:
                                 strat.entry_price = float(fill.avg_price)
 
+            old_slip = float(target_rec.slippage_usdt)
             if fill.avg_price > 0.0:
                 target_rec.price = round(float(fill.avg_price), 4)
                 if target_rec.signal_price > 0.0:
@@ -1095,6 +1155,17 @@ class LiveStrategyEngine:
                     )
 
             target_rec.fee = round(new_fee, 4)
+            if strat is not None and target_rec.trade_action in ("OPEN", "ADD", "FLIP"):
+                sym_k = target_rec.symbol
+                strat.leg_entry_fee[sym_k] = max(
+                    0.0, strat.leg_entry_fee.get(sym_k, 0.0) - old_fee + new_fee
+                )
+                strat.leg_entry_slip[sym_k] = max(
+                    0.0,
+                    strat.leg_entry_slip.get(sym_k, 0.0)
+                    - old_slip
+                    + float(target_rec.slippage_usdt),
+                )
             if target_rec.notional_usdt > 0.0:
                 target_rec.fee_rate_pct = round(
                     (new_fee / target_rec.notional_usdt) * 100.0, 4
@@ -1108,6 +1179,9 @@ class LiveStrategyEngine:
                     "LIMIT (Maker-Fill)" if fill.is_maker else "MARKET (Taker-Fill)"
                 )
                 target_rec.fill_confirmed = True
+                if not target_rec.notified:
+                    target_rec.notified = True
+                    confirmed_rec = target_rec
 
             if oid:
                 if len(self._applied_fill_state) >= 500 and oid not in self._applied_fill_state:
@@ -1119,7 +1193,15 @@ class LiveStrategyEngine:
                     "counted": bool(was_counted or not fill.is_partial),
                     "is_maker": bool(fill.is_maker),
                 }
-            return True
+
+        if confirmed_rec is not None:
+            cb_conf = self._on_fill_confirmed_callback
+            if cb_conf is not None:
+                try:
+                    cb_conf(confirmed_rec)
+                except Exception:  # noqa: BLE001
+                    pass
+        return True
 
     def get_market_indicators(self, symbol: str) -> TechIndicators:
         with self._lock:
@@ -1257,9 +1339,7 @@ class LiveStrategyEngine:
     ) -> None:
         """Ingest latest 1s market prices, update all live signals, and execute active trades."""
         run_stop_reconcile = False
-        can_send_testnet_order = (
-            exchange is not None and is_sandbox and self.testnet_order_enabled
-        )
+        can_send_testnet_order = exchange is not None and self.testnet_order_enabled
         with self._lock:
             for sym, p in prices.items():
                 if sym in self._ticks and p > 0:
@@ -1391,12 +1471,18 @@ class LiveStrategyEngine:
                 cur_p = prices.get(sym, entry_p)
                 if cur_p > 0:
                     rate = float(funding_rates_pct.get(sym, 0.01)) / 100.0
-                    funding_pnl += -(signed_qty * cur_p) * rate * periods
+                    leg_f = -(signed_qty * cur_p) * rate * periods
+                    funding_pnl += leg_f
+                    s.leg_funding_pnl[sym] = s.leg_funding_pnl.get(sym, 0.0) + leg_f
         elif s.pos_symbol and s.pos_qty > 0:
             cur_p = prices.get(s.pos_symbol, s.entry_price)
             if cur_p > 0:
                 rate = float(funding_rates_pct.get(s.pos_symbol, 0.01)) / 100.0
-                funding_pnl += -(s.pos_side * s.pos_qty * cur_p) * rate * periods
+                leg_f = -(s.pos_side * s.pos_qty * cur_p) * rate * periods
+                funding_pnl += leg_f
+                s.leg_funding_pnl[s.pos_symbol] = (
+                    s.leg_funding_pnl.get(s.pos_symbol, 0.0) + leg_f
+                )
         s.realized_pnl += funding_pnl
         s.funding_income_total += funding_pnl
         s.last_funding_bucket = bucket
@@ -1617,11 +1703,19 @@ class LiveStrategyEngine:
             slip_usd = (trade_qty * exec_p) * slip_ratio
             realized: float | None = None
 
+            # Snapshot open-leg costs before mutation so async rollback restores cleanly
+            prev_leg_ef = s.leg_entry_fee.get(sym)
+            prev_leg_es = s.leg_entry_slip.get(sym)
+            prev_leg_fp = s.leg_funding_pnl.get(sym)
+
             # Update leg inventory & realized PnL
             signed_delta = trade_qty if side_str == "BUY" else -trade_qty
             new_qty = 0.0 if is_exit else (cur_qty + signed_delta)
             pnl_added = 0.0
             closed_qty_val = 0.0
+            alloc_ef = 0.0
+            alloc_es = 0.0
+            alloc_fp = 0.0
             leg_existed = sym in s.pro_legs
             if abs(cur_qty) > 1e-8 and (cur_qty * signed_delta) < 0:
                 closed_qty_val = min(abs(cur_qty), abs(signed_delta))
@@ -1630,16 +1724,38 @@ class LiveStrategyEngine:
                 s.realized_pnl += gross_pnl
                 pnl_added = gross_pnl
                 realized = round(gross_pnl - fee, 2)
+                alloc_ef, alloc_es, alloc_fp = self._allocate_entry_costs_on_close(
+                    s, sym, abs(cur_qty), closed_qty_val
+                )
 
             if is_exit or abs(new_qty) * exec_p < DUST_NOTIONAL_USD:
                 s.pro_legs.pop(sym, None)
-            elif abs(cur_qty) <= 1e-8 or (cur_qty * new_qty) < 0:
+                s.leg_entry_fee.pop(sym, None)
+                s.leg_entry_slip.pop(sym, None)
+                s.leg_funding_pnl.pop(sym, None)
+                action_lbl = "CLOSE"
+            elif abs(cur_qty) <= 1e-8:
                 s.pro_legs[sym] = (new_qty, exec_p)
+                s.leg_entry_fee[sym] = fee
+                s.leg_entry_slip[sym] = slip_usd
+                s.leg_funding_pnl[sym] = 0.0
+                action_lbl = "OPEN"
+            elif (cur_qty * new_qty) < 0:
+                s.pro_legs[sym] = (new_qty, exec_p)
+                open_ratio = min(1.0, abs(new_qty) / max(1e-12, trade_qty))
+                s.leg_entry_fee[sym] = fee * open_ratio
+                s.leg_entry_slip[sym] = slip_usd * open_ratio
+                s.leg_funding_pnl[sym] = 0.0
+                action_lbl = "FLIP"
             elif (cur_qty * signed_delta) > 0:
                 avg_p = (abs(cur_qty) * cur_entry + abs(signed_delta) * exec_p) / abs(new_qty)
                 s.pro_legs[sym] = (new_qty, avg_p)
+                s.leg_entry_fee[sym] = float(s.leg_entry_fee.get(sym, 0.0)) + fee
+                s.leg_entry_slip[sym] = float(s.leg_entry_slip.get(sym, 0.0)) + slip_usd
+                action_lbl = "ADD"
             else:
                 s.pro_legs[sym] = (new_qty, cur_entry)
+                action_lbl = "REDUCE"
 
             s.fees_paid += fee
             s.trades_count += 1
@@ -1655,17 +1771,30 @@ class LiveStrategyEngine:
                 _ep: float = cur_entry,
                 _pnl: float = pnl_added,
                 _fee: float = fee,
+                _ef: float | None = prev_leg_ef,
+                _es: float | None = prev_leg_es,
+                _fp: float | None = prev_leg_fp,
             ) -> None:
                 with self._lock:
                     if _existed:
                         _s.pro_legs[_sym] = (_qty, _ep)
                     else:
                         _s.pro_legs.pop(_sym, None)
+                    for _d, _v in (
+                        (_s.leg_entry_fee, _ef),
+                        (_s.leg_entry_slip, _es),
+                        (_s.leg_funding_pnl, _fp),
+                    ):
+                        if _v is None:
+                            _d.pop(_sym, None)
+                        else:
+                            _d[_sym] = _v
                     _s.realized_pnl -= _pnl
                     _s.fees_paid = max(0.0, _s.fees_paid - _fee)
                     _s.trades_count = max(0, _s.trades_count - 1)
 
-            on_fill_cb, on_fail_cb = self._guarded_fill(_rollback_leg)
+            pending_fills: list[ExchangeFill] = []
+            on_fill_cb, on_fail_cb = self._guarded_fill(_rollback_leg, pending_fills)
             oid_box: list[str] = []
             log_box: list[LiveLogRecord] = []
             _on_oid = self._make_oid_tracker(log_box, oid_box)
@@ -1723,9 +1852,13 @@ class LiveStrategyEngine:
                 status=status,
                 order_id=oid_box[-1] if oid_box else "",
                 closed_qty=round(closed_qty_val, 5),
+                trade_action=action_lbl,
+                funding_pnl=round(alloc_fp, 4),
+                entry_fee=round(alloc_ef, 4),
+                entry_slippage_usdt=round(alloc_es, 4),
             )
             log_box.append(rec)
-            self._record_log_locked(rec)
+            self._finalize_log_locked(rec, pending_fills)
 
         if rebalanced:
             s.last_trade_mono = now
@@ -1761,6 +1894,12 @@ class LiveStrategyEngine:
         gross_pnl = signed_qty * (exec_p - entry_p)
         notional = abs(signed_qty) * exec_p
         fee = notional * self._fee_rate
+        prev_leg_ef = s.leg_entry_fee.get(sym)
+        prev_leg_es = s.leg_entry_slip.get(sym)
+        prev_leg_fp = s.leg_funding_pnl.get(sym)
+        alloc_ef, alloc_es, alloc_fp = self._allocate_entry_costs_on_close(
+            s, sym, abs(signed_qty), abs(signed_qty)
+        )
         s.realized_pnl += gross_pnl
         s.fees_paid += fee
         s.trades_count += 1
@@ -1773,14 +1912,27 @@ class LiveStrategyEngine:
             _ep: float = entry_p,
             _pnl: float = gross_pnl,
             _fee: float = fee,
+            _ef: float | None = prev_leg_ef,
+            _es: float | None = prev_leg_es,
+            _fp: float | None = prev_leg_fp,
         ) -> None:
             with self._lock:
                 _s.pro_legs[_sym] = (_qty, _ep)
+                for _d, _v in (
+                    (_s.leg_entry_fee, _ef),
+                    (_s.leg_entry_slip, _es),
+                    (_s.leg_funding_pnl, _fp),
+                ):
+                    if _v is None:
+                        _d.pop(_sym, None)
+                    else:
+                        _d[_sym] = _v
                 _s.realized_pnl -= _pnl
                 _s.fees_paid = max(0.0, _s.fees_paid - _fee)
                 _s.trades_count = max(0, _s.trades_count - 1)
 
-        on_fill_cb, on_fail_cb = self._guarded_fill(_rollback_close)
+        pending_fills: list[ExchangeFill] = []
+        on_fill_cb, on_fail_cb = self._guarded_fill(_rollback_close, pending_fills)
         oid_box: list[str] = []
         log_box: list[LiveLogRecord] = []
         _on_oid = self._make_oid_tracker(log_box, oid_box)
@@ -1826,9 +1978,13 @@ class LiveStrategyEngine:
             status=status,
             order_id=oid_box[-1] if oid_box else "",
             closed_qty=round(abs(signed_qty), 5),
+            trade_action="CLOSE",
+            funding_pnl=round(alloc_fp, 4),
+            entry_fee=round(alloc_ef, 4),
+            entry_slippage_usdt=round(alloc_es, 4),
         )
         log_box.append(rec)
-        self._record_log_locked(rec)
+        self._finalize_log_locked(rec, pending_fills)
         s.last_trade_mono = time.monotonic()
         if note:
             self._push_notice(note)
@@ -2002,6 +2158,9 @@ class LiveStrategyEngine:
                             sym: [float(qty), float(ep)]
                             for sym, (qty, ep) in s.pro_legs.items()
                         },
+                        "leg_funding_pnl": dict(s.leg_funding_pnl),
+                        "leg_entry_fee": dict(s.leg_entry_fee),
+                        "leg_entry_slip": dict(s.leg_entry_slip),
                     }
                 )
             logs_data = [
@@ -2026,6 +2185,11 @@ class LiveStrategyEngine:
                     "fill_confirmed": r.fill_confirmed,
                     "order_id": r.order_id,
                     "closed_qty": r.closed_qty,
+                    "trade_action": r.trade_action,
+                    "funding_pnl": r.funding_pnl,
+                    "entry_fee": r.entry_fee,
+                    "entry_slippage_usdt": r.entry_slippage_usdt,
+                    "notified": r.notified,
                 }
                 for r in list(self._logs)[:50]
             ]
@@ -2127,6 +2291,16 @@ class LiveStrategyEngine:
                                 s.pro_legs[str(sym)] = (float(pair[0]), float(pair[1]))
                     if s.pro_legs:
                         self._last_stop_reconcile_ts = 0.0
+                    for _attr in ("leg_funding_pnl", "leg_entry_fee", "leg_entry_slip"):
+                        raw_m = item.get(_attr)
+                        tgt_m: dict[str, float] = {}
+                        if isinstance(raw_m, dict):
+                            for k_m, v_m in raw_m.items():
+                                try:
+                                    tgt_m[str(k_m)] = float(v_m)
+                                except (TypeError, ValueError):
+                                    pass
+                        setattr(s, _attr, tgt_m)
 
             saved_logs = payload.get("logs")
             if isinstance(saved_logs, list):
@@ -2168,6 +2342,11 @@ class LiveStrategyEngine:
                             fill_confirmed=True,
                             order_id=str(r.get("order_id") or ""),
                             closed_qty=float(r.get("closed_qty") or 0.0),
+                            trade_action=str(r.get("trade_action") or ""),
+                            funding_pnl=float(r.get("funding_pnl") or 0.0),
+                            entry_fee=float(r.get("entry_fee") or 0.0),
+                            entry_slippage_usdt=float(r.get("entry_slippage_usdt") or 0.0),
+                            notified=bool(r.get("notified", True)),
                         )
                     )
                 self._logs = deque(restored_logs, maxlen=80)
@@ -2747,6 +2926,7 @@ class LiveStrategyEngine:
                 carry_usd = (s.pos_qty * cur_p) * (cur_rate / 100.0) * periods
                 s.realized_pnl += carry_usd
                 s.funding_income_total += carry_usd
+                s.leg_funding_pnl[cur_sym] = s.leg_funding_pnl.get(cur_sym, 0.0) + carry_usd
                 s.last_funding_bucket = bucket
 
             if self._carry_inflight:
@@ -2818,6 +2998,9 @@ class LiveStrategyEngine:
         s.entry_mono = now
         s.last_funding_bucket = bucket
         s.entry_funding_bucket = bucket
+        s.leg_entry_fee[symbol] = spot_fee + perp_fee
+        s.leg_entry_slip[symbol] = (notional * slip_ratio) * 2.0
+        s.leg_funding_pnl[symbol] = 0.0
 
         if not send_order or exchange is None:
             spot_rec = LiveLogRecord(
@@ -2837,6 +3020,7 @@ class LiveStrategyEngine:
                 realized_pnl=None,
                 order_type="LIMIT (Maker-Carry-Spot)",
                 status="SIMULATED",
+                trade_action="OPEN",
             )
             perp_rec = LiveLogRecord(
                 timestamp=format_md_hms(),
@@ -2855,6 +3039,7 @@ class LiveStrategyEngine:
                 realized_pnl=None,
                 order_type="LIMIT (Maker-Carry)",
                 status="SIMULATED",
+                trade_action="OPEN",
             )
             self._record_log_locked(spot_rec)
             self._record_log_locked(perp_rec)
@@ -2877,6 +3062,7 @@ class LiveStrategyEngine:
             realized_pnl=None,
             order_type="LIMIT (Maker-Carry-Spot)",
             status="FILLED",
+            trade_action="OPEN",
         )
         perp_rec = LiveLogRecord(
             timestamp=format_md_hms(),
@@ -2895,6 +3081,7 @@ class LiveStrategyEngine:
             realized_pnl=None,
             order_type="LIMIT (Maker-Carry)",
             status="FILLED",
+            trade_action="OPEN",
         )
         self._record_log_locked(spot_rec)
         self._record_log_locked(perp_rec)
@@ -3030,6 +3217,9 @@ class LiveStrategyEngine:
         qty_closed = s.pos_qty
         snap = self._snapshot_position(s)
         has_spot_leg = bool(snap["carry_spot_leg"])
+        alloc_ef, alloc_es, alloc_fp = self._allocate_entry_costs_on_close(
+            s, symbol, qty_closed, qty_closed
+        )
 
         s.unrealized_pnl = 0.0
         s.fees_paid += spot_fee + perp_fee
@@ -3064,6 +3254,7 @@ class LiveStrategyEngine:
                 order_type="LIMIT (Maker-Carry-Spot)",
                 status="SIMULATED",
                 closed_qty=round(qty_closed, 5),
+                trade_action="CLOSE",
             )
             perp_rec = LiveLogRecord(
                 timestamp=format_md_hms(),
@@ -3083,6 +3274,10 @@ class LiveStrategyEngine:
                 order_type="LIMIT (Maker-Carry)",
                 status="SIMULATED",
                 closed_qty=round(qty_closed, 5),
+                trade_action="CLOSE",
+                funding_pnl=round(alloc_fp, 4),
+                entry_fee=round(alloc_ef, 4),
+                entry_slippage_usdt=round(alloc_es, 4),
             )
             self._record_log_locked(spot_rec)
             self._record_log_locked(perp_rec)
@@ -3106,6 +3301,7 @@ class LiveStrategyEngine:
             order_type="LIMIT (Maker-Carry-Spot)",
             status="FILLED",
             closed_qty=round(qty_closed, 5),
+            trade_action="CLOSE",
         )
         perp_rec = LiveLogRecord(
             timestamp=format_md_hms(),
@@ -3125,6 +3321,10 @@ class LiveStrategyEngine:
             order_type="LIMIT (Maker-Carry)",
             status="FILLED",
             closed_qty=round(qty_closed, 5),
+            trade_action="CLOSE",
+            funding_pnl=round(alloc_fp, 4),
+            entry_fee=round(alloc_ef, 4),
+            entry_slippage_usdt=round(alloc_es, 4),
         )
         if has_spot_leg:
             self._record_log_locked(spot_rec)
@@ -3377,7 +3577,8 @@ class LiveStrategyEngine:
             with self._lock:
                 self._restore_position(_s, _snap)
 
-        on_fill_cb, on_fail_cb = self._guarded_fill(_rb)
+        pending_fills: list[ExchangeFill] = []
+        on_fill_cb, on_fail_cb = self._guarded_fill(_rb, pending_fills)
         oid_box: list[str] = []
         log_box: list[LiveLogRecord] = []
         _on_oid = self._make_oid_tracker(log_box, oid_box)
@@ -3393,6 +3594,9 @@ class LiveStrategyEngine:
         s.last_trade_mono = now
         s.entry_mono = now
         s.recent_open_monos.append(now)
+        s.leg_entry_fee[symbol] = fee
+        s.leg_entry_slip[symbol] = slippage_usdt
+        s.leg_funding_pnl[symbol] = 0.0
 
         side_str: Literal["BUY", "SELL"] = "BUY" if side_int > 0 else "SELL"
         hard_sl = 0.0
@@ -3438,9 +3642,10 @@ class LiveStrategyEngine:
             order_type="MARKET",
             status=status,
             order_id=oid_box[-1] if oid_box else "",
+            trade_action="OPEN",
         )
         log_box.append(rec)
-        self._record_log_locked(rec)
+        self._finalize_log_locked(rec, pending_fills)
 
     def _close_position_locked(
         self,
@@ -3469,7 +3674,8 @@ class LiveStrategyEngine:
             with self._lock:
                 self._restore_position(_s, _snap)
 
-        on_fill_cb, on_fail_cb = self._guarded_fill(_rb)
+        pending_fills: list[ExchangeFill] = []
+        on_fill_cb, on_fail_cb = self._guarded_fill(_rb, pending_fills)
         confirmed_called = False
 
         def _on_fill_wrap(fill: ExchangeFill) -> None:
@@ -3492,6 +3698,9 @@ class LiveStrategyEngine:
         log_box: list[LiveLogRecord] = []
         _on_oid = self._make_oid_tracker(log_box, oid_box)
 
+        alloc_ef, alloc_es, alloc_fp = self._allocate_entry_costs_on_close(
+            s, symbol, qty_closed, qty_closed
+        )
         s.realized_pnl += pnl
         s.unrealized_pnl = 0.0
         s.fees_paid += fee
@@ -3550,9 +3759,13 @@ class LiveStrategyEngine:
             status=status,
             order_id=oid_box[-1] if oid_box else "",
             closed_qty=round(qty_closed, 5),
+            trade_action="CLOSE",
+            funding_pnl=round(alloc_fp, 4),
+            entry_fee=round(alloc_ef, 4),
+            entry_slippage_usdt=round(alloc_es, 4),
         )
         log_box.append(rec)
-        self._record_log_locked(rec)
+        self._finalize_log_locked(rec, pending_fills)
 
     def _grid_step_trade_locked(
         self,
@@ -3584,15 +3797,23 @@ class LiveStrategyEngine:
             max_cost = s.allocated_capital * GRID_MAX_INVENTORY_MULT
             if current_cost + exec_p * qty > max_cost:
                 return False
+            prev_leg_ef = s.leg_entry_fee.get(symbol)
+            prev_leg_es = s.leg_entry_slip.get(symbol)
+            prev_leg_fp = s.leg_funding_pnl.get(symbol)
+            alloc_ef = alloc_es = alloc_fp = 0.0
             total_cost = current_cost + exec_p * qty
             prev_qty = s.pos_qty
             prev_entry = s.entry_price
             prev_side = s.pos_side
             prev_symbol = s.pos_symbol
+            action_lbl = "OPEN" if prev_qty <= 1e-8 else "ADD"
             s.pos_qty += qty
             s.entry_price = total_cost / s.pos_qty
             s.pos_side = 1
             s.pos_symbol = symbol
+            slip_grid_usd = qty * exec_p * slip_ratio
+            s.leg_entry_fee[symbol] = float(s.leg_entry_fee.get(symbol, 0.0)) + fee
+            s.leg_entry_slip[symbol] = float(s.leg_entry_slip.get(symbol, 0.0)) + slip_grid_usd
         else:
             sell_qty = s.pos_qty if (s.pos_qty - qty) * exec_p < 5.0 else min(qty, s.pos_qty)
             if sell_qty <= 1e-8:
@@ -3607,12 +3828,21 @@ class LiveStrategyEngine:
             prev_entry = s.entry_price
             prev_side = s.pos_side
             prev_symbol = s.pos_symbol
+            prev_leg_ef = s.leg_entry_fee.get(symbol)
+            prev_leg_es = s.leg_entry_slip.get(symbol)
+            prev_leg_fp = s.leg_funding_pnl.get(symbol)
+            alloc_ef, alloc_es, alloc_fp = self._allocate_entry_costs_on_close(
+                s, symbol, prev_qty, sell_qty
+            )
             s.pos_qty -= qty
             if s.pos_qty * exec_p < 1.0:
                 s.pos_qty = 0.0
                 s.pos_side = 0
                 s.pos_symbol = None
                 s.entry_price = 0.0
+                action_lbl = "CLOSE"
+            else:
+                action_lbl = "REDUCE"
 
         def _rb_grid(
             _s: RuntimeStrategy = s,
@@ -3622,17 +3852,31 @@ class LiveStrategyEngine:
             _sy: str | None = prev_symbol,
             _pnl: float = gross_pnl if realized is not None else 0.0,
             _fee: float = fee,
+            _sym_k: str = symbol,
+            _ef: float | None = prev_leg_ef,
+            _es: float | None = prev_leg_es,
+            _fp: float | None = prev_leg_fp,
         ) -> None:
             with self._lock:
                 _s.pos_qty = _q
                 _s.entry_price = _ep
                 _s.pos_side = _sd
                 _s.pos_symbol = _sy
+                for _d, _v in (
+                    (_s.leg_entry_fee, _ef),
+                    (_s.leg_entry_slip, _es),
+                    (_s.leg_funding_pnl, _fp),
+                ):
+                    if _v is None:
+                        _d.pop(_sym_k, None)
+                    else:
+                        _d[_sym_k] = _v
                 _s.realized_pnl -= _pnl
                 _s.fees_paid = max(0.0, _s.fees_paid - _fee)
                 _s.trades_count = max(0, _s.trades_count - 1)
 
-        on_fill_cb, on_fail_cb = self._guarded_fill(_rb_grid)
+        pending_fills: list[ExchangeFill] = []
+        on_fill_cb, on_fail_cb = self._guarded_fill(_rb_grid, pending_fills)
         oid_box: list[str] = []
         log_box: list[LiveLogRecord] = []
         _on_oid = self._make_oid_tracker(log_box, oid_box)
@@ -3680,9 +3924,13 @@ class LiveStrategyEngine:
             status=status,
             order_id=oid_box[-1] if oid_box else "",
             closed_qty=round(closed_qty_val, 5),
+            trade_action=action_lbl,
+            funding_pnl=round(alloc_fp, 4),
+            entry_fee=round(alloc_ef, 4),
+            entry_slippage_usdt=round(alloc_es, 4),
         )
         log_box.append(rec)
-        self._record_log_locked(rec)
+        self._finalize_log_locked(rec, pending_fills)
         return status != "FAILED"
 
     @staticmethod
