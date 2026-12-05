@@ -64,6 +64,8 @@ def test_coarse_weights_match_generate_on_variants(universe) -> None:
             use_btc_regime_filter=False, tsmom_min_score=0.0,
             st_rebalance_buffer=0.02,
         ),
+        FuturesProConfig(fast_reduce_every=0),
+        FuturesProConfig(fast_reduce_every=4),
     ]
     for cfg in variants:
         got = scr.weights(cfg)

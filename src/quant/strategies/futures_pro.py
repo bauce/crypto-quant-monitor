@@ -67,6 +67,14 @@ class FuturesProConfig(BaseModel):
     )
     max_single_weight: float = Field(default=0.60, gt=0.1, le=3.0, description="Per-coin cap.")
     rebalance_every: int = Field(default=24, ge=1, description="Rebalance cadence in bars.")
+    fast_reduce_every: int = Field(
+        default=1,
+        ge=0,
+        description=(
+            "Fast reduce-only de-risk cadence in bars "
+            "(1 = hourly shrink on vol spike/vol brake; 0 = off)."
+        ),
+    )
     turnover_buffer: float = Field(
         default=0.06, ge=0.0, description="Hysteresis band (anti-churn)."
     )
@@ -246,6 +254,11 @@ def _aligned_tsmom_weights(
         exit_mask = (tgt == 0.0) & (cur != 0.0)
         if np.any(exit_mask):
             cur = np.where(exit_mask, 0.0, cur)
+        if cfg.fast_reduce_every > 0 and int(epoch_hours[t]) % cfg.fast_reduce_every == 0:
+            same_sign = (np.sign(tgt) == np.sign(cur)) & (cur != 0.0)
+            shrink = same_sign & ((np.abs(cur) - np.abs(tgt)) >= cfg.turnover_buffer)
+            if np.any(shrink):
+                cur = np.where(shrink, tgt, cur)
         if int(epoch_hours[t]) % cfg.rebalance_every == 0:
             diff = np.abs(tgt - cur)
             flip = np.sign(tgt) != np.sign(cur)
@@ -277,6 +290,9 @@ def _chandelier_donchian_weights(
     per_coin_tvol = cfg.target_daily_vol / max(1.0, corr_factor)
     warmup = max(cfg.donchian_window, cfg.atr_window, cfg.vol_span) + 1
 
+    epoch = pd.Timestamp("1970-01-01", tz=closes.index.tz)
+    epoch_hours = ((closes.index - epoch) // pd.Timedelta(hours=1)).to_numpy(dtype=np.int64)
+
     for t in range(warmup, n_rows):
         for j in range(n_cols):
             dv = dvol_mat[t, j]
@@ -291,6 +307,14 @@ def _chandelier_donchian_weights(
                 else:
                     held_w[j] = 0.0
                 prev_dir[j] = d
+            elif (
+                cfg.fast_reduce_every > 0
+                and d != 0.0
+                and int(epoch_hours[t]) % cfg.fast_reduce_every == 0
+            ):
+                vol_cap_w = min(cfg.max_single_weight, per_coin_tvol / dv)
+                if abs(held_w[j]) - vol_cap_w >= cfg.turnover_buffer:
+                    held_w[j] = d * vol_cap_w
 
         gross = float(np.sum(np.abs(held_w)))
         if gross > cfg.max_gross_leverage:
@@ -349,6 +373,11 @@ def _supertrend_tf_weights(
         flip = np.sign(tgt) != np.sign(cur)
         if np.any(flip):
             cur = np.where(flip, tgt, cur)
+        if cfg.fast_reduce_every > 0 and int(epoch_hours[t]) % cfg.fast_reduce_every == 0:
+            same_sign = (np.sign(tgt) == np.sign(cur)) & (cur != 0.0)
+            shrink = same_sign & ((np.abs(cur) - np.abs(tgt)) >= cfg.st_rebalance_buffer)
+            if np.any(shrink):
+                cur = np.where(shrink, tgt, cur)
         if int(epoch_hours[t]) % cfg.rebalance_every == 0:
             cur = np.where(np.abs(tgt - cur) >= cfg.st_rebalance_buffer, tgt, cur)
         out[t] = cur

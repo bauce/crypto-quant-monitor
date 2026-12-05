@@ -13,7 +13,10 @@ from quant.backtest.futures_engine import (
 )
 from quant.strategies.futures_pro import (
     FuturesProConfig,
+    _aligned_tsmom_weights,
+    _chandelier_donchian_weights,
     _supertrend_direction,
+    _supertrend_tf_weights,
     generate_futures_pro_weights,
     run_futures_pro_backtest,
 )
@@ -257,3 +260,110 @@ def test_engine_charges_turnover_cost_on_weight_drift() -> None:
     # Initial entry alone would be 0.5; holding constant-weight positions against
     # 2% hourly vol accumulates materially more real turnover.
     assert res.metrics.total_turnover > 1.0
+
+
+def _uptrend_with_intraday_vol_spike() -> dict[str, pd.DataFrame]:
+    """Steady uptrend for 600 bars followed by an intra-day vol spike at 03:00-08:00 UTC."""
+    n_bars = 700
+    idx = pd.date_range("2026-01-01", periods=n_bars, freq="1h", tz="UTC")
+    rets = np.full(n_bars, 0.002, dtype=float)
+    # Mild oscillation before spike so daily_vol is realistic (~1.2%).
+    rets[:600] += np.where(np.arange(600) % 2 == 0, 0.002, -0.0015)
+    # Bar 600 is 2026-01-26 00:00 UTC (24h rebalance). Inject spike off-cadence at 603..608,
+    # keeping net trend positive so directions stay long without flipping.
+    rets[603:609] = [0.06, -0.05, 0.06, -0.05, 0.06, -0.05]
+    # Post-spike calm uptrend so target weight wants to expand again off-cadence.
+    rets[609:] += np.where(np.arange(n_bars - 609) % 2 == 0, 0.002, -0.0015)
+
+    out: dict[str, pd.DataFrame] = {}
+    for sym in ["BTC", "ETH"]:
+        close = 100.0 * np.exp(np.cumsum(rets))
+        open_p = np.concatenate([[close[0]], close[:-1]])
+        high = np.maximum(open_p, close) * 1.002
+        low = np.minimum(open_p, close) * 0.998
+        out[sym] = pd.DataFrame(
+            {"open": open_p, "high": high, "low": low, "close": close, "volume": 1000.0},
+            index=idx,
+        )
+    return out
+
+
+def test_fast_reduce_channel_derisks_intraday_without_adding_off_cadence() -> None:
+    universe = _uptrend_with_intraday_vol_spike()
+    common = dict(
+        slow_horizons=(72, 144),
+        fast_confirm_span=12,
+        mid_confirm_span=48,
+        donchian_window=96,
+        atr_window=24,
+        vol_span=48,
+        btc_fast_span=24,
+        btc_slow_span=96,
+        rebalance_every=24,
+        turnover_buffer=0.02,
+        st_rebalance_buffer=0.02,
+    )
+    cfg_fast = FuturesProConfig(**common, fast_reduce_every=1)
+    cfg_off = FuturesProConfig(**common, fast_reduce_every=0)
+
+    w_fast = generate_futures_pro_weights(universe, cfg_fast)
+    w_off = generate_futures_pro_weights(universe, cfg_off)
+
+    # Bar 600 is 00:00 UTC (epoch_hours % 24 == 0); bars 601..623 are strictly intra-day.
+    assert w_fast.index[600].hour == 0
+    assert w_fast.index[624].hour == 0
+
+    pre_abs = float(w_fast["BTC"].iloc[600])
+    assert pre_abs > 0.1
+    # fast_reduce_every=0 waits until the next 24h bar (624) to shrink during the vol spike.
+    off_intraday = w_off["BTC"].iloc[601:624].abs().to_numpy()
+    np.testing.assert_allclose(off_intraday, pre_abs, atol=1e-12)
+    assert float(w_off["BTC"].iloc[624].__abs__()) < pre_abs - 0.01
+
+    # fast_reduce_every=1 shrinks |weight| intra-day (before bar 624).
+    fast_intraday = w_fast["BTC"].iloc[601:624].abs().to_numpy()
+    assert float(fast_intraday.min()) < pre_abs - 0.01
+
+    # Verify per-sleeve behavior: never open or increase |weight| off-cadence.
+    for sleeve_fn in (
+        lambda c: _aligned_tsmom_weights(universe, c),
+        lambda c: _chandelier_donchian_weights(universe, c),
+        lambda c: _supertrend_tf_weights(universe, c, hours=6, mult=c.st_6h_mult),
+    ):
+        sw_fast = sleeve_fn(cfg_fast)["BTC"].to_numpy()
+        sw_off = sleeve_fn(cfg_off)["BTC"].to_numpy()
+        # Intra-day spike reduction happened earlier with fast_reduce_every=1 than =0.
+        assert np.abs(sw_fast[601:624]).min() < np.abs(sw_fast[600]) - 0.01
+        np.testing.assert_allclose(np.abs(sw_off[601:624]), np.abs(sw_off[600]), atol=1e-12)
+
+        # Across post-warmup bars, whenever sign did not change and bar is off 24h cadence,
+        # fast_reduce_every=1 never increases |weight|.
+        hours = sw_fast.shape[0]
+        for t in range(350, hours):
+            if w_fast.index[t].hour != 0 and np.sign(sw_fast[t]) == np.sign(sw_fast[t - 1]):
+                assert abs(sw_fast[t]) <= abs(sw_fast[t - 1]) + 1e-12
+
+    # TSMOM specifically must also never open a new position from 0 off-cadence.
+    tsmom_fast = _aligned_tsmom_weights(universe, cfg_fast)["BTC"].to_numpy()
+    for t in range(1, len(tsmom_fast)):
+        if w_fast.index[t].hour != 0 and tsmom_fast[t - 1] == 0.0:
+            assert tsmom_fast[t] == 0.0
+
+
+def test_fast_reduce_v5_passes_zero_lookahead_and_extension_invariance() -> None:
+    universe = _synthetic_futures_universe(n_bars=1200, seed=314)
+    cfg = FuturesProConfig(
+        slow_horizons=(72, 144),
+        fast_confirm_span=12,
+        mid_confirm_span=48,
+        donchian_window=96,
+        atr_window=24,
+        vol_span=48,
+        btc_fast_span=24,
+        btc_slow_span=96,
+        fast_reduce_every=1,
+    )
+    assert verify_zero_lookahead(lambda d: generate_futures_pro_weights(d, cfg), universe) is True
+    assert verify_extension_invariance(
+        lambda d: generate_futures_pro_weights(d, cfg), universe
+    ) is True

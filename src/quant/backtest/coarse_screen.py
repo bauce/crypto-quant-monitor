@@ -192,6 +192,11 @@ class FuturesProCoarseScreener:
             exit_mask = (tgt == 0.0) & (cur != 0.0)
             if np.any(exit_mask):
                 cur = np.where(exit_mask, 0.0, cur)
+            if cfg.fast_reduce_every > 0 and int(epoch_hours[t]) % cfg.fast_reduce_every == 0:
+                same_sign = (np.sign(tgt) == np.sign(cur)) & (cur != 0.0)
+                shrink = same_sign & ((np.abs(cur) - np.abs(tgt)) >= cfg.turnover_buffer)
+                if np.any(shrink):
+                    cur = np.where(shrink, tgt, cur)
             if int(epoch_hours[t]) % cfg.rebalance_every == 0:
                 diff = np.abs(tgt - cur)
                 flip = np.sign(tgt) != np.sign(cur)
@@ -225,6 +230,14 @@ class FuturesProCoarseScreener:
                 sized = np.minimum(single_cap, per_coin_tvol / dv_row)
                 held_w = np.where(act, np.sign(d_row) * sized, held_w)
                 prev_dir = np.where(act, d_row, prev_dir)
+            if cfg.fast_reduce_every > 0 and int(self.epoch_hours[t]) % cfg.fast_reduce_every == 0:
+                stay = (~changed) & ok & (d_row != 0.0)
+                if np.any(stay):
+                    safe_dv = np.where(ok, dv_row, 1.0)
+                    vol_cap_w = np.minimum(single_cap, per_coin_tvol / safe_dv)
+                    shrink = stay & ((np.abs(held_w) - vol_cap_w) >= cfg.turnover_buffer)
+                    if np.any(shrink):
+                        held_w = np.where(shrink, np.sign(d_row) * vol_cap_w, held_w)
             gross = float(np.sum(np.abs(held_w)))
             w_mat[t] = held_w * (gross_lev / gross) if gross > gross_lev else held_w
         return pd.DataFrame(w_mat, index=self.closes.index, columns=self.closes.columns)
@@ -259,6 +272,11 @@ class FuturesProCoarseScreener:
             flip = np.sign(tgt) != np.sign(cur)
             if np.any(flip):
                 cur = np.where(flip, tgt, cur)
+            if cfg.fast_reduce_every > 0 and int(epoch_hours[t]) % cfg.fast_reduce_every == 0:
+                same_sign = (np.sign(tgt) == np.sign(cur)) & (cur != 0.0)
+                shrink = same_sign & ((np.abs(cur) - np.abs(tgt)) >= cfg.st_rebalance_buffer)
+                if np.any(shrink):
+                    cur = np.where(shrink, tgt, cur)
             if int(epoch_hours[t]) % cfg.rebalance_every == 0:
                 cur = np.where(np.abs(tgt - cur) >= cfg.st_rebalance_buffer, tgt, cur)
             out[t] = cur
