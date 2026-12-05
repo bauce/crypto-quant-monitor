@@ -100,7 +100,13 @@ def _ws_auth_result(websocket: WebSocket) -> tuple[bool, str | None]:
 
 
 def create_app(state: DashboardState | None = None) -> FastAPI:
-    dashboard_state = state or DashboardState()
+    if state is None:
+        worker_interval_sec = max(
+            0.5, float(os.getenv("QUANT_WORKER_INTERVAL_SEC", "5.0") or 5.0)
+        )
+        dashboard_state = DashboardState(worker_interval_sec=worker_interval_sec)
+    else:
+        dashboard_state = state
 
     startup_warning = _public_bind_warning()
     if startup_warning:
@@ -186,11 +192,12 @@ def create_app(state: DashboardState | None = None) -> FastAPI:
             await websocket.close(code=1008)
             return
         await websocket.accept(subprotocol=subprotocol)
+        ws_push_sec = max(0.5, float(os.getenv("QUANT_WS_PUSH_SEC", "2.5") or 2.5))
         try:
             while True:
                 snap = await asyncio.to_thread(dashboard_state.get_snapshot)
                 await websocket.send_json(snap.model_dump())
-                await asyncio.sleep(1.0)
+                await asyncio.sleep(ws_push_sec)
         except (WebSocketDisconnect, RuntimeError):
             pass
 

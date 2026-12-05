@@ -468,13 +468,16 @@ class DashboardState:
         self._funding_fetching: bool = False
         self._futures_pro_targets: dict[str, float] = {}
         self._last_futures_pro_ts: float = 0.0
+        self._last_futures_pro_closed_hour: int = -1
         self._futures_pro_fetching: bool = False
         self._fusion_targets: dict[str, float] = {}
+        self._last_fusion_closed_hour: int = -1
         self._fusion_cfg = FusionConfig()
         self._futures_pro_cfg = FuturesProConfig()
         self._whale_signals: dict[str, WhaleSignal] = {}
         self._last_whale_ts: float = 0.0
         self._whale_fetching: bool = False
+        self._micro_whale_cache: dict[str, tuple[tuple[int, float, float], WhaleSignal]] = {}
 
         # Live mode state (strictly separated from Demo mock equity)
         self._live_equity_history: deque[EquityPoint] = deque(maxlen=120)
@@ -517,13 +520,17 @@ class DashboardState:
         )
         # BTC/ETH order-flow microstructure feed (public streams, no keys needed).
         self._micro_symbols = ["BTC/USDT", "ETH/USDT"]
+        enable_micro_feed = (
+            (os.getenv("QUANT_ENABLE_MICRO_FEED", "1") or "1").strip().lower()
+            not in {"0", "false", "no", "off"}
+        )
         self._micro_feed: MicroStructureFeed | None = (
             MicroStructureFeed(
                 self._micro_symbols,
                 proxy=self._proxy,
                 on_bar_close=self._on_micro_bar_close,
             )
-            if self._enable_ws_feed
+            if (self._enable_ws_feed and enable_micro_feed)
             else None
         )
         self._micro_bar_buffer: list[dict] = []
@@ -547,6 +554,8 @@ class DashboardState:
         self._cached_live_positions: list[PositionItem] = []
         self._last_account_rest_ts: float = 0.0
         self._account_dirty: bool = True
+        self._trades_dirty: bool = True
+        self._open_orders_dirty: bool = True
 
         # Real-time tick-by-tick strategy engine
         self._engine = LiveStrategyEngine(DEFAULT_SYMBOLS)
@@ -873,6 +882,8 @@ class DashboardState:
             ):
                 self._start_user_ws(self._exchange)
             self._account_dirty = True
+            self._trades_dirty = True
+            self._open_orders_dirty = True
             self._cached_live_balances = []
             self._cached_live_positions = []
             self._cached_live_total_eq = 0.0
@@ -908,6 +919,8 @@ class DashboardState:
             self._live_zero_eq_streak = 0
             self._last_positions_fetch_ok = True
             self._account_dirty = True
+            self._trades_dirty = True
+            self._open_orders_dirty = True
             self._last_error = None
             if self._ws_feed is not None:
                 self._ws_feed.set_proxy(None)
@@ -1085,6 +1098,8 @@ class DashboardState:
             self._live_zero_eq_streak = 0
             self._last_positions_fetch_ok = True
             self._account_dirty = True
+            self._trades_dirty = True
+            self._open_orders_dirty = True
             self._risk_guard.reset_breaker(self._initial_equity if self._mode == "demo" else 0.0)
             self._engine.risk_halted = False
             self._db.clear_trading_history()
@@ -1125,6 +1140,8 @@ class DashboardState:
             self._live_open_orders = []
             self._last_open_orders_ts = 0.0
             self._account_dirty = True
+            self._trades_dirty = True
+            self._open_orders_dirty = True
             self._last_error = (
                 f"一键躺平部分异常: {'; '.join(close_errors)}" if close_errors else None
             )
@@ -1164,6 +1181,8 @@ class DashboardState:
             self._live_open_orders = []
             self._last_open_orders_ts = 0.0
             self._account_dirty = True
+            self._trades_dirty = True
+            self._open_orders_dirty = True
             self._last_error = (
                 f"一键全平部分异常: {'; '.join(close_errors)}" if close_errors else None
             )
@@ -1290,6 +1309,8 @@ class DashboardState:
 
         def _on_acc() -> None:
             self._account_dirty = True
+            self._trades_dirty = True
+            self._open_orders_dirty = True
             self._invalidate_snapshot_cache()
 
         def _on_fill(ev: dict[str, object]) -> None:
@@ -1309,6 +1330,8 @@ class DashboardState:
             )
             self._engine.apply_exchange_fill(fill)
             self._account_dirty = True
+            self._trades_dirty = True
+            self._open_orders_dirty = True
             self._invalidate_snapshot_cache()
 
         self._user_ws = BinanceUserDataStream(
@@ -1412,6 +1435,8 @@ class DashboardState:
     def _on_fill_confirmed(self, rec: LiveLogRecord) -> None:
         """Triggered once an exchange order reaches a confirmed non-partial fill."""
         self._account_dirty = True
+        self._trades_dirty = True
+        self._open_orders_dirty = True
         self._emit_trade_notification(rec)
 
     def _on_engine_trade(self, rec: LiveLogRecord) -> None:
@@ -1419,6 +1444,8 @@ class DashboardState:
         (live exchange orders notify upon actual fill confirmation)."""
         if rec.status == "FILLED":
             self._account_dirty = True
+            self._trades_dirty = True
+            self._open_orders_dirty = True
         try:
             self._db.record_trade(
                 strategy_id=rec.strategy_id,
@@ -1809,12 +1836,31 @@ class DashboardState:
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _is_strategy_active(self, strategy_id: str) -> bool:
+        for s in self._engine.strategies:
+            if s.id == strategy_id:
+                return bool(s.enabled and (s.status == "running" or s.allocated_capital > 0))
+        return False
+
     def _refresh_futures_pro_targets_async(self) -> None:
         """Compute verified FuturesPro V5 target weights on closed 1h/6h/8h Futures candles."""
         if not self._enable_public_market_fetch:
             return
+        expected_closed_hour = (int(time.time()) // 3600) - 1
+        need_fusion = self._is_strategy_active("fusion-pro")
+        with self._lock:
+            has_fpro = bool(self._futures_pro_targets)
+            fpro_hour = self._last_futures_pro_closed_hour
+            has_fusion = bool(self._fusion_targets)
+            fusion_hour = self._last_fusion_closed_hour
+        if (
+            has_fpro
+            and fpro_hour >= expected_closed_hour
+            and (not need_fusion or (has_fusion and fusion_hour >= expected_closed_hour))
+        ):
+            return
         now = time.monotonic()
-        interval = 120.0 if self._futures_pro_targets else 15.0
+        interval = 20.0 if has_fpro else 15.0
         if self._futures_pro_fetching or (
             self._last_futures_pro_ts > 0 and (now - self._last_futures_pro_ts) < interval
         ):
@@ -1902,24 +1948,48 @@ class DashboardState:
                     ohlcv_1h = {c: v[v.index <= common_end] for c, v in ohlcv_1h.items()}
 
                 if len(ohlcv_1h) >= 4 and min(len(v) for v in ohlcv_1h.values()) >= 520:
-                    weights_df = generate_futures_pro_weights(ohlcv_1h, self._futures_pro_cfg)
-                    last_row = weights_df.iloc[-1]
-                    targets = {
-                        f"{coin}/USDT": round(float(val), 4)
-                        for coin, val in last_row.items()
-                    }
-                    try:
-                        fusion_df = generate_fusion_weights(ohlcv_1h, self._fusion_cfg)
-                        fusion_row = fusion_df.iloc[-1]
-                        fusion_targets = {
-                            f"{coin}/USDT": round(float(val), 4)
-                            for coin, val in fusion_row.items()
-                        }
-                    except Exception:  # noqa: BLE001
-                        fusion_targets = {}
+                    bar_hour = int(common_end.timestamp()) // 3600
+                    need_fusion_now = self._is_strategy_active("fusion-pro")
                     with self._lock:
-                        self._futures_pro_targets = targets
-                        self._fusion_targets = fusion_targets
+                        need_fpro = (
+                            not self._futures_pro_targets
+                            or bar_hour != self._last_futures_pro_closed_hour
+                        )
+                        need_fusion_calc = need_fusion_now and (
+                            not self._fusion_targets
+                            or bar_hour != self._last_fusion_closed_hour
+                        )
+                    targets: dict[str, float] | None = None
+                    if need_fpro:
+                        weights_df = generate_futures_pro_weights(
+                            ohlcv_1h, self._futures_pro_cfg
+                        )
+                        last_row = weights_df.iloc[-1]
+                        targets = {
+                            f"{coin}/USDT": round(float(val), 4)
+                            for coin, val in last_row.items()
+                        }
+                    fusion_targets: dict[str, float] | None = None
+                    if need_fusion_calc:
+                        try:
+                            fusion_df = generate_fusion_weights(ohlcv_1h, self._fusion_cfg)
+                            fusion_row = fusion_df.iloc[-1]
+                            fusion_targets = {
+                                f"{coin}/USDT": round(float(val), 4)
+                                for coin, val in fusion_row.items()
+                            }
+                        except Exception:  # noqa: BLE001
+                            fusion_targets = {}
+                    with self._lock:
+                        if targets is not None:
+                            self._futures_pro_targets = targets
+                            self._last_futures_pro_closed_hour = bar_hour
+                        if fusion_targets is not None:
+                            self._fusion_targets = fusion_targets
+                            if fusion_targets:
+                                self._last_fusion_closed_hour = bar_hour
+                        elif not need_fusion_now:
+                            self._fusion_targets = {}
                 self._last_futures_pro_ts = time.monotonic()
             except Exception:  # noqa: BLE001
                 with self._futures_exchange_lock:
@@ -1931,11 +2001,13 @@ class DashboardState:
         threading.Thread(target=_worker, daemon=True).start()
 
     def _refresh_whale_flow_async(self) -> None:
-        """Scan 5m closed CVD, volume surge, OI expansion, and whale L/S ratio every 30-45s."""
+        """Scan 5m closed CVD, volume surge, OI expansion, and whale L/S ratio every 45-90s."""
         if not self._enable_public_market_fetch:
             return
+        if not self._is_strategy_active("whale-flow-pro"):
+            return
         now = time.monotonic()
-        interval = (45.0 if len(DEFAULT_SYMBOLS) > 10 else 30.0) if self._whale_signals else 3.0
+        interval = (90.0 if len(DEFAULT_SYMBOLS) > 10 else 45.0) if self._whale_signals else 3.0
         if self._whale_fetching or (
             self._last_whale_ts > 0 and (now - self._last_whale_ts) < interval
         ):
@@ -2195,6 +2267,20 @@ class DashboardState:
         snap = snaps.get(sym)
         if snap is None:
             return None
+        last_bar = self._micro_feed.last_closed_bar(sym)
+        if not last_bar:
+            return None
+        now_mono = time.monotonic()
+        with self._lock:
+            oi_entry = self._whale_oi_cache.get(sym)
+            cache_key = (
+                int(last_bar.get("ts_ms") or 0),
+                round(oi_entry[2], 3) if oi_entry else 0.0,
+                round(snap.depth_imbalance, 4),
+            )
+            cached = self._micro_whale_cache.get(sym)
+            if cached is not None and cached[0] == cache_key:
+                return dataclasses.replace(cached[1], sample_ts=now_mono)
         bars_1m = self._micro_feed.get_closed_bars(sym, limit=180)
         if len(bars_1m) < 20:
             return None
@@ -2296,7 +2382,7 @@ class DashboardState:
             f"OFI60s={snap.ofi_60s:+.1f} | 点差={snap.spread_bps:.2f}bp | "
             f"OI={oi_chg_pct:+.2f}% | 持续={streak}/2"
         )
-        return WhaleSignal(
+        result = WhaleSignal(
             symbol=sym,
             obi=obi,
             taker_buy_ratio=tbr,
@@ -2315,6 +2401,9 @@ class DashboardState:
             bar_close_ts=bar_close_ts,
             trend_dir=snap.ema_trend_1m,
         )
+        with self._lock:
+            self._micro_whale_cache[sym] = (cache_key, result)
+        return result
 
     def _refresh_whale_from_micro(self) -> None:
         if self._micro_feed is None:
@@ -2889,7 +2978,7 @@ class DashboardState:
             self._account_dirty
             or not self._cached_live_balances
             or not self._last_positions_fetch_ok
-            or (now - self._last_account_rest_ts) >= 10.0
+            or (now - self._last_account_rest_ts) >= 15.0
         )
         if not need_account_rest:
             return (
@@ -3079,15 +3168,24 @@ class DashboardState:
 
     def _refresh_live_trades_async(self, exchange: ccxt.Exchange) -> None:
         now = time.monotonic()
-        if self._trades_fetching or (now - self._last_trades_fetch_ts) <= 30.0:
+        if self._trades_fetching:
+            return
+        should_run = (
+            self._last_trades_fetch_ts <= 0.0
+            or (self._trades_dirty and (now - self._last_trades_fetch_ts) > 3.0)
+            or (now - self._last_trades_fetch_ts) > 300.0
+        )
+        if not should_run:
             return
         self._trades_fetching = True
+        self._trades_dirty = False
 
         def _worker() -> None:
             try:
                 self._refresh_live_trades(exchange)
                 self._last_trades_fetch_ts = time.monotonic()
             except Exception:  # noqa: BLE001
+                self._trades_dirty = True
                 self._last_trades_fetch_ts = time.monotonic() - 15.0
             finally:
                 self._trades_fetching = False
@@ -3311,6 +3409,7 @@ class DashboardState:
         items.sort(key=lambda x: (x.timestamp_ms, x.timestamp), reverse=True)
         self._live_open_orders = items[:100]
         self._last_open_orders_ts = time.monotonic()
+        self._open_orders_dirty = False
 
     def cancel_open_order(self, order_id: str, symbol: str) -> bool:
         """Cancel an open order on the connected exchange and refresh open orders."""
@@ -3362,6 +3461,8 @@ class DashboardState:
                     LiveStrategyEngine._cancel_order_compat(
                         exchange, order_id, target_sym, is_conditional=is_cond
                     )
+                    self._trades_dirty = True
+                    self._open_orders_dirty = True
                     self._refresh_open_orders(exchange)
                     self._invalidate_snapshot_cache()
                     return True
@@ -3524,6 +3625,8 @@ class DashboardState:
                 except Exception as exc:  # noqa: BLE001
                     errors.append(f"撤销失败 {sym} #{oid}: {exc}")
         if canceled:
+            self._trades_dirty = True
+            self._open_orders_dirty = True
             try:
                 self._refresh_open_orders(exchange)
             except Exception:  # noqa: BLE001
@@ -3812,7 +3915,11 @@ class DashboardState:
                 with self._exchange_io_lock:
                     markets, balances, total_eq = self._fetch_live_markets_and_balances(exchange)
                     positions = list(self._cached_live_positions)
-                    if (now - self._last_open_orders_ts) > 6.0:
+                    if (
+                        self._open_orders_dirty
+                        or self._last_open_orders_ts <= 0.0
+                        or (now - self._last_open_orders_ts) > 15.0
+                    ):
                         self._refresh_open_orders(exchange)
                 if (
                     self._market_type == "future"

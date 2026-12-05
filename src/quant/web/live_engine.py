@@ -1393,6 +1393,13 @@ class LiveStrategyEngine:
 
             # 2. Evaluate each strategy's live market-tracking logic
             for s in self._strategies:
+                if (
+                    not s.enabled
+                    and s.pos_side == 0
+                    and not s.pro_legs
+                    and s.allocated_capital <= 0
+                ):
+                    continue
                 s.last_updated = _now_hms()
                 if s.id == "futures-pro-v4":
                     self._eval_futures_pro(

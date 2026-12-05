@@ -866,3 +866,247 @@ def test_refresh_live_trades_bnb_fee_conversion_and_reset_epoch_persists(
     )
     assert state2._live_reset_epoch_ms == saved_epoch
     state2.flush_state()
+
+
+# --------------------------------------------------------------------------- #
+# Runtime CPU / REST / WS overhead reduction tests
+# --------------------------------------------------------------------------- #
+
+
+def test_refresh_futures_pro_targets_skips_when_closed_hour_cached(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = _make_state(tmp_path)
+    state._enable_public_market_fetch = True
+    fusion = next(s for s in state._engine.strategies if s.id == "fusion-pro")
+    fusion.enabled = False
+    fusion.status = "paused"
+    fusion.allocated_capital = 0.0
+
+    expected_closed_hour = (int(time.time()) // 3600) - 1
+    state._futures_pro_targets = {"BTC/USDT": 0.25}
+    state._last_futures_pro_closed_hour = expected_closed_hour
+
+    spawned: list[object] = []
+
+    class _DummyThread:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            spawned.append((args, kwargs))
+
+        def start(self) -> None:
+            pass
+
+    monkeypatch.setattr(threading, "Thread", _DummyThread)
+    state._refresh_futures_pro_targets_async()
+    assert spawned == []
+    assert state._futures_pro_fetching is False
+
+    # When fusion-pro becomes active without cached fusion targets, it triggers a refresh
+    fusion.enabled = True
+    fusion.status = "running"
+    fusion.allocated_capital = 500.0
+    state._refresh_futures_pro_targets_async()
+    assert len(spawned) == 1
+
+    # Once fusion targets are also cached for expected_closed_hour, it skips again
+    state._futures_pro_fetching = False
+    state._fusion_targets = {"BTC/USDT": 0.2}
+    state._last_fusion_closed_hour = expected_closed_hour
+    state._refresh_futures_pro_targets_async()
+    assert len(spawned) == 1
+
+
+def test_refresh_whale_flow_skips_when_strategy_inactive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = _make_state(tmp_path)
+    state._enable_public_market_fetch = True
+    whale = next(s for s in state._engine.strategies if s.id == "whale-flow-pro")
+
+    spawned: list[object] = []
+
+    class _DummyThread:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            spawned.append((args, kwargs))
+
+        def start(self) -> None:
+            pass
+
+    monkeypatch.setattr(threading, "Thread", _DummyThread)
+
+    # Paused with 0% capital -> skipped
+    whale.enabled = True
+    whale.status = "paused"
+    whale.allocated_capital = 0.0
+    state._refresh_whale_flow_async()
+    assert spawned == []
+
+    # Disabled even with running/capital -> skipped
+    whale.enabled = False
+    whale.status = "running"
+    whale.allocated_capital = 1000.0
+    state._refresh_whale_flow_async()
+    assert spawned == []
+
+    # Active -> spawns worker
+    whale.enabled = True
+    whale.status = "running"
+    state._refresh_whale_flow_async()
+    assert len(spawned) == 1
+
+
+def test_refresh_live_trades_async_event_driven_gating(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = _make_state(tmp_path)
+    ex = object()
+    spawned: list[object] = []
+
+    class _DummyThread:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            spawned.append((args, kwargs))
+
+        def start(self) -> None:
+            pass
+
+    monkeypatch.setattr(threading, "Thread", _DummyThread)
+
+    # Initial fetch (_last_trades_fetch_ts == 0.0) runs even if _trades_dirty is False
+    state._last_trades_fetch_ts = 0.0
+    state._trades_dirty = False
+    state._refresh_live_trades_async(ex)  # type: ignore[arg-type]
+    assert len(spawned) == 1
+
+    # Within 300s and not dirty -> skipped
+    state._trades_fetching = False
+    state._last_trades_fetch_ts = time.monotonic() - 10.0
+    state._trades_dirty = False
+    state._refresh_live_trades_async(ex)  # type: ignore[arg-type]
+    assert len(spawned) == 1
+
+    # Dirty and >3s since last fetch -> runs and clears _trades_dirty
+    state._trades_dirty = True
+    state._refresh_live_trades_async(ex)  # type: ignore[arg-type]
+    assert len(spawned) == 2
+    assert state._trades_dirty is False
+
+    # >300s fallback even when _trades_dirty is False -> runs
+    state._trades_fetching = False
+    state._last_trades_fetch_ts = time.monotonic() - 301.0
+    state._trades_dirty = False
+    state._refresh_live_trades_async(ex)  # type: ignore[arg-type]
+    assert len(spawned) == 3
+
+
+def test_build_whale_signal_from_micro_caches_per_closed_bar(tmp_path: Path) -> None:
+    from quant.realtime.micro_feed import MicroStructureFeed
+
+    state = _make_state(tmp_path)
+    feed = MicroStructureFeed(["BTC/USDT", "ETH/USDT"], rest_fallback=False)
+    state._micro_feed = feed
+
+    base_ms = (int(time.time() * 1000) // 60_000) * 60_000 - 35 * 60_000
+
+    def _ingest_bar(idx: int) -> None:
+        c = 100.0 + idx * 0.25
+        qv = 1_000_000.0 if idx < 20 else 3_000_000.0
+        tbq = qv * (0.52 if idx < 20 else 0.72)
+        feed.ingest_message(
+            {
+                "stream": "btcusdt@kline_1m",
+                "data": {
+                    "e": "kline",
+                    "s": "BTCUSDT",
+                    "k": {
+                        "t": base_ms + idx * 60_000,
+                        "o": c - 0.1,
+                        "h": c + 0.15,
+                        "l": c - 0.15,
+                        "c": c,
+                        "v": str(qv / c),
+                        "q": str(qv),
+                        "V": str(tbq / c),
+                        "Q": str(tbq),
+                        "x": True,
+                    },
+                },
+            }
+        )
+
+    for i in range(25):
+        _ingest_bar(i)
+    feed.ingest_message(
+        {
+            "stream": "btcusdt@depth20@100ms",
+            "data": {"s": "BTCUSDT", "b": [["107.0", "10.0"]], "a": [["107.1", "2.0"]]},
+        }
+    )
+    state._whale_oi_cache["BTC/USDT"] = (0.35, 0.02, time.monotonic())
+
+    orig_get_closed_bars = feed.get_closed_bars
+    get_bars_calls = 0
+
+    def _counted_get_closed_bars(symbol: str, limit: int = 180) -> list[dict]:
+        nonlocal get_bars_calls
+        get_bars_calls += 1
+        return orig_get_closed_bars(symbol, limit=limit)
+
+    feed.get_closed_bars = _counted_get_closed_bars  # type: ignore[method-assign]
+
+    sig1 = state._build_whale_signal_from_micro("BTC/USDT")
+    assert sig1 is not None
+    assert get_bars_calls == 1
+
+    # Repeated call on the same closed 1m bar hits cache and avoids 180-bar recompute
+    sig2 = state._build_whale_signal_from_micro("BTC/USDT")
+    assert sig2 is not None
+    assert get_bars_calls == 1
+    assert sig2.confidence == sig1.confidence
+    assert sig2.sample_ts >= sig1.sample_ts
+
+    # New closed 1m bar invalidates cache
+    _ingest_bar(25)
+    sig3 = state._build_whale_signal_from_micro("BTC/USDT")
+    assert sig3 is not None
+    assert get_bars_calls == 2
+
+
+def test_on_market_tick_skips_disabled_flat_zero_strategies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = _make_state(tmp_path)
+    eng = state._engine
+
+    ema = next(s for s in eng.strategies if s.id == "ema-cross-btc")
+    ema.enabled = False
+    ema.status = "paused"
+    ema.allocated_capital = 0.0
+    ema.pos_side = 0
+    ema.pro_legs.clear()
+    ema.last_updated = "UNCHANGED"
+
+    br = next(s for s in eng.strategies if s.id == "breakout-sol")
+    br.enabled = True
+    br.status = "paused"
+    br.allocated_capital = 0.0
+    br.last_updated = "UNCHANGED"
+
+    called: list[str] = []
+
+    def _spy_ema(*args: object, **kwargs: object) -> None:
+        called.append("ema-cross-btc")
+
+    orig_breakout = eng._eval_breakout
+
+    def _spy_breakout(s: object, *args: object, **kwargs: object) -> None:
+        called.append(getattr(s, "id", ""))
+        orig_breakout(s, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(eng, "_eval_ema_cross", _spy_ema)
+    monkeypatch.setattr(eng, "_eval_breakout", _spy_breakout)
+
+    eng.on_market_tick(state._prices, state._changes_24h)
+    assert "ema-cross-btc" not in called
+    assert ema.last_updated == "UNCHANGED"
+    assert "breakout-sol" in called
+    assert br.last_updated != "UNCHANGED"
