@@ -428,9 +428,8 @@
             <button id="btn-testnet-order" class="btn btn-outline btn-sm" title="连接 Testnet 或实盘账户时同步向交易所发送真实订单">模拟盘API发单: 开启</button>
             <button id="btn-start-all" class="btn btn-primary btn-sm">一键全开</button>
             <button id="btn-start-agg" class="btn btn-outline btn-sm">全开激进</button>
-            <button id="btn-stop-all" class="btn btn-ghost btn-sm">一键全平</button>
+            <button id="btn-stop-all" class="btn btn-ghost btn-sm" title="仅平掉全部持仓并撤销挂单，不暂停运行中的策略">一键全平</button>
             <button id="btn-flat-rest" class="btn btn-outline btn-sm" title="全部平仓、撤销全部挂单并暂停所有策略，同时保留历史盈亏且后台继续采集行情数据">🛋️ 一键躺平</button>
-            <button id="btn-reset-all" class="btn btn-ghost btn-sm" title="平掉全部持仓并清零历史盈亏与日志重新开始">全平清零</button>
           </div>
         </div>
         <div id="strategy-filter-bar" class="filter-bar" role="group" aria-label="策略状态筛选">
@@ -516,6 +515,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=32"></script>
+  <script src="/static/app.js?v=33"></script>
 </body>
 </html>

@@ -872,9 +872,10 @@ def test_p2_49_supertrend_mixed_tz_and_intrabucket_gap() -> None:
 def test_p2_45_46_48_grid_pending_spot_and_pairs_missing_price() -> None:
     engine = LiveStrategyEngine(SYMS)
     grid = next(s for s in engine.strategies if s.id == "grid-eth")
-    assert grid.allocated_capital == pytest.approx(300.0)
+    assert grid.allocated_capital == pytest.approx(0.0)
 
     # Blocked BUY (risk_halted) must NOT advance grid_last_slot
+    grid.allocated_capital = 300.0
     grid.status = "running"
     grid.grid_anchor = 2000.0
     grid.grid_last_slot = 8
@@ -899,6 +900,7 @@ def test_p2_45_46_48_grid_pending_spot_and_pairs_missing_price() -> None:
 
     # P2 #48: _eval_pairs with missing ETH/USDT price must not raise KeyError
     pairs = next(s for s in engine.strategies if s.id == "pairs-eth-btc")
+    pairs.allocated_capital = 200.0
     pairs.status = "running"
     pairs.last_trade_mono = 0.0
     engine._ticks["ETH/USDT"].extend([2000.0] * 20)

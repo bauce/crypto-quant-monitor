@@ -1119,6 +1119,44 @@ class DashboardState:
                 "close_errors": close_errors,
             }
 
+    def flatten_all_positions_only(self) -> dict[str, object]:
+        """Flatten all strategy & exchange positions and cancel open orders
+        WITHOUT pausing running strategies."""
+        with self._step_lock:
+            exchange = self._exchange
+            closed_positions: list[str] = []
+            close_errors: list[str] = []
+            canceled_orders = 0
+
+            closed_ledger = self._engine.flatten_all_positions(
+                self._prices, exchange=exchange, is_sandbox=self._sandbox
+            )
+            if self._mode == "live" and exchange is not None:
+                closed_positions, canceled_orders, close_errors = self._flatten_exchange_book(
+                    exchange
+                )
+
+            self._live_open_orders = []
+            self._last_open_orders_ts = 0.0
+            self._account_dirty = True
+            self._last_error = (
+                f"一键全平部分异常: {'; '.join(close_errors)}" if close_errors else None
+            )
+            total_closed = closed_ledger + len(closed_positions)
+            self._connect_notice = (
+                f"⚡ 已一键全平：平仓 {total_closed} 笔，"
+                f"撤单 {canceled_orders} 笔（策略保持当前运行状态，未暂停）"
+            )
+            self._force_save_runtime_state()
+            self._invalidate_snapshot_cache()
+            return {
+                "ok": len(close_errors) == 0,
+                "closed_ledger": closed_ledger,
+                "closed_positions": closed_positions,
+                "canceled_orders": canceled_orders,
+                "close_errors": close_errors,
+            }
+
     def current_available_capital(self) -> float:
         if self._mode == "live":
             return max(0.0, float(self._live_available_capital))

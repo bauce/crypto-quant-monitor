@@ -1320,7 +1320,7 @@ function switchSettingsTab(tab) {
 }
 
 const _OP_BUTTON_IDS = [
-  "btn-start-all", "btn-start-agg", "btn-stop-all", "btn-flat-rest", "btn-reset-all",
+  "btn-start-all", "btn-start-agg", "btn-stop-all", "btn-flat-rest",
   "btn-connect", "btn-disconnect", "btn-reconcile", "btn-testnet-order",
   "btn-save-risk", "btn-reset-risk", "btn-test-webhook", "btn-restart-server",
   "btn-save-db",
@@ -1472,9 +1472,17 @@ document.getElementById("btn-start-agg").addEventListener("click", async () => {
 });
 
 document.getElementById("btn-stop-all").addEventListener("click", async () => {
-  const res = await fetch("/api/strategies/all/stop", { method: "POST" });
-  if (!res.ok) _showBannerError(`一键全平失败: ${await _readErrorDetail(res)}`);
-  await fetchSnapshot();
+  const btn = document.getElementById("btn-stop-all");
+  btn.disabled = true;
+  btn.textContent = "平仓中...";
+  try {
+    const res = await fetch("/api/positions/flatten", { method: "POST" });
+    if (!res.ok) _showBannerError(`一键全平失败: ${await _readErrorDetail(res)}`);
+    await fetchSnapshot();
+  } finally {
+    btn.disabled = _isLocked();
+    btn.textContent = "一键全平";
+  }
 });
 
 const flatRestBtnEl = document.getElementById("btn-flat-rest");
@@ -1492,20 +1500,6 @@ if (flatRestBtnEl) {
     }
   });
 }
-
-document.getElementById("btn-reset-all").addEventListener("click", async () => {
-  const btn = document.getElementById("btn-reset-all");
-  btn.disabled = true;
-  btn.textContent = "清零中...";
-  try {
-    const res = await fetch("/api/reset", { method: "POST" });
-    if (!res.ok) _showBannerError(`全平清零失败: ${await _readErrorDetail(res)}`);
-    await fetchSnapshot();
-  } finally {
-    btn.disabled = _isLocked();
-    btn.textContent = "全平清零";
-  }
-});
 
 document.getElementById("btn-testnet-order").addEventListener("click", async () => {
   const res = await fetch("/api/execution/testnet-order/toggle", { method: "POST" });

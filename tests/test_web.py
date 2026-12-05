@@ -1869,15 +1869,23 @@ def test_futures_pro_stop_cooldown_blocks_instant_reentry() -> None:
 def test_tick_scalpers_default_zero_monitor_only() -> None:
     state = _demo_state()
     by_id = {s.id: s for s in state._engine.strategies}
-    for sid in ("ema-cross-btc", "breakout-sol", "breakout-btc"):
+    zero_ids = (
+        "ema-cross-btc",
+        "breakout-sol",
+        "breakout-btc",
+        "grid-eth",
+        "mr-sol",
+        "pairs-eth-btc",
+    )
+    for sid in zero_ids:
         assert by_id[sid].allocation_pct == 0.0
         assert by_id[sid].allocated_capital == 0.0
 
     prices = {sym: 100.0 for sym in DEFAULT_SYMBOLS}
     chgs = {sym: 2.0 for sym in DEFAULT_SYMBOLS}
-    # Bulk start must skip 0% monitor-only strategies
-    state._engine.set_all_aggressive(True, prices)
-    for sid in ("ema-cross-btc", "breakout-sol", "breakout-btc"):
+    # Bulk start must skip all 0% monitor-only strategies
+    state._engine.set_all_strategies(True, prices)
+    for sid in zero_ids:
         assert by_id[sid].status == "paused"
         state._engine.toggle_strategy(sid, prices)
 
@@ -1886,9 +1894,10 @@ def test_tick_scalpers_default_zero_monitor_only() -> None:
         p = dict(prices)
         p["BTC/USDT"] = 100.0 * (1.005**i)
         p["SOL/USDT"] = 100.0 * (1.006**i)
+        p["ETH/USDT"] = 100.0 * (0.996**i)
         state._engine.on_market_tick(p, chgs)
 
-    for sid in ("ema-cross-btc", "breakout-sol", "breakout-btc"):
+    for sid in zero_ids:
         assert by_id[sid].pos_side == 0
         assert by_id[sid].trades_count == 0
         assert "仅观察" in by_id[sid].signal_summary
@@ -3888,3 +3897,95 @@ def test_tg_close_notification_formats_small_fees_without_zero_truncation() -> N
     assert "0.0018" in msg
     assert "-0.0025U" in msg
     assert "+0.0120U" in msg
+
+
+def test_flatten_positions_only_keeps_strategies_running() -> None:
+    class _FlattenOnlyExchange:
+        def __init__(self) -> None:
+            self.orders: list[tuple[str, str, str, float, object]] = []
+            self.canceled: list[str] = []
+            self.open_regular: list[dict[str, object]] = [
+                {
+                    "id": "ord-r1",
+                    "symbol": "ETH/USDT:USDT",
+                    "side": "buy",
+                    "type": "limit",
+                    "price": 1900.0,
+                    "amount": 0.1,
+                    "status": "open",
+                }
+            ]
+            self.positions: list[dict[str, object]] = [
+                {
+                    "symbol": "BTC/USDT:USDT",
+                    "contracts": 0.05,
+                    "side": "long",
+                    "entryPrice": 60000.0,
+                    "markPrice": 60500.0,
+                }
+            ]
+
+        def fetch_positions(self) -> list[dict[str, object]]:
+            return list(self.positions)
+
+        def fetch_open_orders(
+            self,
+            sym: str | None = None,
+            since: int | None = None,
+            limit: int | None = None,
+            params: dict[str, object] | None = None,
+        ) -> list[dict[str, object]]:
+            if params and params.get("stop"):
+                return []
+            if sym is None:
+                return list(self.open_regular)
+            return [o for o in self.open_regular if o["symbol"] == sym]
+
+        def cancel_order(
+            self, oid: str, sym: str, params: dict[str, object] | None = None
+        ) -> dict[str, object]:
+            self.canceled.append(oid)
+            self.open_regular = [o for o in self.open_regular if o["id"] != oid]
+            return {"id": oid, "status": "canceled"}
+
+        def create_order(
+            self,
+            sym: str,
+            order_type: str,
+            side: str,
+            amount: float,
+            price: float | None = None,
+            params: dict[str, object] | None = None,
+        ) -> dict[str, object]:
+            self.orders.append((sym, order_type, side, amount, params))
+            self.positions = []
+            return {"id": f"flt-{len(self.orders)}", "status": "closed", "average": 60500.0}
+
+    state = _demo_state()
+    ex = _FlattenOnlyExchange()
+    state._mode = "live"
+    state._sandbox = False
+    state._market_type = "future"
+    state._exchange = ex  # type: ignore[assignment]
+
+    run_s = next(s for s in state._engine.strategies if s.id == "breakout-btc")
+    paused_s = next(s for s in state._engine.strategies if s.id == "grid-eth")
+    run_s.status = "running"
+    run_s.pos_symbol = "BTC/USDT"
+    run_s.pos_side = 1
+    run_s.pos_qty = 0.05
+    run_s.entry_price = 60000.0
+    run_s.realized_pnl = 18.0
+    paused_s.status = "paused"
+
+    client = TestClient(create_app(state))
+    res = client.post("/api/positions/flatten")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["ok"] is True
+    assert run_s.pos_side == 0 and run_s.pos_qty == 0.0
+    assert run_s.status == "running"
+    assert paused_s.status == "paused"
+    assert any(o[0] == "BTC/USDT:USDT" and o[2] == "sell" for o in ex.orders)
+    assert ex.open_regular == []
+    assert run_s.realized_pnl != 0.0

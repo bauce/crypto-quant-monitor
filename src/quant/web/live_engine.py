@@ -655,8 +655,11 @@ class LiveStrategyEngine:
                 tier="aggressive",
                 symbol="ETH/USDT",
                 status="paused",
-                allocated_capital=300.0,
-                allocation_pct=3.0,
+                allocated_capital=0.0,
+                allocation_pct=0.0,
+                signal_summary=(
+                    "[仅观察·0%资金] ETH 动态跟随网格（未通过扣费实证，默认0%防亏手续费）"
+                ),
             ),
             RuntimeStrategy(
                 id="mr-sol",
@@ -665,8 +668,11 @@ class LiveStrategyEngine:
                 tier="neutral",
                 symbol="SOL/USDT",
                 status="paused",
-                allocated_capital=200.0,
-                allocation_pct=2.0,
+                allocated_capital=0.0,
+                allocation_pct=0.0,
+                signal_summary=(
+                    "[仅观察·0%资金] SOL 布林+RSI 反转（未通过扣费实证，默认0%防亏手续费）"
+                ),
             ),
             RuntimeStrategy(
                 id="pairs-eth-btc",
@@ -675,8 +681,11 @@ class LiveStrategyEngine:
                 tier="neutral",
                 symbol="ETH/BTC",
                 status="paused",
-                allocated_capital=200.0,
-                allocation_pct=2.0,
+                allocated_capital=0.0,
+                allocation_pct=0.0,
+                signal_summary=(
+                    "[仅观察·0%资金] ETH/BTC 协整套利（未通过扣费实证，默认0%防亏手续费）"
+                ),
             ),
             RuntimeStrategy(
                 id="funding-btc",
@@ -2786,6 +2795,12 @@ class LiveStrategyEngine:
             f"(单格利润 0.25% > 6×手续费){shift_tag}"
         )
 
+        if s.allocated_capital <= 0:
+            s.signal_summary = f"[仅观察·0%资金] {s.signal_summary}"
+            if s.pos_side != 0 and s.pos_symbol and s.pos_symbol in prices:
+                self._close_position_locked(s, prices[s.pos_symbol], exchange, send_order)
+            return
+
         if s.status != "running":
             return
 
@@ -2841,6 +2856,12 @@ class LiveStrategyEngine:
             f"现价 ${cur:,.4f} | 布林 [${lower:,.3f}, ${upper:,.3f}] | 实时 RSI={rsi:.1f}"
         )
 
+        if s.allocated_capital <= 0:
+            s.signal_summary = f"[仅观察·0%资金] {s.signal_summary}"
+            if s.pos_side != 0 and s.pos_symbol and s.pos_symbol in prices:
+                self._close_position_locked(s, prices[s.pos_symbol], exchange, send_order)
+            return
+
         if s.status != "running":
             return
 
@@ -2884,6 +2905,12 @@ class LiveStrategyEngine:
         s.signal_summary = (
             f"ETH/BTC 汇率 {cur_r:.5f} | 防噪 Z-Score: {z:+.2f} (开仓阈值 ±2.0)"
         )
+
+        if s.allocated_capital <= 0:
+            s.signal_summary = f"[仅观察·0%资金] {s.signal_summary}"
+            if s.pos_side != 0 and s.pos_symbol and s.pos_symbol in prices:
+                self._close_position_locked(s, prices[s.pos_symbol], exchange, send_order)
+            return
 
         if s.status != "running":
             return
