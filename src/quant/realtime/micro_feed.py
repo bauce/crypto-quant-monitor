@@ -1,13 +1,16 @@
 """Order-flow microstructure feed for BTC/ETH (Binance USDT-M public WebSocket).
 
-Consumes five streams per symbol and maintains rolling in-memory features that
-are causally safe to snapshot at any instant:
+By default runs in lightweight mode consuming two streams per symbol:
+
+- ``forceOrder``    -> liquidation flow (300s window)
+- ``kline_1m``      -> fixed clock-axis 1m bars + EMA state + kline taker CVD
+
+When ``enable_heavy_streams=True`` (or ``QUANT_MICRO_HEAVY_STREAMS=1``), also
+subscribes to the high-rate order-book/trade streams:
 
 - ``aggTrade``      -> taker CVD (1s/5s/60s), large-trade net flow, trade count
 - ``bookTicker``    -> best bid/ask, spread, microprice deviation
 - ``depth20@100ms`` -> L1 order-flow imbalance (OFI), top-20 depth imbalance
-- ``forceOrder``    -> liquidation flow (300s window)
-- ``kline_1m``      -> fixed clock-axis 1m bars + EMA state (replaces tick-EMA)
 
 Design notes:
 - All aggregation is O(window) with lazy evaluation: hot message handlers only
@@ -23,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import os
 import threading
 import time
 from collections import deque
@@ -134,6 +138,7 @@ class MicroStructureFeed:
         on_bar_close: Callable[[str, dict], None] | None = None,
         rest_fallback: bool = True,
         rest_exchange: object | None = None,
+        enable_heavy_streams: bool | None = None,
     ) -> None:
         self._symbols = list(symbols)
         self._proxy = proxy.strip() if proxy and proxy.strip() else None
@@ -141,6 +146,10 @@ class MicroStructureFeed:
         self._on_bar_close = on_bar_close
         self._rest_fallback = rest_fallback
         self._rest_exchange = rest_exchange
+        self._enable_heavy_streams = (
+            os.getenv("QUANT_MICRO_HEAVY_STREAMS", "0").strip().lower()
+            in ("1", "true", "yes")
+        ) if enable_heavy_streams is None else bool(enable_heavy_streams)
         self._rest_started = False
         self._rest_thread: threading.Thread | None = None
         self._rest_stop = threading.Event()
@@ -153,13 +162,19 @@ class MicroStructureFeed:
         parts: list[str] = []
         for s in self._symbols:
             low = s.replace("/", "").lower()
-            parts += [
-                f"{low}@aggTrade",
-                f"{low}@bookTicker",
-                f"{low}@depth20@100ms",
-                f"{low}@forceOrder",
-                f"{low}@kline_1m",
-            ]
+            if self._enable_heavy_streams:
+                parts += [
+                    f"{low}@aggTrade",
+                    f"{low}@bookTicker",
+                    f"{low}@depth20@100ms",
+                    f"{low}@forceOrder",
+                    f"{low}@kline_1m",
+                ]
+            else:
+                parts += [
+                    f"{low}@forceOrder",
+                    f"{low}@kline_1m",
+                ]
         self._url = f"{self._ws_base}{'/'.join(parts)}"
 
         self._lock = threading.Lock()
@@ -580,7 +595,13 @@ class MicroStructureFeed:
                 else:
                     liq_sell += usd
 
-        bar["cvd_usd"] = round(buy - sell, 2)
+        if not self._enable_heavy_streams and len(st.trades) == 0:
+            cvd_val = 2.0 * float(bar.get("taker_buy_quote") or 0.0) - float(
+                bar.get("quote_volume") or 0.0
+            )
+            bar["cvd_usd"] = round(cvd_val, 2)
+        else:
+            bar["cvd_usd"] = round(buy - sell, 2)
         bar["big_buy_usd"] = round(big_buy, 2)
         bar["big_sell_usd"] = round(big_sell, 2)
         bar["ofi"] = round(ofi_val, 4)
@@ -769,13 +790,20 @@ class MicroStructureFeed:
                     stats = self.stream_health()
                     agg = stats.get("aggTrade")
                     kline = stats.get("kline")
-                    starved = (
-                        (not connected)
-                        or agg is None
-                        or agg["age_sec"] > 60.0
-                        or kline is None
-                        or kline["age_sec"] > 60.0
-                    )
+                    if self._enable_heavy_streams:
+                        starved = (
+                            (not connected)
+                            or agg is None
+                            or agg["age_sec"] > 60.0
+                            or kline is None
+                            or kline["age_sec"] > 60.0
+                        )
+                    else:
+                        starved = (
+                            (not connected)
+                            or kline is None
+                            or kline["age_sec"] > 75.0
+                        )
                     if starved:
                         self._start_rest_polling(ev)
             except Exception:  # noqa: BLE001
@@ -817,9 +845,10 @@ class MicroStructureFeed:
         try:
             while not r_ev.is_set() and not ev.is_set():
                 try:
-                    for sym in self._symbols:
-                        market = sym.replace("/", "").upper()
-                        self._poll_rest_trades(ex, sym, market)
+                    if self._enable_heavy_streams:
+                        for sym in self._symbols:
+                            market = sym.replace("/", "").upper()
+                            self._poll_rest_trades(ex, sym, market)
                     now = time.monotonic()
                     if now - self._rest_last_kline_poll >= 15.0:
                         self._rest_last_kline_poll = now

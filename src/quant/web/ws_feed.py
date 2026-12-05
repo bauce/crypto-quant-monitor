@@ -24,7 +24,7 @@ class WsTickerData:
 
 
 class BinanceWebSocketFeed:
-    """Sub-second Binance USDT-M combined `@ticker` + `@markPrice@1s` WebSocket consumer."""
+    """Binance USDT-M combined `@ticker` + `@markPrice` (3s) WebSocket consumer."""
 
     _BASE_URL = "wss://fstream.binance.com/stream?streams="
 
@@ -35,7 +35,7 @@ class BinanceWebSocketFeed:
             s.replace("/", "").upper(): s for s in self._symbols
         }
         ticker_streams = [f"{s.replace('/', '').lower()}@ticker" for s in self._symbols]
-        mark_streams = [f"{s.replace('/', '').lower()}@markPrice@1s" for s in self._symbols]
+        mark_streams = [f"{s.replace('/', '').lower()}@markPrice" for s in self._symbols]
         self._url = f"{self._BASE_URL}{'/'.join(ticker_streams + mark_streams)}"
 
         self._lock = threading.Lock()

@@ -467,3 +467,153 @@ def test_get_calibration_returns_score_buckets_and_net_of_cost_ev() -> None:
     assert by_band["85+"]["net_ret_15m_taker"] < by_band["85+"]["avg_dir_ret_15m"]
     assert by_band["<60"]["positive_ev_taker"] is False
     assert by_band["85+"]["verdict"] == "INSUFFICIENT_DATA"
+
+
+# --------------------------------------------------------- lightweight ws feeds
+
+
+def test_micro_feed_default_lightweight_streams_and_heavy_toggle(monkeypatch) -> None:
+    monkeypatch.delenv("QUANT_MICRO_HEAVY_STREAMS", raising=False)
+    light = MicroStructureFeed(["BTC/USDT", "ETH/USDT"])
+    for sym in ("btcusdt", "ethusdt"):
+        assert f"{sym}@kline_1m" in light.url
+        assert f"{sym}@forceOrder" in light.url
+        assert f"{sym}@depth20@100ms" not in light.url
+        assert f"{sym}@aggTrade" not in light.url
+        assert f"{sym}@bookTicker" not in light.url
+
+    heavy = MicroStructureFeed(["BTC/USDT", "ETH/USDT"], enable_heavy_streams=True)
+    for sym in ("btcusdt", "ethusdt"):
+        for suffix in ("aggTrade", "bookTicker", "depth20@100ms", "forceOrder", "kline_1m"):
+            assert f"{sym}@{suffix}" in heavy.url
+
+    monkeypatch.setenv("QUANT_MICRO_HEAVY_STREAMS", "1")
+    env_heavy = MicroStructureFeed(["BTC/USDT"])
+    assert "btcusdt@depth20@100ms" in env_heavy.url
+    assert "btcusdt@aggTrade" in env_heavy.url
+    assert "btcusdt@bookTicker" in env_heavy.url
+
+
+def test_lightweight_kline_close_computes_cvd_from_taker_buy_quote() -> None:
+    closed: list[dict] = []
+    f = MicroStructureFeed(
+        ["BTC/USDT"],
+        on_bar_close=lambda s, b: closed.append(b),
+        enable_heavy_streams=False,
+    )
+    base = int(time.time() * 1000) // 60_000 * 60_000
+    assert f.ingest_message(
+        {
+            "stream": "btcusdt@kline_1m",
+            "data": {
+                "e": "kline",
+                "s": "BTCUSDT",
+                "k": {
+                    "t": base,
+                    "o": 100,
+                    "h": 102,
+                    "l": 99,
+                    "c": 101,
+                    "v": "10",
+                    "q": "1000.0",
+                    "V": "6.5",
+                    "Q": "650.0",
+                    "x": True,
+                },
+            },
+        }
+    )
+    assert len(closed) == 1
+    # 2 * taker_buy_quote (650) - quote_volume (1000) = 300.0
+    assert closed[0]["cvd_usd"] == 300.0
+
+
+def test_lightweight_watchdog_ignores_missing_aggtrade_when_kline_fresh() -> None:
+    from unittest.mock import patch
+
+    class _FastWaitEvent:
+        def __init__(self) -> None:
+            self._calls = 0
+
+        def wait(self, timeout: float) -> bool:
+            self._calls += 1
+            return self._calls > 2
+
+        def is_set(self) -> bool:
+            return self._calls > 1
+
+    f = MicroStructureFeed(["BTC/USDT"], rest_fallback=True, enable_heavy_streams=False)
+    with f._lock:
+        f._connected = True
+    base = int(time.time() * 1000) // 60_000 * 60_000
+    f.ingest_message(
+        {
+            "stream": "btcusdt@kline_1m",
+            "data": {
+                "e": "kline",
+                "s": "BTCUSDT",
+                "k": {
+                    "t": base,
+                    "o": 100,
+                    "h": 101,
+                    "l": 99,
+                    "c": 100,
+                    "v": "1",
+                    "q": "100",
+                    "V": "0.5",
+                    "Q": "50",
+                    "x": False,
+                },
+            },
+        }
+    )
+    assert "aggTrade" not in f.stream_health()
+
+    started_calls: list[bool] = []
+    with patch.object(f, "_start_rest_polling", side_effect=lambda *a: started_calls.append(True)):
+        f._rest_watchdog(_FastWaitEvent())  # type: ignore[arg-type]
+    assert started_calls == []
+
+    # When disconnected, watchdog still triggers REST polling.
+    with f._lock:
+        f._connected = False
+    with patch.object(f, "_start_rest_polling", side_effect=lambda *a: started_calls.append(True)):
+        f._rest_watchdog(_FastWaitEvent())  # type: ignore[arg-type]
+    assert len(started_calls) == 1
+
+
+def test_lightweight_rest_main_skips_trade_polling() -> None:
+    import threading
+    from unittest.mock import patch
+
+    f = MicroStructureFeed(
+        ["BTC/USDT"],
+        rest_exchange=_FakeRestExchange(),
+        enable_heavy_streams=False,
+    )
+    stop_ev = threading.Event()
+    rest_stop = threading.Event()
+    trade_calls: list[str] = []
+    kline_calls: list[str] = []
+
+    def _kline_and_stop(ex: object, sym: str, market: str) -> None:
+        kline_calls.append(sym)
+        rest_stop.set()
+
+    with (
+        patch.object(f, "_poll_rest_trades", side_effect=lambda *a: trade_calls.append(a[1])),
+        patch.object(f, "_poll_rest_klines", side_effect=_kline_and_stop),
+    ):
+        f._rest_main(stop_ev, rest_stop)
+
+    assert trade_calls == []
+    assert kline_calls == ["BTC/USDT"]
+
+
+def test_ws_feed_uses_3s_mark_price_stream() -> None:
+    from quant.web.ws_feed import BinanceWebSocketFeed
+
+    feed = BinanceWebSocketFeed(["BTC/USDT"])
+    assert "btcusdt@markPrice" in feed._url
+    assert "@markPrice@1s" not in feed._url
+    assert "btcusdt@ticker" in feed._url
