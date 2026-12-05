@@ -279,6 +279,11 @@ class StrategyItem(BaseModel):
     signal_summary: str
     last_updated: str
     notify_enabled: bool = True
+    enabled: bool = True
+
+
+class StrategyEnabledRequest(BaseModel):
+    enabled: bool | None = None
 
 
 class AllocationRequest(BaseModel):
@@ -405,6 +410,7 @@ def _to_strategy_item(s: RuntimeStrategy) -> StrategyItem:
         signal_summary=s.signal_summary,
         last_updated=s.last_updated,
         notify_enabled=s.notify_enabled,
+        enabled=s.enabled,
     )
 
 
@@ -932,6 +938,21 @@ class DashboardState:
             self._invalidate_snapshot_cache()
         return _to_strategy_item(updated) if updated else None
 
+    def set_strategy_enabled(
+        self, strategy_id: str, enabled: bool | None = None
+    ) -> StrategyItem | None:
+        updated = self._engine.set_strategy_enabled(
+            strategy_id,
+            enabled,
+            self._prices,
+            exchange=self._exchange,
+            is_sandbox=self._sandbox,
+        )
+        if updated:
+            self._force_save_runtime_state()
+            self._invalidate_snapshot_cache()
+        return _to_strategy_item(updated) if updated else None
+
     def set_all_aggressive(self, running: bool) -> list[StrategyItem]:
         self._engine.set_all_aggressive(
             running, self._prices, exchange=self._exchange, is_sandbox=self._sandbox
@@ -1066,7 +1087,11 @@ class DashboardState:
             self._account_dirty = True
             self._risk_guard.reset_breaker(self._initial_equity if self._mode == "demo" else 0.0)
             self._engine.risk_halted = False
-            self._db.clear_all()
+            self._db.clear_trading_history()
+            self._connect_notice = (
+                "🧹 已全平清零：持仓、挂单、净值曲线与成交账本已重置"
+                "（保留 API/数据库/推送配置及后台采集数据）"
+            )
             self._force_save_runtime_state()
             self._invalidate_snapshot_cache()
             return {

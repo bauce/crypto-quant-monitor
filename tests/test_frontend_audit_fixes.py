@@ -54,12 +54,18 @@ def test_asset_cache_busters_and_sw_version_aligned() -> None:
     html = INDEX_HTML.read_text(encoding="utf-8")
     sw = SW_JS.read_text(encoding="utf-8")
 
-    assert "/static/styles.css?v=13" in html
-    assert "/static/app.js?v=33" in html
-    assert 'CACHE_NAME = "quant-monitor-shell-v6"' in sw
+    assert "/static/styles.css?v=14" in html
+    assert "/static/app.js?v=34" in html
+    assert 'CACHE_NAME = "quant-monitor-shell-v7"' in sw
     assert 'cache: "reload"' in sw
     assert 'id="btn-flat-rest"' in html
-    assert 'id="btn-reset-all"' not in html
+    assert 'data-tab="strategies"' in html
+    assert 'id="tip-stop-all"' in html
+    assert 'id="tip-flat-rest"' in html
+    api_tab_pos = html.index('id="settings-tab-api"')
+    reset_pos = html.index('id="btn-reset-all"')
+    strategy_grid_pos = html.index('class="btn-group strategy-btn-grid"')
+    assert api_tab_pos < reset_pos < strategy_grid_pos
 
 
 def test_no_inline_event_handlers_in_html_or_js_templates() -> None:
@@ -246,7 +252,8 @@ def test_app_js_dom_xss_auth_ws_alloc_and_fetch_behaviors() -> None:
       "strategy-filter-bar", "strategies-list", "logs-body", "log-tooltip",
       "attribution-body", "btn-auth", "btn-toggle-settings", "settings-panel",
       "btn-refresh", "btn-start-all", "btn-start-agg", "btn-stop-all",
-      "btn-flat-rest", "api-form", "btn-connect", "btn-disconnect",
+      "btn-flat-rest", "btn-reset-all", "strategy-manage-list", "strategy-manage-count",
+      "api-form", "btn-connect", "btn-disconnect",
       "auth-modal", "auth-username", "auth-password", "auth-submit",
       "auth-cancel", "auth-error", "risk-form", "db-form",
     ].forEach((id) => getEl(id));
@@ -580,8 +587,8 @@ def test_service_worker_rejects_error_caching_and_falls_back_offline() -> None:
       fetch: (...args) => nextFetch(...args),
       caches: {{
         async open() {{ return fakeCache; }},
-        async keys() {{ return ["quant-monitor-shell-v5", "quant-monitor-shell-v6"]; }},
-        async delete(k) {{ return k !== "quant-monitor-shell-v6"; }},
+        async keys() {{ return ["quant-monitor-shell-v6", "quant-monitor-shell-v7"]; }},
+        async delete(k) {{ return k !== "quant-monitor-shell-v7"; }},
         async match(k) {{ return cacheStore.get(typeof k === "string" ? k : k.url); }},
       }},
       self: {{
@@ -643,7 +650,7 @@ def test_service_worker_rejects_error_caching_and_falls_back_offline() -> None:
       listeners.fetch({{
         request: {{
           method: "GET",
-          url: "http://127.0.0.1:8000/static/app.js?v=33",
+          url: "http://127.0.0.1:8000/static/app.js?v=34",
           mode: "no-cors",
         }},
         respondWith(p) {{ respPromise = p; }},

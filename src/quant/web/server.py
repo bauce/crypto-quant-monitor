@@ -30,6 +30,7 @@ from quant.web.state import (
     DatabaseSettingsRequest,
     EquityPoint,
     OrphanCleanupRequest,
+    StrategyEnabledRequest,
     StrategyItem,
 )
 from quant.web.storage import HistoryRange, StrategyAttribution
@@ -313,6 +314,17 @@ def create_app(state: DashboardState | None = None) -> FastAPI:
     @app.post("/api/strategies/{strategy_id}/notify", response_model=StrategyItem)
     def toggle_strategy_notify(strategy_id: str) -> StrategyItem:
         updated = dashboard_state.toggle_strategy_notify(strategy_id)
+        if updated is None:
+            raise HTTPException(status_code=404, detail=f"Strategy '{strategy_id}' not found")
+        return updated
+
+    @app.post("/api/strategies/{strategy_id}/enabled", response_model=StrategyItem)
+    def set_strategy_enabled(
+        strategy_id: str, req: StrategyEnabledRequest | None = None
+    ) -> StrategyItem:
+        updated = dashboard_state.set_strategy_enabled(
+            strategy_id, req.enabled if req is not None else None
+        )
         if updated is None:
             raise HTTPException(status_code=404, detail=f"Strategy '{strategy_id}' not found")
         return updated

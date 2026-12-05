@@ -12,7 +12,7 @@
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="Quant Monitor" />
-  <link rel="stylesheet" href="/static/styles.css?v=13" />
+  <link rel="stylesheet" href="/static/styles.css?v=14" />
 </head>
 <body data-active-view="overview">
   <div class="app-shell">
@@ -39,12 +39,13 @@
     <!-- Error / Notice Banner -->
     <div id="error-banner" class="alert-banner hidden"></div>
 
-    <!-- Unified Settings Panel (tabs: API / 风控通知 / 数据库) -->
+    <!-- Unified Settings Panel (tabs: API / 风控通知 / 数据库 / 策略管理) -->
     <section id="settings-panel" class="card settings-card hidden">
       <div class="settings-tabs" role="tablist" aria-label="设置">
         <button type="button" class="settings-tab active" data-tab="api">API 配置</button>
         <button type="button" class="settings-tab" data-tab="risk">风控通知</button>
         <button type="button" class="settings-tab" data-tab="db">数据库</button>
+        <button type="button" class="settings-tab" data-tab="strategies">策略管理</button>
       </div>
 
       <div id="settings-tab-api" class="settings-tab-pane">
@@ -112,6 +113,12 @@
             <div class="btn-group">
               <button type="submit" id="btn-connect" class="btn btn-primary">连接交易所</button>
               <button type="button" id="btn-disconnect" class="btn btn-ghost">断开并清除保存</button>
+              <button
+                type="button"
+                id="btn-reset-all"
+                class="btn btn-ghost btn-danger-ghost"
+                title="平掉全部持仓与挂单，清空历史净值曲线和成交账本；保留 API/数据库/推送配置与后台采集数据"
+              >全平清零</button>
             </div>
           </div>
         </form>
@@ -235,6 +242,17 @@
           </div>
         </form>
         <div id="db-feedback" class="meta-text" style="margin-top:8px;"></div>
+      </div>
+
+      <div id="settings-tab-strategies" class="settings-tab-pane hidden">
+        <div class="card-header">
+          <div>
+            <h2>策略显示与启用管理</h2>
+            <p class="hint">开启或关闭策略在主页面的显示；关闭策略会自动暂停并平掉该策略持仓，不影响后台行情采集与其余策略。</p>
+          </div>
+          <span id="strategy-manage-count" class="tag">0 / 0 显示中</span>
+        </div>
+        <div id="strategy-manage-list" class="strategy-manage-list"></div>
       </div>
     </section>
 
@@ -428,8 +446,26 @@
             <button id="btn-testnet-order" class="btn btn-outline btn-sm" title="连接 Testnet 或实盘账户时同步向交易所发送真实订单">模拟盘API发单: 开启</button>
             <button id="btn-start-all" class="btn btn-primary btn-sm">一键全开</button>
             <button id="btn-start-agg" class="btn btn-outline btn-sm">全开激进</button>
-            <button id="btn-stop-all" class="btn btn-ghost btn-sm" title="仅平掉全部持仓并撤销挂单，不暂停运行中的策略">一键全平</button>
-            <button id="btn-flat-rest" class="btn btn-outline btn-sm" title="全部平仓、撤销全部挂单并暂停所有策略，同时保留历史盈亏且后台继续采集行情数据">🛋️ 一键躺平</button>
+            <button
+              type="button"
+              id="btn-stop-all"
+              class="btn btn-ghost btn-sm"
+              interestfor="tip-stop-all"
+              aria-describedby="tip-stop-all"
+            >一键全平</button>
+            <div popover="hint" id="tip-stop-all" role="tooltip" class="btn-hint-popover">
+              <strong>一键全平</strong><br />仅平掉全部持仓并撤销当前挂单，<b>不暂停</b>运行中的策略（保留历史盈亏与后台数据采集）。
+            </div>
+            <button
+              type="button"
+              id="btn-flat-rest"
+              class="btn btn-outline btn-sm"
+              interestfor="tip-flat-rest"
+              aria-describedby="tip-flat-rest"
+            >🛋️ 一键躺平</button>
+            <div popover="hint" id="tip-flat-rest" role="tooltip" class="btn-hint-popover">
+              <strong>🛋️ 一键躺平</strong><br />平掉全部持仓、撤销全部挂单并<b>暂停所有策略</b>；保留历史盈亏，后台继续采集行情与指标数据。
+            </div>
           </div>
         </div>
         <div id="strategy-filter-bar" class="filter-bar" role="group" aria-label="策略状态筛选">
@@ -515,6 +551,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=33"></script>
+  <script src="/static/app.js?v=34"></script>
 </body>
 </html>

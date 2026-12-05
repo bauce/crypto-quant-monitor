@@ -271,6 +271,8 @@ class RuntimeStrategy:
     pending_spot_closes: dict[str, float] = field(default_factory=dict)
     # Per-strategy trade webhook toggle (grid strategies can be very chatty)
     notify_enabled: bool = True
+    # Whether the strategy is shown & active on the main dashboard
+    enabled: bool = True
     # ema-cross-btc anti-churn state (semantics in _eval_ema_cross)
     ema_state: int = 0  # current confirmed streak: +1 bull, -1 bear, 0 none
     ema_since_mono: float = 0.0  # when the current streak began
@@ -792,6 +794,28 @@ class LiveStrategyEngine:
                     return s
         return None
 
+    def set_strategy_enabled(
+        self,
+        strategy_id: str,
+        enabled: bool | None,
+        prices: dict[str, float],
+        exchange: ccxt.Exchange | None = None,
+        is_sandbox: bool = False,
+    ) -> RuntimeStrategy | None:
+        """Enable/disable a strategy's visibility & execution; closing & pausing when disabled."""
+        with self._lock:
+            can_send = exchange is not None and self.testnet_order_enabled
+            for s in self._strategies:
+                if s.id == strategy_id:
+                    target_enabled = (not s.enabled) if enabled is None else bool(enabled)
+                    s.enabled = target_enabled
+                    if not target_enabled:
+                        self._close_strategy_positions_locked(s, prices, exchange, can_send)
+                        s.status = "paused"
+                    s.last_updated = _now_hms()
+                    return s
+        return None
+
     def set_all_aggressive(
         self,
         running: bool,
@@ -806,7 +830,7 @@ class LiveStrategyEngine:
                     continue
                 if not running:
                     self._close_strategy_positions_locked(s, prices, exchange, can_send)
-                if running and s.allocation_pct <= 0.0:
+                if running and (not s.enabled or s.allocation_pct <= 0.0):
                     continue
                 s.status = "running" if running else "paused"
                 s.last_updated = _now_hms()
@@ -823,7 +847,7 @@ class LiveStrategyEngine:
             for s in self._strategies:
                 if not running:
                     self._close_strategy_positions_locked(s, prices, exchange, can_send)
-                if running and s.allocation_pct <= 0.0:
+                if running and (not s.enabled or s.allocation_pct <= 0.0):
                     continue
                 s.status = "running" if running else "paused"
                 s.last_updated = _now_hms()
@@ -2163,6 +2187,7 @@ class LiveStrategyEngine:
                         "carry_spot_leg": s.carry_spot_leg,
                         "pending_spot_closes": dict(s.pending_spot_closes),
                         "notify_enabled": s.notify_enabled,
+                        "enabled": s.enabled,
                         # Cooldown / anchor state (monotonic stamps persisted as
                         # wall-clock epoch ms so restarts cannot bypass them)
                         "last_trade_ms": _mono_to_epoch_ms(s.last_trade_mono),
@@ -2281,6 +2306,7 @@ class LiveStrategyEngine:
                             except (TypeError, ValueError):
                                 pass
                     s.notify_enabled = bool(item.get("notify_enabled", True))
+                    s.enabled = bool(item.get("enabled", True))
                     # Restart-safe cooldowns: persisted epoch ms -> fresh monotonic axis
                     s.last_trade_mono = _epoch_ms_to_mono(item.get("last_trade_ms"))
                     s.entry_mono = _epoch_ms_to_mono(item.get("entry_ms"))

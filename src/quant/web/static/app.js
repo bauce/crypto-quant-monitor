@@ -707,6 +707,8 @@ function renderSnapshot(data) {
 
   // Strategies (skip re-rendering while user is dragging a slider or typing an amount)
   const strategies = Array.isArray(data.strategies) ? data.strategies : [];
+  const visibleStrategies = strategies.filter((s) => s.enabled !== false);
+  const hiddenCount = strategies.length - visibleStrategies.length;
   const totalAllocPct = strategies.reduce((acc, s) => acc + Number(s.allocation_pct || 0), 0);
   const runningPct = strategies
     .filter((s) => s.status === "running")
@@ -726,8 +728,9 @@ function renderSnapshot(data) {
     pausedPct > 0.05
       ? ` · 暂停预留 ${pausedPct.toFixed(0)}% ($${fmtUsd(pausedUsd)})`
       : "";
+  const hiddenPart = hiddenCount > 0 ? ` · 已隐藏 ${hiddenCount} 个策略` : "";
   const allocSumEl = document.getElementById("alloc-total-summary");
-  allocSumEl.textContent = `${poolLabel}: $${fmtUsd(availCap)} · 运行配额 ${runningPct.toFixed(0)}% ($${fmtUsd(runningUsd)})${pausedPart} · 未分配 ${remainPct.toFixed(0)}% ($${fmtUsd(remainUsd)})`;
+  allocSumEl.textContent = `${poolLabel}: $${fmtUsd(availCap)} · 运行配额 ${runningPct.toFixed(0)}% ($${fmtUsd(runningUsd)})${pausedPart} · 未分配 ${remainPct.toFixed(0)}% ($${fmtUsd(remainUsd)})${hiddenPart}`;
   allocSumEl.style.color = remainPct <= 0.1 ? "#f59e0b" : "";
 
   latestStrategies = strategies;
@@ -740,6 +743,7 @@ function renderSnapshot(data) {
   }
 
   updateStrategyFilterCounts();
+  renderStrategyManager();
   if (!isEditingAlloc) {
     renderStrategyCards();
   }
@@ -779,8 +783,9 @@ function renderSnapshot(data) {
 }
 
 function updateStrategyFilterCounts() {
-  const allCount = latestStrategies.length;
-  const runCount = latestStrategies.filter((s) => s.status === "running").length;
+  const visible = latestStrategies.filter((s) => s.enabled !== false);
+  const allCount = visible.length;
+  const runCount = visible.filter((s) => s.status === "running").length;
   const pauseCount = allCount - runCount;
   const bar = document.getElementById("strategy-filter-bar");
   if (!bar) return;
@@ -800,14 +805,18 @@ function renderStrategyCards() {
   const stratList = document.getElementById("strategies-list");
   if (!stratList) return;
   const availCap = latestAvailableCapital;
-  const filtered = latestStrategies.filter((s) => {
+  const visible = latestStrategies.filter((s) => s.enabled !== false);
+  const filtered = visible.filter((s) => {
     if (strategyFilter === "running") return s.status === "running";
     if (strategyFilter === "paused") return s.status === "paused";
     return true;
   });
 
   if (filtered.length === 0) {
-    stratList.innerHTML = `<div class="meta-text" style="text-align:center;padding:24px 12px;">当前暂无${strategyFilter === "running" ? "运行中" : "已暂停"}策略，可点击上方「一键全开」或切换「全部」筛选查看。</div>`;
+    const emptyMsg = visible.length === 0
+      ? "当前所有策略均已在「⚙️ 设置 → 策略管理」中隐藏，可前往重新开启显示。"
+      : `当前暂无${strategyFilter === "running" ? "运行中" : "已暂停"}策略，可点击上方「一键全开」或切换「全部」筛选查看。`;
+    stratList.innerHTML = `<div class="meta-text" style="text-align:center;padding:24px 12px;">${emptyMsg}</div>`;
     return;
   }
 
@@ -1002,7 +1011,64 @@ async function toggleStrategyNotify(strategyId) {
   await fetchSnapshot();
 }
 
+async function setStrategyEnabled(strategyId, enabled) {
+  const res = await fetch(`/api/strategies/${encodeURIComponent(strategyId)}/enabled`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ enabled: !!enabled }),
+  });
+  if (!res.ok) {
+    _showBannerError(`策略管理更新失败: ${await _readErrorDetail(res)}`);
+  }
+  await fetchSnapshot();
+}
+
+function renderStrategyManager() {
+  const listEl = document.getElementById("strategy-manage-list");
+  const countEl = document.getElementById("strategy-manage-count");
+  if (!listEl) return;
+  const enabledCount = latestStrategies.filter((s) => s.enabled !== false).length;
+  if (countEl) {
+    countEl.textContent = `${enabledCount} / ${latestStrategies.length} 显示中`;
+  }
+  if (latestStrategies.length === 0) {
+    listEl.innerHTML = `<div class="meta-text">正在加载策略列表…</div>`;
+    return;
+  }
+  const opDisabledAttr = _isLocked() ? "disabled" : "";
+  listEl.innerHTML = latestStrategies
+    .map((s) => {
+      const enabled = s.enabled !== false;
+      const safeId = escHtml(s.id);
+      const pct = Number(s.allocation_pct || 0);
+      const stateTxt = s.status === "running" ? "运行中" : "已暂停";
+      return `
+      <div class="strategy-manage-row">
+        <div class="strategy-manage-meta">
+          <span class="strategy-manage-name">${escHtml(s.name)}</span>
+          <span class="strategy-manage-sub">${escHtml(s.symbol)} · ${stateTxt} · 配额 ${pct.toFixed(0)}%</span>
+        </div>
+        <label class="switch-label">
+          <input
+            type="checkbox"
+            switch
+            role="switch"
+            class="strategy-switch"
+            data-op
+            data-action="toggle-enabled"
+            data-strategy-id="${safeId}"
+            ${enabled ? "checked" : ""}
+            ${opDisabledAttr}
+          />
+          <span>${enabled ? "主页面显示" : "已隐藏"}</span>
+        </label>
+      </div>`;
+    })
+    .join("");
+}
+
 window.toggleStrategyNotify = toggleStrategyNotify;
+window.setStrategyEnabled = setStrategyEnabled;
 
 async function cancelOrder(orderId, symbol) {
   const res = await fetch(
@@ -1317,10 +1383,11 @@ function switchSettingsTab(tab) {
   });
   if (tab === "risk") loadRiskStatus();
   if (tab === "db") loadDatabaseSettings();
+  if (tab === "strategies") renderStrategyManager();
 }
 
 const _OP_BUTTON_IDS = [
-  "btn-start-all", "btn-start-agg", "btn-stop-all", "btn-flat-rest",
+  "btn-start-all", "btn-start-agg", "btn-stop-all", "btn-flat-rest", "btn-reset-all",
   "btn-connect", "btn-disconnect", "btn-reconcile", "btn-testnet-order",
   "btn-save-risk", "btn-reset-risk", "btn-test-webhook", "btn-restart-server",
   "btn-save-db",
@@ -1498,6 +1565,40 @@ if (flatRestBtnEl) {
       flatRestBtnEl.disabled = _isLocked();
       flatRestBtnEl.textContent = "🛋️ 一键躺平";
     }
+  });
+}
+
+const resetAllBtnEl = document.getElementById("btn-reset-all");
+if (resetAllBtnEl) {
+  resetAllBtnEl.addEventListener("click", async () => {
+    const confirmed =
+      typeof confirm !== "function" ||
+      confirm(
+        "确认执行「全平清零」？\n\n" +
+          "将会：平掉全部策略与交易所持仓、撤销全部挂单、清空历史净值曲线和成交账本。\n" +
+          "保留：数据库配置、API 配置、推送设置、后台行情采集与信号账本数据。",
+      );
+    if (!confirmed) return;
+    resetAllBtnEl.disabled = true;
+    resetAllBtnEl.textContent = "清零中...";
+    try {
+      const res = await fetch("/api/reset", { method: "POST" });
+      if (!res.ok) _showBannerError(`全平清零失败: ${await _readErrorDetail(res)}`);
+      await fetchSnapshot();
+    } finally {
+      resetAllBtnEl.disabled = _isLocked();
+      resetAllBtnEl.textContent = "全平清零";
+    }
+  });
+}
+
+const strategyManageListEl = document.getElementById("strategy-manage-list");
+if (strategyManageListEl) {
+  strategyManageListEl.addEventListener("change", (e) => {
+    const tgt = e.target;
+    if (!tgt || !tgt.dataset || tgt.dataset.action !== "toggle-enabled") return;
+    const sid = tgt.dataset.strategyId;
+    if (sid) setStrategyEnabled(sid, !!tgt.checked);
   });
 }
 
@@ -2209,6 +2310,100 @@ document.addEventListener(
 );
 
 document.body.dataset.activeView = activeMobileView;
+if (
+  typeof HTMLInputElement !== "undefined" &&
+  !("switch" in HTMLInputElement.prototype) &&
+  document.documentElement &&
+  document.documentElement.classList
+) {
+  document.documentElement.classList.add("no-native-switch");
+}
+
+function _initActionHintPopovers() {
+  const hasNativeInterest =
+    typeof HTMLButtonElement !== "undefined" &&
+    "interestForElement" in HTMLButtonElement.prototype;
+  const hasAnchorPos =
+    typeof CSS !== "undefined" &&
+    typeof CSS.supports === "function" &&
+    CSS.supports("position-area: block-start");
+  if (hasNativeInterest && hasAnchorPos) return;
+  const triggers = document.querySelectorAll("[interestfor]");
+  if (!triggers || typeof triggers.forEach !== "function") return;
+
+  let activeTip = null;
+  let hideTimer = null;
+
+  function _placeFallback(trigger, tip) {
+    if (hasAnchorPos || typeof trigger.getBoundingClientRect !== "function") return;
+    const r = trigger.getBoundingClientRect();
+    tip.style.position = "fixed";
+    tip.style.inset = "auto";
+    tip.style.margin = "0";
+    const left = Math.max(8, Math.min(window.innerWidth - 292, r.left));
+    const top = r.top > 96 ? Math.max(8, r.top - 82) : r.bottom + 8;
+    tip.style.left = `${left}px`;
+    tip.style.top = `${top}px`;
+  }
+
+  function _openTip(trigger, tip) {
+    if (hideTimer) {
+      clearTimeout(hideTimer);
+      hideTimer = null;
+    }
+    if (activeTip && activeTip !== tip) _closeTip(activeTip);
+    activeTip = tip;
+    if (typeof tip.showPopover === "function") {
+      try {
+        tip.showPopover();
+      } catch (_e) {
+        tip.classList.add("is-open");
+      }
+    } else {
+      tip.classList.add("is-open");
+    }
+    _placeFallback(trigger, tip);
+  }
+
+  function _closeTip(tip) {
+    if (!tip) return;
+    if (typeof tip.hidePopover === "function") {
+      try {
+        tip.hidePopover();
+      } catch (_e) {}
+    }
+    tip.classList.remove("is-open");
+    if (activeTip === tip) activeTip = null;
+  }
+
+  function _scheduleClose(tip) {
+    if (hideTimer) clearTimeout(hideTimer);
+    hideTimer = setTimeout(() => _closeTip(tip), 140);
+  }
+
+  triggers.forEach((trigger) => {
+    const tipId = trigger.getAttribute ? trigger.getAttribute("interestfor") : "";
+    const tip = tipId ? document.getElementById(tipId) : null;
+    if (!tip) return;
+    trigger.addEventListener("mouseenter", () => _openTip(trigger, tip));
+    trigger.addEventListener("focusin", () => _openTip(trigger, tip));
+    trigger.addEventListener("mouseleave", () => _scheduleClose(tip));
+    trigger.addEventListener("focusout", () => _scheduleClose(tip));
+    tip.addEventListener("mouseenter", () => {
+      if (hideTimer) {
+        clearTimeout(hideTimer);
+        hideTimer = null;
+      }
+    });
+    tip.addEventListener("mouseleave", () => _scheduleClose(tip));
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && activeTip) _closeTip(activeTip);
+  });
+}
+
+_initActionHintPopovers();
 _applyAuthState();
 _loadAuthStatus();
 fetchSnapshot();

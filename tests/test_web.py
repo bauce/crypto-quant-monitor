@@ -3989,3 +3989,115 @@ def test_flatten_positions_only_keeps_strategies_running() -> None:
     assert any(o[0] == "BTC/USDT:USDT" and o[2] == "sell" for o in ex.orders)
     assert ex.open_regular == []
     assert run_s.realized_pnl != 0.0
+
+
+def test_close_all_and_reset_preserves_settings_and_background_collection_data(
+    tmp_path: Path,
+) -> None:
+    db_file = tmp_path / "selective_reset.db"
+    state = DashboardState(
+        seed=1,
+        enable_public_market_fetch=False,
+        database_url=f"sqlite:///{db_file}",
+        auto_load_saved=False,
+    )
+    state._db.set_setting("custom_api_key_keep", {"k": "v"})
+    state._db.record_equity("2026-12-05T00:00:00Z", 10_000.0, 12.0, 1.5)
+    state._db.record_trade(
+        strategy_id="breakout-btc",
+        strategy_name="BTC Breakout",
+        symbol="BTC/USDT",
+        side="BUY",
+        price=60000.0,
+        signal_price=60000.0,
+        qty=0.1,
+        notional_usdt=6000.0,
+        fee=3.0,
+        slippage_bps=1.0,
+        realized_pnl=25.0,
+        order_type="MARKET",
+    )
+    state._db.upsert_micro_bars(
+        [
+            {
+                "symbol": "BTC/USDT",
+                "ts_ms": 1_700_000_000_000,
+                "open": 60000.0,
+                "high": 60100.0,
+                "low": 59900.0,
+                "close": 60050.0,
+            }
+        ]
+    )
+    state._db.record_signal(
+        ts_ms=1_700_000_000_000,
+        symbol="BTC/USDT",
+        source="whale-radar",
+        direction=1,
+        score=80.0,
+        features={"cvd": 1.0},
+        atr=100.0,
+    )
+    state._db.record_maker_attempt(
+        {
+            "ts": 1_700_000_000.0,
+            "symbol": "BTC/USDT:USDT",
+            "side": "buy",
+            "price": 60000.0,
+            "qty": 0.01,
+            "outcome": "filled",
+            "filled_qty": 0.01,
+            "timeout_sec": 20.0,
+        }
+    )
+
+    client = TestClient(create_app(state))
+    res = client.post("/api/reset")
+    assert res.status_code == 200
+    assert res.json()["ok"] is True
+
+    # Equity & trades cleared; settings + background collection tables preserved
+    assert state._db.get_equity_history("demo") == []
+    assert state._db.get_strategy_analytics() == []
+    assert state._db.get_setting("custom_api_key_keep") == {"k": "v"}
+    assert len(state._db.get_micro_bars("BTC/USDT")) == 1
+    assert len(state._db.get_signal_ledger()) == 1
+    assert len(state._db.get_maker_attempts()) == 1
+
+
+def test_strategy_enabled_toggle_hides_pauses_flattens_and_persists() -> None:
+    state = _demo_state()
+    pro = next(s for s in state._engine.strategies if s.id == "futures-pro-v4")
+    pro.status = "running"
+    pro.pro_legs["BTC/USDT"] = (0.1, 60000.0)
+
+    client = TestClient(create_app(state))
+    r_dis = client.post(
+        "/api/strategies/futures-pro-v4/enabled", json={"enabled": False}
+    )
+    assert r_dis.status_code == 200
+    body_dis = r_dis.json()
+    assert body_dis["enabled"] is False
+    assert body_dis["status"] == "paused"
+    assert not pro.pro_legs
+
+    # Bulk start must skip disabled strategies even when allocation_pct > 0
+    r_all = client.post("/api/strategies/all/start")
+    assert r_all.status_code == 200
+    pro_row = next(s for s in r_all.json() if s["id"] == "futures-pro-v4")
+    assert pro_row["enabled"] is False
+    assert pro_row["status"] == "paused"
+
+    # Persistence across export/import
+    exported = state._engine.export_state()
+    engine2 = LiveStrategyEngine(DEFAULT_SYMBOLS)
+    engine2.import_state(exported)
+    pro2 = next(s for s in engine2.strategies if s.id == "futures-pro-v4")
+    assert pro2.enabled is False
+
+    # Re-enable restores visibility in enabled state
+    r_en = client.post(
+        "/api/strategies/futures-pro-v4/enabled", json={"enabled": True}
+    )
+    assert r_en.status_code == 200
+    assert r_en.json()["enabled"] is True

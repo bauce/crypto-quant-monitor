@@ -1296,6 +1296,14 @@ class Database:
                     written += 1
         return written
 
+    def clear_trading_history(self) -> None:
+        """Clear equity snapshots and strategy trades while preserving settings & collection."""
+        with self._lock:
+            with self._engine.begin() as conn:
+                conn.execute(delete(self._equity))
+                conn.execute(delete(self._trades))
+            self._last_eq_ts.clear()
+
     def clear_all(self) -> None:
         with self._lock:
             with self._engine.begin() as conn:
@@ -1334,6 +1342,9 @@ class HistoryStore:
 
     def get_strategy_analytics(self, *args: Any, **kwargs: Any) -> Any:
         return self._db.get_strategy_analytics(*args, **kwargs)
+
+    def clear_trading_history(self) -> None:
+        self._db.clear_trading_history()
 
     def clear_all(self) -> None:
         self._db.clear_all()
