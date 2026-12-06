@@ -211,3 +211,53 @@ def test_empty_targets_preserve_legs_and_35pct_hard_stop_triggers() -> None:
     assert "ALT01/USDT" not in cs.pro_legs
     assert "ALT00/USDT" in cs.pro_legs
     assert ex.orders
+
+
+def test_live_allocation_resize_rebalances_and_zero_exits_cleanly() -> None:
+    prices = _base_prices()
+    engine = LiveStrategyEngine(list(prices.keys()))
+    changes = {k: 0.0 for k in prices}
+
+    v5 = next(s for s in engine.strategies if s.id == "futures-pro-v4")
+    cs = next(s for s in engine.strategies if s.id == "cs-neutral-50")
+    engine.set_allocation("futures-pro-v4", 10_000.0, allocation_pct=50.0)
+    engine.set_allocation("cs-neutral-50", 10_000.0, allocation_pct=30.0)
+    engine.toggle_strategy("futures-pro-v4", prices)
+    engine.toggle_strategy("cs-neutral-50", prices)
+
+    v5_targets = {"BTC/USDT": 0.20, "ETH/USDT": -0.20}
+    cs_targets = {"SOL/USDT": 0.05, "XRP/USDT": -0.05}
+    engine.on_market_tick(
+        prices,
+        changes,
+        futures_pro_targets=v5_targets,
+        cs_neutral_targets=cs_targets,
+        cs_neutral_meta={"valid_coins": 50, "net_beta": 0.0, "stagger_slots": 3, "rebal_every": 72},
+    )
+    init_btc_qty = v5.pro_legs["BTC/USDT"][0]
+    assert init_btc_qty > 0
+    assert set(cs.pro_legs.keys()) == {"SOL/USDT", "XRP/USDT"}
+
+    # Live-shrink running V5 from 50% ($5,000) to 20% ($2,000): must unlock immediate rebalance
+    engine.set_allocation("futures-pro-v4", 10_000.0, allocation_pct=20.0)
+    assert v5.last_trade_mono == 0.0
+    engine.on_market_tick(
+        prices,
+        changes,
+        futures_pro_targets=v5_targets,
+        cs_neutral_targets=cs_targets,
+        cs_neutral_meta={"valid_coins": 50, "net_beta": 0.0, "stagger_slots": 3, "rebal_every": 72},
+    )
+    assert v5.pro_legs["BTC/USDT"][0] < init_btc_qty * 0.55
+
+    # Dial running cs-neutral-50 down to 0%: must cleanly close all open legs
+    engine.set_allocation("cs-neutral-50", 10_000.0, allocation_pct=0.0)
+    assert cs.last_trade_mono == 0.0
+    engine.on_market_tick(
+        prices,
+        changes,
+        futures_pro_targets=v5_targets,
+        cs_neutral_targets=cs_targets,
+        cs_neutral_meta={"valid_coins": 50, "net_beta": 0.0, "stagger_slots": 3, "rebal_every": 72},
+    )
+    assert cs.pro_legs == {}

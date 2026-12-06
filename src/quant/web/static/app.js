@@ -835,9 +835,9 @@ function renderStrategyCards() {
       const maxUsd = Math.round(availCap * (maxPct / 100));
       const rawCap = Number(s.allocated_capital || 0);
       const cap = Number.isFinite(rawCap) ? rawCap : 0;
-      const allocLockAttr = running || lockedNow ? "disabled" : "";
+      const allocLockAttr = lockedNow ? "disabled" : "";
       const lockTitle = running
-        ? "策略运行中，资金配额已锁定；点击「暂停平仓」后可调整"
+        ? `运行中可实时调整配资（最高 ${maxPct}%）；改动将在下次心跳自动按新配资再平衡，调至 0% 将平仓退出`
         : `可自由拖动至最高 ${maxPct}%（超出部分自动扣减其他已暂停策略配资）`;
       const notifyTitle = s.notify_enabled
         ? "该策略成交会推送通知，点击关闭"
@@ -876,9 +876,8 @@ function renderStrategyCards() {
           <span>策略净盈亏: <strong class="mono ${pnlCls}">${fmtSigned(sPnl)} (${fmtSigned(s.pnl_pct, "%")})</strong></span>
           <span>成交: <strong class="mono">${Number(s.trades_count || 0)} 笔</strong></span>
         </div>
-        <div class="alloc-row ${running ? "alloc-locked" : ""}" title="${escHtml(lockTitle)}">
+        <div class="alloc-row" title="${escHtml(lockTitle)}">
           <span class="alloc-label">分配资金</span>
-          ${running ? `<span class="lock-badge">🔒配额锁定</span>` : ""}
           <input
             type="range"
             id="alloc-slider-${safeId}"
@@ -886,7 +885,6 @@ function renderStrategyCards() {
             data-op
             data-alloc-slider
             data-strategy-id="${safeId}"
-            data-running-locked="${running ? "1" : "0"}"
             min="0"
             max="100"
             step="1"
@@ -901,7 +899,6 @@ function renderStrategyCards() {
             data-op
             data-alloc-amt
             data-strategy-id="${safeId}"
-            data-running-locked="${running ? "1" : "0"}"
             min="0"
             max="${maxUsd}"
             step="100"
@@ -1437,11 +1434,7 @@ function _applyAuthState() {
     if (b) b.disabled = locked;
   }
   document.querySelectorAll("[data-op]").forEach((el) => {
-    if (el.dataset.runningLocked === "1") {
-      el.disabled = true;
-    } else {
-      el.disabled = locked;
-    }
+    el.disabled = locked;
   });
   if (locked) _hideSettingsPanel();
 }

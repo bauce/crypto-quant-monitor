@@ -904,14 +904,13 @@ class LiveStrategyEngine:
         allocation_pct: float | None = None,
         allocated_capital: float | None = None,
     ) -> RuntimeStrategy | None:
-        """Allocate funds for a paused strategy, auto-reclaiming from other paused strategies."""
+        """Allocate funds for a strategy (paused or running), reclaiming only from paused ones."""
         with self._lock:
             target = next((s for s in self._strategies if s.id == strategy_id), None)
             if target is None:
                 return None
-            if target.status == "running":
-                raise ValueError("策略运行中，分配资金已冻结，请先暂停平仓后再调整")
 
+            prev_cap = float(target.allocated_capital)
             base_avail = max(float(available_capital), 0.0)
             other_running_pct = sum(
                 s.allocation_pct
@@ -956,6 +955,8 @@ class LiveStrategyEngine:
                         s.allocated_capital = round(base_avail * (s.allocation_pct / 100.0), 2)
                         s.last_updated = now_hms
 
+            if target.status == "running" and abs(target.allocated_capital - prev_cap) >= 1.0:
+                target.last_trade_mono = 0.0
             target.last_updated = now_hms
             return target
 
@@ -1619,6 +1620,23 @@ class LiveStrategyEngine:
         meta_info: dict[str, object] | None = None,
     ) -> None:
         """Execute 50-coin beta-neutral weights with capital-aware leg pruning."""
+        if s.status == "running" and s.allocated_capital <= 0 and s.pro_legs:
+            self._eval_futures_pro(
+                s,
+                prices,
+                {k: 0.0 for k in s.pro_legs},
+                exchange,
+                send_order,
+                label="CS50中性",
+                entry_weight_thr=0.012,
+                exit_weight_thr=0.005,
+                rebal_weight_thr=0.015,
+                display_weight_thr=0.01,
+                hard_stop_pct=0.35,
+                place_exchange_stop=False,
+            )
+            return
+
         if not targets:
             reason = str((meta_info or {}).get("reason", "pending"))
             valid_c = int((meta_info or {}).get("valid_coins", 0) or 0)
@@ -1752,15 +1770,20 @@ class LiveStrategyEngine:
             f"多: {long_str} | 空: {short_str}"
         )
 
-        if s.status != "running" or s.allocated_capital <= 0:
+        if s.status != "running":
             return
 
         now = time.monotonic()
-        eff_targets = dict(targets)
-        # Close any existing pro_legs that dropped out of targets (e.g. stale OHLCV)
-        for held_sym in s.pro_legs:
-            if held_sym not in eff_targets:
-                eff_targets[held_sym] = 0.0
+        if s.allocated_capital <= 0:
+            if not s.pro_legs:
+                return
+            eff_targets = {held_sym: 0.0 for held_sym in s.pro_legs}
+        else:
+            eff_targets = dict(targets)
+            # Close any existing pro_legs that dropped out of targets (e.g. stale OHLCV)
+            for held_sym in s.pro_legs:
+                if held_sym not in eff_targets:
+                    eff_targets[held_sym] = 0.0
 
         # Software-side protective stop (runs every tick, before the 300s rebalance
         # throttle): checks both live Chandelier dynamic ATR trailing stops (to match
