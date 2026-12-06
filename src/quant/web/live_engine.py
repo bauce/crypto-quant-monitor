@@ -1363,6 +1363,7 @@ class LiveStrategyEngine:
         changes_24h: dict[str, float],
         funding_rates_pct: dict[str, float] | None = None,
         futures_pro_targets: dict[str, float] | None = None,
+        futures_pro_crowding: dict[str, object] | None = None,
         fusion_targets: dict[str, float] | None = None,
         whale_signals: dict[str, WhaleSignal] | None = None,
         micro_closes_1m: dict[str, list[float]] | None = None,
@@ -1403,8 +1404,13 @@ class LiveStrategyEngine:
                 s.last_updated = _now_hms()
                 if s.id == "futures-pro-v4":
                     self._eval_futures_pro(
-                        s, prices, futures_pro_targets or {}, exchange, can_send_testnet_order,
+                        s,
+                        prices,
+                        futures_pro_targets or {},
+                        exchange,
+                        can_send_testnet_order,
                         label="V5稳健档",
+                        crowding_info=futures_pro_crowding,
                     )
                 elif s.id == "fusion-pro":
                     self._eval_futures_pro(
@@ -1586,6 +1592,7 @@ class LiveStrategyEngine:
         exchange: ccxt.Exchange | None,
         send_order: bool,
         label: str = "V5稳健档",
+        crowding_info: dict[str, object] | None = None,
     ) -> None:
         """Execute multi-coin target weights (FuturesPro V5 / Fusion V1) with Maker Post-Only."""
         if not targets:
@@ -1615,10 +1622,32 @@ class LiveStrategyEngine:
             long_str = "无"
         if not short_items:
             short_str = "无"
+
+        throttled_syms: set[str] = set()
+        crowd_tag = ""
+        if crowding_info:
+            if crowding_info.get("active"):
+                raw_throt = crowding_info.get("throttled_coins") or []
+                if isinstance(raw_throt, (list, tuple, set)):
+                    throttled_syms = {
+                        c if "/" in str(c) else f"{c}/USDT" for c in raw_throt
+                    }
+                scope_lbl = str(crowding_info.get("scope", ""))
+                mkt_cs = crowding_info.get("mkt_cs_5m")
+                cs_str = f"{float(mkt_cs):+.2f}" if isinstance(mkt_cs, (int, float)) else "--"
+                if throttled_syms:
+                    crowd_tag = (
+                        f" · 🛡️拥挤减半({scope_lbl} cs={cs_str}·{len(throttled_syms)}币)"
+                    )
+                else:
+                    crowd_tag = f" · 拥挤风控({scope_lbl} cs={cs_str})"
+            elif crowding_info.get("scope") != "off" and crowding_info.get("reason"):
+                crowd_tag = " · 拥挤风控(待同步/降级1.0x)"
+
         mode_tag = "PostOnly优先" if self.use_maker_orders else "市价Taker"
         halt_prefix = "[⛔风控熔断停开新仓] " if self.risk_halted else ""
         s.signal_summary = (
-            f"{halt_prefix}{label}({mode_tag} · 目标杠杆 {gross:.2f}x) | "
+            f"{halt_prefix}{label}({mode_tag} · 目标杠杆 {gross:.2f}x{crowd_tag}) | "
             f"多: {long_str} | 空: {short_str}"
         )
 
@@ -1681,15 +1710,23 @@ class LiveStrategyEngine:
             cur_notional = cur_qty * cur_p
             delta_notional = target_notional - cur_notional
 
-            # Allow initial entry >= 5% weight; keep 6% hysteresis on existing rebalances
+            # Allow initial entry >= 5% weight; keep 6% hysteresis on normal rebalances
+            # and relax to 3% for reduce-only crowding throttle cuts.
             is_initial_entry = abs(cur_qty) <= 1e-8 and abs(target_w) >= 0.05
             is_exit = abs(target_w) < 0.03 and abs(cur_qty) > 1e-8
             is_flip = (not is_exit) and (target_w * cur_qty) < 0
+            is_crowding_reduce = (
+                sym in throttled_syms
+                and abs(cur_qty) > 1e-8
+                and (cur_qty * delta_notional) < 0
+                and not is_flip
+            )
+            min_rebal_notional = s.allocated_capital * (0.03 if is_crowding_reduce else 0.06)
             if (
                 not is_initial_entry
                 and not is_exit
                 and not is_flip
-                and abs(delta_notional) < s.allocated_capital * 0.06
+                and abs(delta_notional) < min_rebal_notional
             ):
                 continue
             if self.risk_halted and not is_exit:

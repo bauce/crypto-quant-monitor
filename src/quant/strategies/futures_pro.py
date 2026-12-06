@@ -11,6 +11,9 @@ and an optional causal equity-curve drawdown throttle.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from typing import Literal
+
 import numpy as np
 import pandas as pd
 from pydantic import BaseModel, Field
@@ -133,6 +136,57 @@ class FuturesProConfig(BaseModel):
 
     use_dd_throttle: bool = Field(default=False, description="Optional causal equity DD throttle.")
     bars_per_day: int = Field(default=24, gt=0, description="Bars per day for annualization.")
+
+    # --- Reduce-only crowding risk-throttle -------------------------------
+    crowding_scope: Literal["off", "mkt_all_5m", "hybrid_mkt", "5m_only"] = Field(
+        default="mkt_all_5m",
+        description=(
+            "Reduce-only crowding throttle scope: "
+            "mkt_all_5m (default), hybrid_mkt, 5m_only, or off."
+        ),
+    )
+    crowding_enter_thr: float | None = Field(
+        default=None,
+        gt=0.0,
+        description=(
+            "Entry threshold for crowding latch. None resolves to 0.90 (mkt_all_5m) or 1.35."
+        ),
+    )
+    crowding_exit_thr: float | None = Field(
+        default=None,
+        ge=0.0,
+        description=(
+            "Release threshold for crowding latch. None resolves to 0.25 (mkt_all_5m) or 0.35."
+        ),
+    )
+    crowding_cut_mult: float = Field(
+        default=0.50,
+        ge=0.0,
+        le=1.0,
+        description="Reduce-only position multiplier while same-direction crowding is latched.",
+    )
+    crowding_max_hold: int = Field(
+        default=48,
+        ge=0,
+        description="Max bars a crowding latch stays active before auto-release (0 = no cap).",
+    )
+    crowding_warmup_bars: int = Field(
+        default=200,
+        ge=1,
+        description="Leading bars before crowding latch can activate.",
+    )
+    crowding_major_coins: tuple[str, ...] = Field(
+        default=("BTC", "ETH", "SOL", "BNB", "XRP"),
+        description="Major coins forming the 5-major market crowding index.",
+    )
+
+    def resolved_crowding_thresholds(self) -> tuple[float, float]:
+        """Resolve effective (enter_thr, exit_thr) from scope defaults or overrides."""
+        default_enter = 0.90 if self.crowding_scope == "mkt_all_5m" else 1.35
+        default_exit = 0.25 if self.crowding_scope == "mkt_all_5m" else 0.35
+        enter = default_enter if self.crowding_enter_thr is None else float(self.crowding_enter_thr)
+        exit_ = default_exit if self.crowding_exit_thr is None else float(self.crowding_exit_thr)
+        return enter, exit_
 
 
 def _portfolio_corr_factor(n_coins: int, cfg: FuturesProConfig) -> float:
@@ -390,9 +444,256 @@ def _supertrend_tf_weights(
     return res.mul(cap_mult, axis=0)
 
 
+def _rolling_z(s: pd.Series, window: int, min_periods: int, std_floor: float) -> pd.Series:
+    """Strictly causal rolling z-score clipped to [-6, 6]."""
+    mean = s.rolling(window, min_periods=min_periods).mean()
+    std = s.rolling(window, min_periods=min_periods).std(ddof=1).clip(lower=std_floor)
+    return ((s - mean) / std).clip(-6.0, 6.0).fillna(0.0)
+
+
+def align_causal_funding(
+    funding_map: dict[str, pd.Series] | None,
+    coins: Sequence[str],
+    index: pd.DatetimeIndex,
+    default_rate: float = 0.0001,
+) -> dict[str, pd.Series]:
+    """Align settled 8h funding rates onto `index` strictly without future peeking."""
+    out: dict[str, pd.Series] = {}
+    if index.empty:
+        return {c: pd.Series(dtype=float, index=index) for c in coins}
+    end_ts = index[-1]
+    target_tz = index.tz
+    for coin in coins:
+        ser = funding_map.get(coin) if funding_map else None
+        if ser is None or ser.empty:
+            out[coin] = pd.Series(default_rate, index=index, dtype=float)
+            continue
+        s = ser.copy()
+        s_idx = pd.to_datetime(s.index)
+        if s_idx.tz != target_tz:
+            if s_idx.tz is None and target_tz is not None:
+                s_idx = s_idx.tz_localize(target_tz)
+            elif s_idx.tz is not None and target_tz is None:
+                s_idx = s_idx.tz_localize(None)
+            else:
+                s_idx = s_idx.tz_convert(target_tz)
+        s.index = s_idx.floor("1min")
+        s = s[s.index <= end_ts]
+        s = s.loc[~s.index.duplicated(keep="last")].sort_index()
+        if s.empty:
+            out[coin] = pd.Series(default_rate, index=index, dtype=float)
+            continue
+        aligned = s.reindex(index.union(s.index)).sort_index().ffill().reindex(index)
+        out[coin] = aligned.fillna(default_rate).astype(float)
+    return out
+
+
+def compute_crowding_scores(
+    deriv_map: dict[str, pd.DataFrame],
+    index: pd.DatetimeIndex,
+    funding_map: dict[str, pd.Series] | None = None,
+    coins: Sequence[str] | None = None,
+) -> dict[str, pd.Series]:
+    """Compute strictly causal crowding scores from OI, L/S ratio, perp premium, and funding."""
+    target_coins = list(coins) if coins is not None else list(deriv_map.keys())
+    if index.empty or not target_coins:
+        return {}
+    req_cols = ("sum_open_interest", "count_long_short_ratio", "premium_close")
+    valid_coins = [
+        c
+        for c in target_coins
+        if c in deriv_map and all(col in deriv_map[c].columns for col in req_cols)
+    ]
+    if not valid_coins:
+        return {}
+
+    fund_aligned = align_causal_funding(funding_map, valid_coins, index)
+    out: dict[str, pd.Series] = {}
+    for coin in valid_coins:
+        df = deriv_map[coin].reindex(index)
+        coin_oi = df["sum_open_interest"].ffill(limit=6)
+        coin_oi_chg_4b = np.log(coin_oi.clip(lower=1e-9)).diff(4).clip(-0.5, 0.5).fillna(0.0)
+        coin_oi_z_72b = _rolling_z(coin_oi_chg_4b, 72, 18, 1e-4)
+
+        prem = df["premium_close"].ffill(limit=4).fillna(0.0)
+        premium_z_72b = _rolling_z(prem, 72, 18, 1e-5)
+
+        ls_raw = df["count_long_short_ratio"]
+        glb_ls = np.log(ls_raw.ffill(limit=6).clip(lower=1e-4))
+        global_ls_z = _rolling_z(glb_ls, 168, 36, 1e-4)
+
+        funding_z = _rolling_z(fund_aligned[coin], 168, 24, 1e-5)
+        score = 0.25 * (global_ls_z + premium_z_72b + coin_oi_z_72b + funding_z)
+        insufficient = (coin_oi.notna().cumsum() < 18) | (ls_raw.notna().cumsum() < 36)
+        out[coin] = score.where(~insufficient, 0.0)
+    return out
+
+
+def _run_crowding_latch(
+    w_col: np.ndarray,
+    cs_col: np.ndarray,
+    enter_thr: float,
+    exit_thr: float,
+    cut_mult: float,
+    max_hold: int,
+    warmup_start: int = 200,
+) -> tuple[np.ndarray, int, int]:
+    """Strictly causal hysteresis reduce-only multiplier for one coin."""
+    n = len(w_col)
+    mult = np.ones(n, dtype=float)
+    latched_dir = 0
+    hold = 0
+    cut_clamped = float(np.clip(cut_mult, 0.0, 1.0))
+
+    for t in range(max(1, warmup_start), n):
+        c_val = float(cs_col[t]) if np.isfinite(cs_col[t]) else 0.0
+        if latched_dir != 0:
+            hold += 1
+            rel_long = latched_dir == 1 and c_val <= exit_thr
+            rel_short = latched_dir == -1 and c_val >= -exit_thr
+            if rel_long or rel_short or (max_hold > 0 and hold >= max_hold):
+                latched_dir = 0
+                hold = 0
+
+        if latched_dir == 0:
+            if c_val > enter_thr:
+                latched_dir = 1
+                hold = 0
+            elif c_val < -enter_thr:
+                latched_dir = -1
+                hold = 0
+
+        w_t = float(w_col[t])
+        if latched_dir != 0 and w_t != 0.0 and (1 if w_t > 0.0 else -1) == latched_dir:
+            mult[t] = cut_clamped
+
+    return mult, latched_dir, hold
+
+
+def _inactive_crowding_summary(
+    cfg: FuturesProConfig,
+    reason: str,
+    majors_used: list[str] | None = None,
+) -> dict[str, object]:
+    enter_thr, exit_thr = cfg.resolved_crowding_thresholds()
+    return {
+        "scope": cfg.crowding_scope,
+        "active": False,
+        "reason": reason,
+        "enter_thr": enter_thr,
+        "exit_thr": exit_thr,
+        "cut_mult": float(cfg.crowding_cut_mult),
+        "mkt_cs_5m": None,
+        "mkt_latched_dir": 0,
+        "throttled_coins": [],
+        "majors_used": majors_used or [],
+    }
+
+
+def apply_crowding_throttle(
+    weights: pd.DataFrame,
+    crowding_scores: dict[str, pd.Series] | None,
+    cfg: FuturesProConfig,
+) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, object]]:
+    """Apply strictly causal reduce-only crowding risk-throttle onto target weights."""
+    ones = pd.DataFrame(1.0, index=weights.index, columns=weights.columns, dtype=float)
+    if cfg.crowding_scope == "off":
+        return weights.copy(), ones, _inactive_crowding_summary(cfg, "off")
+    if not crowding_scores or weights.empty:
+        return weights.copy(), ones, _inactive_crowding_summary(cfg, "no_data")
+
+    majors_used = [c for c in cfg.crowding_major_coins if c in crowding_scores]
+    if not majors_used:
+        return weights.copy(), ones, _inactive_crowding_summary(cfg, "no_majors")
+
+    enter_thr, exit_thr = cfg.resolved_crowding_thresholds()
+    major_set = set(cfg.crowding_major_coins)
+    mkt_cs_series = pd.DataFrame(
+        {c: crowding_scores[c].reindex(weights.index) for c in majors_used}
+    ).mean(axis=1)
+    mkt_cs_arr = mkt_cs_series.to_numpy(dtype=float)
+
+    _, mkt_latched_dir, _ = _run_crowding_latch(
+        np.ones(len(mkt_cs_arr), dtype=float),
+        mkt_cs_arr,
+        enter_thr=enter_thr,
+        exit_thr=exit_thr,
+        cut_mult=cfg.crowding_cut_mult,
+        max_hold=cfg.crowding_max_hold,
+        warmup_start=cfg.crowding_warmup_bars,
+    )
+
+    w_out = weights.copy()
+    mult_df = ones.copy()
+    aligned_cache: dict[str, np.ndarray] = {}
+
+    for col in weights.columns:
+        if cfg.crowding_scope == "mkt_all_5m":
+            cs_col: np.ndarray | None = mkt_cs_arr
+        elif cfg.crowding_scope == "hybrid_mkt":
+            if col in major_set and col in crowding_scores:
+                cs_col = aligned_cache.setdefault(
+                    col, crowding_scores[col].reindex(weights.index).to_numpy(dtype=float)
+                )
+            else:
+                cs_col = mkt_cs_arr
+        elif cfg.crowding_scope == "5m_only":
+            if col in major_set and col in crowding_scores:
+                cs_col = aligned_cache.setdefault(
+                    col, crowding_scores[col].reindex(weights.index).to_numpy(dtype=float)
+                )
+            else:
+                cs_col = None
+        else:
+            cs_col = None
+
+        if cs_col is None:
+            continue
+
+        w_arr = weights[col].to_numpy(dtype=float)
+        m_arr, _, _ = _run_crowding_latch(
+            w_arr,
+            cs_col,
+            enter_thr=enter_thr,
+            exit_thr=exit_thr,
+            cut_mult=cfg.crowding_cut_mult,
+            max_hold=cfg.crowding_max_hold,
+            warmup_start=cfg.crowding_warmup_bars,
+        )
+        mult_df[col] = m_arr
+        w_out[col] = w_arr * m_arr
+
+    last_mkt_cs = float(mkt_cs_arr[-1]) if np.isfinite(mkt_cs_arr[-1]) else 0.0
+    throttled_coins = [
+        str(c)
+        for c in weights.columns
+        if float(mult_df[c].iloc[-1]) < 0.999 and abs(float(weights[c].iloc[-1])) > 1e-6
+    ]
+    last_idx = weights.index[-1]
+    asof_iso = last_idx.isoformat() if hasattr(last_idx, "isoformat") else str(last_idx)
+
+    summary: dict[str, object] = {
+        "scope": cfg.crowding_scope,
+        "active": True,
+        "reason": "ok",
+        "enter_thr": enter_thr,
+        "exit_thr": exit_thr,
+        "cut_mult": float(cfg.crowding_cut_mult),
+        "mkt_cs_5m": round(last_mkt_cs, 4),
+        "mkt_latched_dir": int(mkt_latched_dir),
+        "throttled_coins": throttled_coins,
+        "majors_used": majors_used,
+        "asof": asof_iso,
+    }
+    return w_out, mult_df, summary
+
+
 def generate_futures_pro_weights(
     ohlcv_map: dict[str, pd.DataFrame],
     config: FuturesProConfig | None = None,
+    *,
+    crowding_scores: dict[str, pd.Series] | None = None,
+    crowding_info_out: dict[str, object] | None = None,
 ) -> pd.DataFrame:
     """Compute strictly causal target futures leverage weights for each coin."""
     cfg = config or FuturesProConfig()
@@ -424,7 +725,17 @@ def generate_futures_pro_weights(
     cap = np.where(
         gross > cfg.max_gross_leverage, cfg.max_gross_leverage / np.maximum(gross, 1e-12), 1.0
     )
-    return blended.mul(cap, axis=0)
+    capped = blended.mul(cap, axis=0)
+
+    if crowding_scores is not None and cfg.crowding_scope != "off":
+        capped, _, info = apply_crowding_throttle(capped, crowding_scores, cfg)
+        if crowding_info_out is not None:
+            crowding_info_out.update(info)
+    elif crowding_info_out is not None:
+        reason = "off" if cfg.crowding_scope == "off" else "no_data"
+        crowding_info_out.update(_inactive_crowding_summary(cfg, reason))
+
+    return capped
 
 
 def run_futures_pro_backtest(
@@ -435,12 +746,15 @@ def run_futures_pro_backtest(
     funding_map: dict[str, pd.Series] | None = None,
     constraints: dict[str, FuturesSymbolConstraints] | None = None,
     use_intrabar_stops: bool = True,
+    crowding_scores: dict[str, pd.Series] | None = None,
 ) -> FuturesBacktestResult:
     """Full causal Futures Pro backtest with realistic fees, funding, liquidation,
     intrabar Chandelier stop fills, realized per-symbol funding and exchange listing
     constraints (all fidelity layers optional; `use_intrabar_stops` is on by default).
     """
-    weights = generate_futures_pro_weights(ohlcv_map, strategy_cfg)
+    weights = generate_futures_pro_weights(
+        ohlcv_map, strategy_cfg, crowding_scores=crowding_scores
+    )
     stops = None
     if use_intrabar_stops:
         cfg = strategy_cfg or FuturesProConfig()

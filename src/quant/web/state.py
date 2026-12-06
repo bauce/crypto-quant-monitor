@@ -27,7 +27,12 @@ from quant.realtime.labeling import atr_1m, label_triple_barrier
 from quant.realtime.micro_feed import MicroStructureFeed
 from quant.realtime.whale_scoring import SCORE_BAND_ORDER, score_band, score_whale_signal
 from quant.strategies.fusion import FusionConfig, generate_fusion_weights
-from quant.strategies.futures_pro import FuturesProConfig, generate_futures_pro_weights
+from quant.strategies.futures_pro import (
+    FuturesProConfig,
+    _inactive_crowding_summary,
+    compute_crowding_scores,
+    generate_futures_pro_weights,
+)
 from quant.web.database import (
     Database,
     HistoryRange,
@@ -145,6 +150,43 @@ def _parse_micro_symbols() -> list[str]:
             seen.add(sym)
             out.append(sym)
     return out or list(DEFAULT_MICRO_SYMBOLS)
+
+
+_VALID_CROWDING_SCOPES = {"mkt_all_5m", "hybrid_mkt", "5m_only", "off"}
+
+
+def _build_futures_pro_cfg_from_env() -> FuturesProConfig:
+    """Build FuturesProConfig with optional crowding throttle overrides from environment."""
+    raw_scope = os.getenv("QUANT_CROWDING_SCOPE", "mkt_all_5m").strip() or "mkt_all_5m"
+    if raw_scope not in _VALID_CROWDING_SCOPES:
+        logger.warning(
+            "Unknown QUANT_CROWDING_SCOPE=%r; falling back to 'mkt_all_5m'", raw_scope
+        )
+        scope = "mkt_all_5m"
+    else:
+        scope = raw_scope
+
+    kwargs: dict[str, object] = {"crowding_scope": scope}
+    env_specs: tuple[tuple[str, str, type[float] | type[int]], ...] = (
+        ("QUANT_CROWDING_ENTER_THR", "crowding_enter_thr", float),
+        ("QUANT_CROWDING_EXIT_THR", "crowding_exit_thr", float),
+        ("QUANT_CROWDING_CUT_MULT", "crowding_cut_mult", float),
+        ("QUANT_CROWDING_MAX_HOLD", "crowding_max_hold", int),
+    )
+    for env_key, field_name, caster in env_specs:
+        raw_val = os.getenv(env_key, "").strip()
+        if not raw_val:
+            continue
+        try:
+            kwargs[field_name] = caster(raw_val)
+        except ValueError:
+            logger.warning("Ignoring invalid %s=%r", env_key, raw_val)
+
+    try:
+        return FuturesProConfig(**kwargs)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Invalid FuturesProConfig env overrides (%s); using defaults", exc)
+        return FuturesProConfig(crowding_scope=scope)  # type: ignore[arg-type]
 
 _BASE_PRICES: dict[str, float] = {
     "BTC/USDT": 60000.0,
@@ -500,7 +542,10 @@ class DashboardState:
         self._fusion_targets: dict[str, float] = {}
         self._last_fusion_closed_hour: int = -1
         self._fusion_cfg = FusionConfig()
-        self._futures_pro_cfg = FuturesProConfig()
+        self._futures_pro_cfg = _build_futures_pro_cfg_from_env()
+        self._deriv_1h_cache: dict[str, dict[str, pd.Series]] = {}
+        self._deriv_funding_cache: dict[str, pd.Series] = {}
+        self._futures_pro_crowding_info: dict[str, object] = {}
         self._whale_signals: dict[str, WhaleSignal] = {}
         self._last_whale_ts: float = 0.0
         self._whale_fetching: bool = False
@@ -1869,6 +1914,237 @@ class DashboardState:
                 return bool(s.enabled and (s.status == "running" or s.allocated_capital > 0))
         return False
 
+    @staticmethod
+    def _merge_utc_series(
+        existing: pd.Series | None,
+        pairs: list[tuple[int, float]],
+        max_len: int,
+    ) -> pd.Series | None:
+        if pairs:
+            ts_idx = pd.to_datetime([p[0] for p in pairs], unit="ms", utc=True)
+            fresh = pd.Series([p[1] for p in pairs], index=ts_idx, dtype=float)
+            fresh = fresh[np.isfinite(fresh)]
+            if existing is not None and not existing.empty:
+                combined = pd.concat([existing, fresh])
+            else:
+                combined = fresh
+        else:
+            combined = existing
+        if combined is None or combined.empty:
+            return None
+        combined = combined.loc[~combined.index.duplicated(keep="last")].sort_index()
+        return combined.tail(max_len)
+
+    def _fetch_major_crowding_scores(
+        self,
+        ex: ccxt.Exchange | None,
+        ohlcv_1h: dict[str, pd.DataFrame],
+        common_end: pd.Timestamp,
+        now_utc: pd.Timestamp,
+    ) -> tuple[dict[str, pd.Series] | None, dict[str, object]]:
+        """Fetch strictly causal 1h derivative inputs for the 5 majors only."""
+        cfg = self._futures_pro_cfg
+        if cfg.crowding_scope == "off":
+            return None, _inactive_crowding_summary(cfg, "off")
+
+        majors = [c for c in cfg.crowding_major_coins if c in ohlcv_1h]
+        if len(majors) < 3:
+            return None, _inactive_crowding_summary(cfg, "insufficient_majors", majors)
+
+        ref_idx = ohlcv_1h[majors[0]].index
+        if ref_idx.empty:
+            return None, _inactive_crowding_summary(cfg, "empty_index", majors)
+
+        common_utc = (
+            common_end.tz_localize("UTC")
+            if common_end.tzinfo is None
+            else common_end.tz_convert("UTC")
+        )
+        now_u = now_utc.tz_localize("UTC") if now_utc.tzinfo is None else now_utc.tz_convert("UTC")
+        ref_idx_utc = (
+            ref_idx.tz_localize("UTC") if ref_idx.tz is None else ref_idx.tz_convert("UTC")
+        )
+        bar_close_max = min(now_u, common_utc + pd.Timedelta(hours=1))
+        bar_close_idx = ref_idx_utc + pd.Timedelta(hours=1)
+        bars_df = pd.DataFrame(
+            {"open_time": ref_idx_utc, "bar_close_time": bar_close_idx}
+        ).sort_values("bar_close_time")
+
+        valid_deriv: dict[str, pd.DataFrame] = {}
+        funding_subset: dict[str, pd.Series] = {}
+
+        for coin in majors:
+            market_sym = f"{coin}USDT"
+            cached = self._deriv_1h_cache.setdefault(coin, {})
+            cached_fund = self._deriv_funding_cache.get(coin)
+
+            oi_ser = cached.get("oi")
+            ls_ser = cached.get("ls")
+            prem_ser = cached.get("prem")
+
+            ref_tails = [
+                s.index[-1]
+                for s in (oi_ser, ls_ser, prem_ser)
+                if s is not None and not s.empty
+            ]
+            if len(ref_tails) == 3:
+                oldest_tail = min(ref_tails)
+                gap_hours = (
+                    int(math.ceil(max(0.0, (now_u - oldest_tail).total_seconds()) / 3600.0)) + 4
+                )
+                fetch_limit = 500 if gap_hours > 450 else min(500, max(24, gap_hours))
+            else:
+                fetch_limit = 500
+            fund_limit = 24 if (cached_fund is not None and len(cached_fund) >= 50) else 200
+
+            oi_pairs: list[tuple[int, float]] = []
+            ls_pairs: list[tuple[int, float]] = []
+            prem_pairs: list[tuple[int, float]] = []
+            fund_pairs: list[tuple[int, float]] = []
+
+            if ex is not None:
+                if hasattr(ex, "fapiDataGetOpenInterestHist"):
+                    try:
+                        rows = ex.fapiDataGetOpenInterestHist(
+                            {"symbol": market_sym, "period": "1h", "limit": fetch_limit}
+                        )
+                        if isinstance(rows, list):
+                            for row in rows:
+                                if not isinstance(row, dict):
+                                    continue
+                                ts_ms = row.get("timestamp")
+                                val = row.get("sumOpenInterest")
+                                if ts_ms is not None and val is not None:
+                                    oi_pairs.append((int(ts_ms), float(val)))
+                    except Exception:  # noqa: BLE001
+                        pass
+
+                if hasattr(ex, "fapiDataGetGlobalLongShortAccountRatio"):
+                    try:
+                        rows = ex.fapiDataGetGlobalLongShortAccountRatio(
+                            {"symbol": market_sym, "period": "1h", "limit": fetch_limit}
+                        )
+                        if isinstance(rows, list):
+                            for row in rows:
+                                if not isinstance(row, dict):
+                                    continue
+                                ts_ms = row.get("timestamp")
+                                val = row.get("longShortRatio")
+                                if ts_ms is not None and val is not None:
+                                    ls_pairs.append((int(ts_ms), float(val)))
+                    except Exception:  # noqa: BLE001
+                        pass
+
+                if hasattr(ex, "fapiPublicGetPremiumIndexKlines"):
+                    try:
+                        rows = ex.fapiPublicGetPremiumIndexKlines(
+                            {"symbol": market_sym, "interval": "1h", "limit": fetch_limit}
+                        )
+                        if isinstance(rows, list):
+                            for row in rows:
+                                if isinstance(row, (list, tuple)) and len(row) >= 5:
+                                    prem_pairs.append((int(row[0]), float(row[4])))
+                    except Exception:  # noqa: BLE001
+                        pass
+
+                if hasattr(ex, "fapiPublicGetFundingRate"):
+                    try:
+                        rows = ex.fapiPublicGetFundingRate(
+                            {"symbol": market_sym, "limit": fund_limit}
+                        )
+                        if isinstance(rows, list):
+                            for row in rows:
+                                if not isinstance(row, dict):
+                                    continue
+                                ts_ms = row.get("fundingTime")
+                                val = row.get("fundingRate")
+                                if ts_ms is not None and val is not None:
+                                    fund_pairs.append((int(ts_ms), float(val)))
+                    except Exception:  # noqa: BLE001
+                        pass
+
+            oi_ser = self._merge_utc_series(oi_ser, oi_pairs, 1000)
+            ls_ser = self._merge_utc_series(ls_ser, ls_pairs, 1000)
+            prem_ser = self._merge_utc_series(prem_ser, prem_pairs, 1000)
+            fund_ser = self._merge_utc_series(cached_fund, fund_pairs, 500)
+
+            if oi_ser is not None:
+                cached["oi"] = oi_ser
+            if ls_ser is not None:
+                cached["ls"] = ls_ser
+            if prem_ser is not None:
+                cached["prem"] = prem_ser
+            if fund_ser is not None:
+                self._deriv_funding_cache[coin] = fund_ser
+
+            if oi_ser is None or ls_ser is None or prem_ser is None:
+                continue
+
+            oi_c = oi_ser[oi_ser.index <= bar_close_max]
+            ls_c = ls_ser[ls_ser.index <= bar_close_max]
+            prem_c = prem_ser[prem_ser.index <= common_utc]
+            if oi_c.empty or ls_c.empty or prem_c.empty:
+                continue
+
+            def _asof_to_bars(ser: pd.Series, col_name: str) -> pd.Series:
+                df_raw = pd.DataFrame(
+                    {
+                        "ts": ser.index.astype(bars_df["bar_close_time"].dtype),
+                        col_name: ser.to_numpy(dtype=float),
+                    }
+                ).sort_values("ts")
+                joined = pd.merge_asof(
+                    bars_df,
+                    df_raw,
+                    left_on="bar_close_time",
+                    right_on="ts",
+                    direction="backward",
+                    allow_exact_matches=True,
+                    tolerance=pd.Timedelta("2h"),
+                )
+                return pd.Series(
+                    joined[col_name].to_numpy(dtype=float),
+                    index=bars_df["open_time"].to_numpy(),
+                ).reindex(ref_idx_utc)
+
+            oi_aligned = _asof_to_bars(oi_c, "oi")
+            ls_aligned = _asof_to_bars(ls_c, "ls")
+            prem_aligned = prem_c.reindex(ref_idx_utc)
+
+            if (
+                int(oi_aligned.notna().sum()) < 18
+                or int(ls_aligned.notna().sum()) < 36
+                or int(prem_aligned.notna().sum()) < 18
+                or not np.isfinite(float(oi_aligned.iloc[-1]))
+                or not np.isfinite(float(ls_aligned.iloc[-1]))
+            ):
+                continue
+
+            coin_df = pd.DataFrame(
+                {
+                    "sum_open_interest": oi_aligned.to_numpy(dtype=float),
+                    "count_long_short_ratio": ls_aligned.to_numpy(dtype=float),
+                    "premium_close": prem_aligned.to_numpy(dtype=float),
+                },
+                index=ref_idx,
+            )
+            valid_deriv[coin] = coin_df
+            if fund_ser is not None and not fund_ser.empty:
+                funding_subset[coin] = fund_ser[fund_ser.index <= common_utc]
+
+        if len(valid_deriv) < 3:
+            return None, _inactive_crowding_summary(
+                cfg, "insufficient_majors", list(valid_deriv.keys())
+            )
+
+        scores = compute_crowding_scores(
+            valid_deriv,
+            ref_idx,
+            funding_map=funding_subset,
+            coins=list(valid_deriv.keys()),
+        )
+        return scores, {}
+
     def _refresh_futures_pro_targets_async(self) -> None:
         """Compute verified FuturesPro V5 target weights on closed 1h/6h/8h Futures candles."""
         if not self._enable_public_market_fetch:
@@ -1987,9 +2263,27 @@ class DashboardState:
                             or bar_hour != self._last_fusion_closed_hour
                         )
                     targets: dict[str, float] | None = None
+                    crowding_info_new: dict[str, object] | None = None
                     if need_fpro:
+                        crowding_info_new = {}
+                        crowding_scores: dict[str, pd.Series] | None = None
+                        if self._futures_pro_cfg.crowding_scope != "off":
+                            try:
+                                crowding_scores, fetch_info = self._fetch_major_crowding_scores(
+                                    ex, ohlcv_1h, common_end, now_utc
+                                )
+                                if fetch_info:
+                                    crowding_info_new.update(fetch_info)
+                            except Exception:  # noqa: BLE001
+                                crowding_scores = None
+                                crowding_info_new = _inactive_crowding_summary(
+                                    self._futures_pro_cfg, "fetch_error"
+                                )
                         weights_df = generate_futures_pro_weights(
-                            ohlcv_1h, self._futures_pro_cfg
+                            ohlcv_1h,
+                            self._futures_pro_cfg,
+                            crowding_scores=crowding_scores,
+                            crowding_info_out=crowding_info_new,
                         )
                         last_row = weights_df.iloc[-1]
                         targets = {
@@ -2011,6 +2305,8 @@ class DashboardState:
                         if targets is not None:
                             self._futures_pro_targets = targets
                             self._last_futures_pro_closed_hour = bar_hour
+                            if crowding_info_new is not None:
+                                self._futures_pro_crowding_info = crowding_info_new
                         if fusion_targets is not None:
                             self._fusion_targets = fusion_targets
                             if fusion_targets:
@@ -2652,8 +2948,15 @@ class DashboardState:
                 logger.debug("mark_signals_expired failed: %s", exc)
 
     def get_micro_snapshot(self) -> dict[str, object]:
+        with self._lock:
+            crowding_copy = dict(self._futures_pro_crowding_info)
         if self._micro_feed is None:
-            return {"ok": False, "enabled": False, "symbols": []}
+            return {
+                "ok": False,
+                "enabled": False,
+                "symbols": [],
+                "crowding_throttle": crowding_copy,
+            }
         try:
             snaps = self._micro_feed.snapshot(max_age_sec=10.0)
         except Exception:  # noqa: BLE001
@@ -2665,6 +2968,7 @@ class DashboardState:
             "rest_active": self._micro_feed.rest_active,
             "streams": self._micro_feed.stream_health(),
             "symbols": {s: dataclasses.asdict(v) for s, v in snaps.items()},
+            "crowding_throttle": crowding_copy,
         }
 
     def get_signal_ledger(
@@ -3964,6 +4268,7 @@ class DashboardState:
                 with self._lock:
                     funding_copy = dict(self._funding_rates_pct)
                     fpro_copy = dict(self._futures_pro_targets)
+                    fpro_crowding_copy = dict(self._futures_pro_crowding_info)
                     fusion_copy = dict(self._fusion_targets)
                     whale_copy = dict(self._whale_signals)
                 self._engine.on_market_tick(
@@ -3971,6 +4276,7 @@ class DashboardState:
                     self._changes_24h,
                     funding_rates_pct=funding_copy,
                     futures_pro_targets=fpro_copy,
+                    futures_pro_crowding=fpro_crowding_copy,
                     fusion_targets=fusion_copy,
                     whale_signals=whale_copy,
                     micro_closes_1m=self._collect_micro_closes_1m(),
@@ -4029,6 +4335,7 @@ class DashboardState:
             with self._lock:
                 funding_copy = dict(self._funding_rates_pct)
                 fpro_copy = dict(self._futures_pro_targets)
+                fpro_crowding_copy = dict(self._futures_pro_crowding_info)
                 fusion_copy = dict(self._fusion_targets)
                 whale_copy = dict(self._whale_signals)
             self._engine.on_market_tick(
@@ -4036,6 +4343,7 @@ class DashboardState:
                 self._changes_24h,
                 funding_rates_pct=funding_copy,
                 futures_pro_targets=fpro_copy,
+                futures_pro_crowding=fpro_crowding_copy,
                 fusion_targets=fusion_copy,
                 whale_signals=whale_copy,
                 micro_closes_1m=self._collect_micro_closes_1m(),
