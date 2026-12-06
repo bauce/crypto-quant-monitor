@@ -179,6 +179,27 @@ class FuturesProConfig(BaseModel):
         default=("BTC", "ETH", "SOL", "BNB", "XRP"),
         description="Major coins forming the 5-major market crowding index.",
     )
+    oversold_short_rsi_thr: float = Field(
+        default=35.0,
+        ge=0.0,
+        le=50.0,
+        description=(
+            "Causal 4h Wilder RSI threshold below which NEW short entries/adds are "
+            "blocked (entry_block; 0 = disabled). Never touches existing shorts or longs."
+        ),
+    )
+    oversold_short_rsi_hours: int = Field(
+        default=4,
+        ge=1,
+        le=24,
+        description="Completed bar timeframe in hours for oversold short RSI cooling.",
+    )
+    oversold_short_rsi_period: int = Field(
+        default=14,
+        ge=2,
+        le=50,
+        description="Wilder RSI period for oversold short cooling.",
+    )
 
     def resolved_crowding_thresholds(self) -> tuple[float, float]:
         """Resolve effective (enter_thr, exit_thr) from scope defaults or overrides."""
@@ -688,6 +709,113 @@ def apply_crowding_throttle(
     return w_out, mult_df, summary
 
 
+def compute_causal_rsi(
+    ohlcv_map: dict[str, pd.DataFrame],
+    index: pd.DatetimeIndex,
+    *,
+    hours: int = 4,
+    period: int = 14,
+) -> pd.DataFrame:
+    """Compute strictly causal, extension-invariant Wilder RSI mapped to `index`."""
+    out = pd.DataFrame(50.0, index=index, columns=list(ohlcv_map.keys()), dtype=float)
+    if index.empty or not ohlcv_map:
+        return out
+    target_tz = index.tz
+    epoch = pd.Timestamp("1970-01-01", tz=target_tz)
+
+    for coin, df_raw in ohlcv_map.items():
+        if "close" not in df_raw.columns:
+            continue
+        s = df_raw["close"].sort_index().dropna()
+        if s.empty:
+            continue
+        if s.index.tz != target_tz:
+            if s.index.tz is None and target_tz is not None:
+                s.index = s.index.tz_localize(target_tz)
+            elif s.index.tz is not None and target_tz is None:
+                s.index = s.index.tz_localize(None)
+            else:
+                s.index = s.index.tz_convert(target_tz)
+
+        if hours <= 1:
+            closed = s.to_frame(name="close")
+        else:
+            bucket = (s.index - epoch) // pd.Timedelta(hours=hours)
+            hour_off = pd.Series(
+                ((s.index - epoch) // pd.Timedelta(hours=1)) % hours,
+                index=s.index,
+            )
+            grp = s.groupby(bucket)
+            agg = pd.DataFrame(
+                {
+                    "close": grp.last(),
+                    "cnt": grp.count(),
+                    "last_off": hour_off.groupby(bucket).last(),
+                    "end_ts": pd.Series(s.index, index=s.index).groupby(bucket).last(),
+                }
+            )
+            closed = agg[(agg["cnt"] == hours) | (agg["last_off"] == hours - 1)].set_index(
+                "end_ts"
+            )
+        if len(closed) <= period + 2:
+            continue
+        diff = closed["close"].diff()
+        gain = diff.clip(lower=0.0)
+        loss = (-diff).clip(lower=0.0)
+        alpha = 1.0 / float(period)
+        avg_g = gain.ewm(alpha=alpha, adjust=False, min_periods=period).mean()
+        avg_l = loss.ewm(alpha=alpha, adjust=False, min_periods=period).mean()
+        rs = avg_g / avg_l.clip(lower=1e-12)
+        rsi = 100.0 - (100.0 / (1.0 + rs))
+        rsi.iloc[:period] = np.nan
+        out[coin] = rsi.reindex(index, method="ffill").fillna(50.0)
+    return out
+
+
+def apply_oversold_short_filter(
+    weights: pd.DataFrame,
+    rsi_df: pd.DataFrame,
+    cfg: FuturesProConfig,
+) -> tuple[pd.DataFrame, list[str]]:
+    """Block NEW short entries or weight INCREASES when causal RSI < threshold.
+
+    Preserves existing profitable short holds/reductions and never alters longs.
+    """
+    if cfg.oversold_short_rsi_thr <= 0.0 or weights.empty:
+        return weights.copy(), []
+
+    thr = float(cfg.oversold_short_rsi_thr)
+    w_out = weights.copy()
+    blocked_last: list[str] = []
+    n_rows = len(w_out)
+
+    for col in weights.columns:
+        if col not in rsi_df.columns:
+            continue
+        w_arr = weights[col].to_numpy(dtype=float)
+        rsi_arr = rsi_df[col].reindex(weights.index).fillna(50.0).to_numpy(dtype=float)
+        out_col = np.empty(n_rows, dtype=float)
+        prev_w = 0.0
+
+        for t in range(n_rows):
+            tgt = float(w_arr[t])
+            if tgt >= 0.0 or not np.isfinite(rsi_arr[t]) or rsi_arr[t] >= thr:
+                new_w = tgt
+            else:
+                is_short_entry_or_add = prev_w >= -1e-12 or abs(tgt) > abs(prev_w) + 1e-6
+                if is_short_entry_or_add:
+                    new_w = 0.0 if prev_w >= -1e-12 else prev_w
+                    if t == n_rows - 1:
+                        blocked_last.append(str(col))
+                else:
+                    new_w = tgt
+            out_col[t] = new_w
+            prev_w = new_w
+        w_out[col] = out_col
+
+    return w_out, blocked_last
+
+
 def generate_futures_pro_weights(
     ohlcv_map: dict[str, pd.DataFrame],
     config: FuturesProConfig | None = None,
@@ -727,6 +855,16 @@ def generate_futures_pro_weights(
     )
     capped = blended.mul(cap, axis=0)
 
+    oversold_blocked: list[str] = []
+    if cfg.oversold_short_rsi_thr > 0.0 and not capped.empty:
+        rsi_df = compute_causal_rsi(
+            ohlcv_map,
+            capped.index,
+            hours=cfg.oversold_short_rsi_hours,
+            period=cfg.oversold_short_rsi_period,
+        )
+        capped, oversold_blocked = apply_oversold_short_filter(capped, rsi_df, cfg)
+
     if crowding_scores is not None and cfg.crowding_scope != "off":
         capped, _, info = apply_crowding_throttle(capped, crowding_scores, cfg)
         if crowding_info_out is not None:
@@ -734,6 +872,10 @@ def generate_futures_pro_weights(
     elif crowding_info_out is not None:
         reason = "off" if cfg.crowding_scope == "off" else "no_data"
         crowding_info_out.update(_inactive_crowding_summary(cfg, reason))
+
+    if crowding_info_out is not None:
+        crowding_info_out["oversold_short_rsi_thr"] = float(cfg.oversold_short_rsi_thr)
+        crowding_info_out["oversold_short_blocked"] = oversold_blocked
 
     return capped
 

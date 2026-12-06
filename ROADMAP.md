@@ -25,6 +25,7 @@
 - [x] 实现 18 币种 12 变体消融实验与 **2a：`1h` 只减不加快速风控减仓通道**（`fast_reduce_every=1`），在保持 24h 低换手开/加仓的同时降低最大回撤与换手率
 - [x] 补充 Post-Only Maker 排队成交模型（`src/quant/backtest/maker_queue.py`）与 Monte Carlo 鲁棒性评估（`src/quant/backtest/monte_carlo.py`）
 - [x] 完成 Binance Vision 1 年期 18 币种衍生品实证研究（`scripts/fetch_binance_vision.py`、`scripts/audit_derivatives_alpha.py`、`scripts/audit_v5_crowding_throttle.py`），并将 5 主流币拥挤度「只减仓」风控衰减器接入 FuturesPro V5 与实时引擎（默认 `mkt_all_5m`，支持环境变量切换 `hybrid_mkt`/`5m_only`/`off`，`/api/realtime/micro` 暴露 `crowding_throttle` 状态，配 `tests/test_crowding_throttle.py`）
+- [x] 完成 **4h RSI < 35 极端超卖防地板空冷却**（`oversold_short_rsi_thr=35.0`，仅禁新/加空）与盘中 Chandelier 动态吊灯止损、对账/降级主动推送及账户软硬分级熔断上线；并完成动态相关性/波动率目标、极端资金费门控、OI 真假突破过滤等负结果审计（`scripts/audit_v5_corr_funding.py`、`scripts/audit_v5_short_filters.py`、`scripts/audit_v5_oversold_plateau.py`），维持 NO-GO 防复杂化
 
 ## Stage 3：微观结构采集、主力雷达校准与事件驱动监控台
 
@@ -38,4 +39,4 @@
 
 - [ ] 持续积累轻量化 `micro_bars`（1m 级别 K 线与爆仓流）与 `signal_ledger` 样本，定期使用 `/api/realtime/calibration` 与 `scripts/audit_whale_radar.py` 评估主力雷达各评分段真实期望
 - [ ] 在模拟盘或极小资金实盘环境下按周统计 **理论信号价 vs 实际成交均价** 滑点偏差与 Maker 成率（结合 30 天归因表）
-- [ ] 跟踪 **FuturesPro V5 + 1h 快速减仓通道 (`fast_reduce_every=1`) + 拥挤度只减仓衰减器 (`mkt_all_5m`)** 与 **跨币高费率资金费套利** 实盘净值回撤与换手表现，再审慎评估卫星策略（如高位反向均值回归 / `Fusion V1`）的资金放开条件
+- [ ] 跟踪 **FuturesPro V5 + 1h 快速减仓通道 (`fast_reduce_every=1`) + 超卖防地板空 (`4h RSI<35`) + 拥挤度只减仓 (`mkt_all_5m`)** 与 **跨币高费率资金费套利** 实盘净值回撤与换手表现，再审慎评估卫星策略（如高位反向均值回归 / `Fusion V1`）的资金放开条件

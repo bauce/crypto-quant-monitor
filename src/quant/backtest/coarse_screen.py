@@ -36,6 +36,8 @@ from quant.strategies.futures_pro import (
     _chandelier_direction_with_stops,
     _portfolio_corr_factor,
     _supertrend_direction,
+    apply_oversold_short_filter,
+    compute_causal_rsi,
 )
 
 
@@ -134,6 +136,14 @@ class FuturesProCoarseScreener:
         key = ("st", hours, mult, cfg.st_atr_window)
         if key not in self._cache:
             self._cache[key] = _supertrend_direction(self.universe, cfg, hours, mult)
+        return self._cache[key]  # type: ignore[return-value]
+
+    def _oversold_rsi(self, hours: int, period: int) -> pd.DataFrame:
+        key = ("rsi", hours, period)
+        if key not in self._cache:
+            self._cache[key] = compute_causal_rsi(
+                self.universe, self.closes.index, hours=hours, period=period
+            )
         return self._cache[key]  # type: ignore[return-value]
 
     def _btc_regime(self, cfg: FuturesProConfig) -> tuple[pd.Series, pd.Series]:
@@ -317,7 +327,11 @@ class FuturesProCoarseScreener:
             )
             blended = blended.mul(throttle, axis=0)
 
-        return self._cap_gross(blended, cfg.max_gross_leverage)
+        capped = self._cap_gross(blended, cfg.max_gross_leverage)
+        if cfg.oversold_short_rsi_thr > 0.0 and not capped.empty:
+            rsi_df = self._oversold_rsi(cfg.oversold_short_rsi_hours, cfg.oversold_short_rsi_period)
+            capped, _ = apply_oversold_short_filter(capped, rsi_df, cfg)
+        return capped
 
     # ---------------- vectorized PnL --------------------------------------
     def metrics(self, weights: pd.DataFrame) -> CoarseMetrics:

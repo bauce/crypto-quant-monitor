@@ -1646,6 +1646,9 @@ class LiveStrategyEngine:
                     crowd_tag = f" · 拥挤风控({scope_lbl} cs={cs_str})"
             elif crowding_info.get("scope") != "off" and crowding_info.get("reason"):
                 crowd_tag = " · 拥挤风控(待同步/降级1.0x)"
+            raw_os_blk = crowding_info.get("oversold_short_blocked") or []
+            if isinstance(raw_os_blk, (list, tuple, set)) and raw_os_blk:
+                crowd_tag += f" · 🧊防地板空({len(raw_os_blk)}币)"
 
         mode_tag = "PostOnly优先" if self.use_maker_orders else "市价Taker"
         halt_prefix = "[⛔风控熔断停开新仓] " if self.risk_halted else ""

@@ -183,6 +183,16 @@ def _build_futures_pro_cfg_from_env() -> FuturesProConfig:
         except ValueError:
             logger.warning("Ignoring invalid %s=%r", env_key, raw_val)
 
+    raw_rsi_thr = os.getenv("QUANT_OVERSOLD_SHORT_RSI_THR", "").strip()
+    if raw_rsi_thr:
+        if raw_rsi_thr.lower() in {"off", "false", "no", "none"}:
+            kwargs["oversold_short_rsi_thr"] = 0.0
+        else:
+            try:
+                kwargs["oversold_short_rsi_thr"] = float(raw_rsi_thr)
+            except ValueError:
+                logger.warning("Ignoring invalid QUANT_OVERSOLD_SHORT_RSI_THR=%r", raw_rsi_thr)
+
     try:
         return FuturesProConfig(**kwargs)
     except Exception as exc:  # noqa: BLE001

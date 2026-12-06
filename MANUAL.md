@@ -22,6 +22,9 @@ quant/
 │   ├── audit_strategies.py         # 多策略扣费实证对比审计
 │   ├── audit_derivatives_alpha.py  # 衍生品多因子零前视回测审计
 │   ├── audit_v5_crowding_throttle.py # FuturesPro V5 拥挤度只减仓衰减器 A/B 实证
+│   ├── audit_v5_corr_funding.py    # 动态相关性/波动率目标与极端费率过滤 A/B 实证
+│   ├── audit_v5_short_filters.py   # 做空超卖冷却与 OI 真假突破过滤实证
+│   ├── audit_v5_oversold_plateau.py # 4h RSI 超卖禁新空高原与 Bootstrap 压力测试
 │   ├── audit_whale_radar.py        # 5 维度主力雷达评分分层回测审计
 │   ├── audit_live_scalpers.py      # 短周期实盘/模拟盘策略损耗诊断
 │   └── run_demo.py                 # 命令行运行网格 & 配对交易回测演示
@@ -53,7 +56,7 @@ quant/
 │       ├── risk_notify.py          # 账户级熔断控制与 TG/飞书/钉钉/企微 Webhook 推送
 │       ├── ws_feed.py              # 3s `@markPrice` 公开行情 WebSocket 订阅
 │       └── static/                 # 前端页面与 PWA 静态资源（index.html / styles.css / app.js / service-worker.js）
-├── tests/                          # pytest 完整单元测试集（266+ 用例）
+├── tests/                          # pytest 完整单元测试集（277+ 用例）
 └── data/raw/                       # 自动生成的本地行情 Parquet 缓存（已加入 .gitignore）
 ```
 
@@ -112,6 +115,7 @@ cd /Users/harv3y/Documents/quant
 | `QUANT_CROWDING_EXIT_THR` | 自动（`0.25` / `0.35`） | 拥挤度锁存解除阈值（`>= 0`）；未设置或留空时按模式自动解析 |
 | `QUANT_CROWDING_CUT_MULT` | `0.50` | 同向拥挤锁存期间的目标仓位乘数（`0.0`–`1.0`，只减仓不反向） |
 | `QUANT_CROWDING_MAX_HOLD` | `48` | 拥挤锁存最长保持根数/小时数，到期自动释放（`>= 0`，`0` 表示无上限） |
+| `QUANT_OVERSOLD_SHORT_RSI_THR` | `35.0` | 4h Wilder RSI(14) 极端超卖禁新/加空阈值（设 `0` / `off` 关闭；不影响已有空单与多头） |
 
 - **四种 `QUANT_CROWDING_SCOPE` 模式说明**：
   - `mkt_all_5m`（**推荐默认**）：以 `BTC/ETH/SOL/BNB/XRP` 5 大主流币拥挤度均值作为全市场拥挤指数覆盖全 18 币，平均后有效压低单币噪音。
@@ -219,6 +223,7 @@ cd /Users/harv3y/Documents/quant
   - `fast_reduce_every = 1`：**1h「只减不加」快速退出通道**（默认开启）：在两次 24h 常规调仓之间按小时检查各子引擎信号——只允许减仓、止损平仓或随波动率收缩降杠杆，禁止在非调仓整点新开仓或加仓。
   - 三子引擎联合配置：对齐动量（`TSMOM 7d/14d/21d`）、14 日吊灯突破（`Chandelier`）、6h/8h 因果超级趋势（`Supertrend`），叠加 BTC 宏观趋势与逆波动率定仓，保证总杠杆不超过 `max_total_lev`。
   - 拥挤度「只减仓」衰减器配置：`crowding_scope = "mkt_all_5m"`（可选 `"mkt_all_5m"` / `"hybrid_mkt"` / `"5m_only"` / `"off"`）、`crowding_enter_thr = None` / `crowding_exit_thr = None`（`None` 时按作用域自动解析为 `0.90 / 0.25` 或 `1.35 / 0.35`）、`crowding_cut_mult = 0.50`、`crowding_max_hold = 48`、`crowding_warmup_bars = 200`、`crowding_major_coins = ("BTC", "ETH", "SOL", "BNB", "XRP")`；当 `crowding_scores=None` 时保持纯 OHLCV 权重向后完全兼容。
+  - 极端超卖防地板空冷却配置：`oversold_short_rsi_thr = 35.0`（`0.0` 关闭）、`oversold_short_rsi_hours = 4`、`oversold_short_rsi_period = 14`；当已完成 4h K 线的 Wilder RSI(14) 低于阈值时，禁止新开空或向超卖空单加仓，保留既有盈利空单持仓/平仓且完全不干涉做多方向（与 `FuturesProCoarseScreener` 保持 `1e-12` 对齐）。
 - **网格策略**（`src/quant/strategies/grid.py` → `GridConfig`）：支持 `"arithmetic"` 等差 / `"geometric"` 等比网格及 `stop_loss_pct` 组合止损。
 - **配对交易策略**（`src/quant/strategies/pairs.py` → `PairsConfig`）：严格因果滚动 OLS 对冲比例 + `entry_z` / `exit_z` / `stop_z` 止损。
 
