@@ -55,7 +55,7 @@ def test_snapshot_returns_demo_pnl_markets_and_strategies() -> None:
     assert "strategy_pnl" in data["pnl"]
     assert len(data["equity_curve"]) >= 40
     assert len(data["markets"]) == len(DEFAULT_SYMBOLS)
-    assert len(data["strategies"]) == 11
+    assert len(data["strategies"]) == 12
     assert isinstance(data["logs"], list)
 
 
@@ -366,7 +366,7 @@ def test_futures_mode_fetches_positions_and_reports_leverage() -> None:
 
 def test_default_initialization_starts_all_strategies_paused() -> None:
     state = _demo_state()
-    assert len(state._engine.strategies) == 11
+    assert len(state._engine.strategies) == 12
     assert all(s.status == "paused" for s in state._engine.strategies)
     assert state._engine.total_strategy_pnl == 0.0
     assert state._engine.logs == []

@@ -1,0 +1,207 @@
+"""Unit tests for `quant.strategies.cs_neutral`."""
+
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+
+from quant.backtest.futures_engine import verify_extension_invariance, verify_zero_lookahead
+from quant.strategies.cs_neutral import (
+    CSNeutralConfig,
+    adapt_weights_for_capital,
+    compute_causal_beta_and_residuals,
+    compute_live_cs_neutral_targets,
+    generate_cs_neutral_weights,
+)
+
+
+def _make_synthetic_panel(
+    n_coins: int = 30,
+    n_bars: int = 600,
+    seed: int = 7,
+    *,
+    with_premium_col: bool = True,
+) -> tuple[dict[str, pd.DataFrame], dict[str, pd.Series]]:
+    rng = np.random.default_rng(seed)
+    idx = pd.date_range("2026-01-01", periods=n_bars, freq="1h", tz="UTC")
+    mkt = rng.normal(0.0001, 0.006, size=n_bars)
+
+    ohlcv_map: dict[str, pd.DataFrame] = {}
+    funding_map: dict[str, pd.Series] = {}
+
+    for i in range(n_coins):
+        coin = f"COIN{i:02d}"
+        beta_true = 0.6 + 1.0 * (i / max(1, n_coins - 1))
+        drift = 0.00025 * ((i % 7) - 3)
+        eps = rng.normal(drift, 0.008, size=n_bars)
+        r = beta_true * mkt + eps
+        close = 100.0 * np.exp(np.cumsum(r))
+        high = close * (1.0 + np.abs(rng.normal(0.003, 0.002, size=n_bars)))
+        low = close * (1.0 - np.abs(rng.normal(0.003, 0.002, size=n_bars)))
+        open_p = np.roll(close, 1)
+        open_p[0] = 100.0
+        vol = rng.uniform(1e5, 5e6, size=n_bars)
+
+        df = pd.DataFrame(
+            {
+                "open": open_p,
+                "high": high,
+                "low": low,
+                "close": close,
+                "volume": vol,
+            },
+            index=idx,
+        )
+        if with_premium_col:
+            df["premium_close"] = rng.normal(0.0002 * ((i % 5) - 2), 0.0005, size=n_bars)
+        ohlcv_map[coin] = df
+
+        f_idx = idx[::8]
+        f_vals = rng.normal(0.0001 * ((i % 4) - 1), 0.00015, size=len(f_idx))
+        funding_map[coin] = pd.Series(f_vals, index=f_idx)
+
+    return ohlcv_map, funding_map
+
+
+def test_zero_lookahead_and_extension_invariance_single_and_stagger3() -> None:
+    ohlcv_map, funding_map = _make_synthetic_panel()
+
+    for slots in (1, 3):
+        cfg = CSNeutralConfig(stagger_slots=slots, warmup=120, rebal_every=72)
+
+        def _sig_fn(sub: dict[str, pd.DataFrame], *, _cfg: CSNeutralConfig = cfg) -> pd.DataFrame:
+            return generate_cs_neutral_weights(sub, _cfg, funding_map=funding_map)
+
+        assert verify_zero_lookahead(_sig_fn, ohlcv_map, cutoff_ratio=0.65)
+        assert verify_extension_invariance(_sig_fn, ohlcv_map, cut_fracs=(0.55, 0.75, 0.9))
+
+
+def test_three_way_future_mutation_invariance() -> None:
+    ohlcv_map, funding_map = _make_synthetic_panel()
+    cfg = CSNeutralConfig(stagger_slots=3, renormalize_stagger=True, warmup=120)
+    w_full = generate_cs_neutral_weights(ohlcv_map, cfg, funding_map=funding_map)
+
+    cutoff = 400
+    cut_ts = w_full.index[cutoff]
+    ohlcv_mut: dict[str, pd.DataFrame] = {}
+    for c, df in ohlcv_map.items():
+        d2 = df.copy()
+        after = d2.index > cut_ts
+        d2.loc[after, ["open", "high", "low", "close", "volume"]] *= 2.4
+        d2.loc[after, "premium_close"] = -d2.loc[after, "premium_close"] * 6.0
+        ohlcv_mut[c] = d2
+    fund_mut = {c: s.where(s.index <= cut_ts, -s * 5.0) for c, s in funding_map.items()}
+
+    w_mut = generate_cs_neutral_weights(ohlcv_mut, cfg, funding_map=fund_mut)
+    pd.testing.assert_frame_equal(
+        w_full.iloc[: cutoff + 1], w_mut.iloc[: cutoff + 1], rtol=1e-10, atol=1e-12
+    )
+
+
+def test_neutrality_and_caps_invariants() -> None:
+    ohlcv_map, funding_map = _make_synthetic_panel()
+    closes = pd.DataFrame({c: df["close"] for c, df in ohlcv_map.items()})
+    betas, _ = compute_causal_beta_and_residuals(closes.pct_change(), beta_win=168)
+
+    for renorm in (False, True):
+        cfg = CSNeutralConfig(
+            stagger_slots=3,
+            renormalize_stagger=renorm,
+            warmup=120,
+            max_single=0.08,
+            gross_target=1.0,
+        )
+        w = generate_cs_neutral_weights(ohlcv_map, cfg, funding_map=funding_map)
+        post = w.iloc[cfg.warmup :]
+        assert (post.abs().sum(axis=1) > 0.25).all()
+        assert (post.sum(axis=1).abs() < 1e-6).all()
+        assert (post.abs().max(axis=1) <= cfg.max_single + 1e-6).all()
+        assert (post.abs().sum(axis=1) <= cfg.gross_target * 1.05).all()
+
+        # Beta neutrality: sum(w * (beta - mean(beta))) should be near zero
+        b_post = betas.reindex(columns=post.columns).iloc[cfg.warmup :]
+        b_centered = b_post.sub(b_post.mean(axis=1), axis=0)
+        net_beta_exp = (post * b_centered).sum(axis=1).abs()
+        assert (net_beta_exp < 0.02).all()
+
+
+def test_graceful_degradation_missing_data_and_small_universe() -> None:
+    ohlcv_map, funding_map = _make_synthetic_panel(n_coins=25, n_bars=400)
+    # 50% NaNs on premium_close for some coins + short NaN price gap
+    ohlcv_map["COIN00"].loc[ohlcv_map["COIN00"].index[:200], "premium_close"] = np.nan
+    ohlcv_map["COIN01"].loc[ohlcv_map["COIN01"].index[150:155], "close"] = np.nan
+
+    cfg = CSNeutralConfig(warmup=120, min_valid_coins=20)
+    w_no_fund = generate_cs_neutral_weights(ohlcv_map, cfg, funding_map=None)
+    assert not w_no_fund.isna().any().any()
+    assert (w_no_fund.iloc[cfg.warmup :].abs().sum(axis=1) > 0.2).all()
+
+    # Fewer coins than min_valid_coins returns zero weights safely
+    small_map = dict(list(ohlcv_map.items())[:10])
+    w_small = generate_cs_neutral_weights(small_map, cfg, funding_map=funding_map)
+    assert float(w_small.abs().sum().sum()) == 0.0
+
+
+def test_adapt_weights_for_capital_small_and_large_accounts() -> None:
+    assert adapt_weights_for_capital({"BTC": 0.05, "ETH": -0.05}, 0.0) == {}
+
+    ohlcv_map, funding_map = _make_synthetic_panel(n_coins=30, n_bars=400)
+    cfg = CSNeutralConfig(stagger_slots=3, warmup=120)
+    w_df = generate_cs_neutral_weights(ohlcv_map, cfg, funding_map=funding_map)
+    raw_row = {str(c): float(w_df.iloc[-1][c]) for c in w_df.columns}
+
+    for cap in (500.0, 1_000.0, 5_000.0):
+        adapted = adapt_weights_for_capital(raw_row, cap, min_leg_notional=25.0)
+        assert adapted
+        notionals = [abs(v) * cap for v in adapted.values()]
+        assert min(notionals) >= 20.0
+        assert abs(sum(adapted.values())) < 1e-4
+        assert any(v > 0 for v in adapted.values())
+        assert any(v < 0 for v in adapted.values())
+
+
+def test_compute_live_cs_neutral_targets_format() -> None:
+    ohlcv_map, funding_map = _make_synthetic_panel(n_coins=30, n_bars=400)
+    cfg = CSNeutralConfig(stagger_slots=3, warmup=120)
+    targets, meta = compute_live_cs_neutral_targets(
+        ohlcv_map, cfg, funding_map=funding_map, allocated_capital=2_000.0, symbol_suffix="/USDT"
+    )
+    assert targets
+    assert all(k.endswith("/USDT") for k in targets)
+    assert all(np.isfinite(v) for v in targets.values())
+    assert meta["reason"] == "ok"
+    assert int(meta["valid_coins"]) == 30
+    assert abs(float(meta["net_dollar"])) < 1e-4
+    assert int(meta["active_longs"]) > 0
+    assert int(meta["active_shorts"]) > 0
+
+
+def test_custom_factor_weights_and_zero_weight_drop() -> None:
+    ohlcv_map, funding_map = _make_synthetic_panel(n_coins=30, n_bars=600)
+
+    cfg_eq_q = CSNeutralConfig(
+        w_dist_high=0.25, w_resid_mom=0.25, w_carry=0.25, w_prem=0.25, warmup=120
+    )
+    cfg_eq_one = CSNeutralConfig(
+        w_dist_high=1.0, w_resid_mom=1.0, w_carry=1.0, w_prem=1.0, warmup=120
+    )
+    w_q = generate_cs_neutral_weights(ohlcv_map, cfg_eq_q, funding_map=funding_map)
+    w_one = generate_cs_neutral_weights(ohlcv_map, cfg_eq_one, funding_map=funding_map)
+    pd.testing.assert_frame_equal(w_q, w_one, rtol=1e-10, atol=1e-12)
+
+    cfg_carry = CSNeutralConfig(
+        w_dist_high=0.20, w_resid_mom=0.0, w_carry=0.60, w_prem=0.20, warmup=120
+    )
+    targets, meta = compute_live_cs_neutral_targets(
+        ohlcv_map, cfg_carry, funding_map=funding_map
+    )
+    assert targets
+    assert "F1_ResidMom" not in meta["active_factors"]
+    assert set(meta["active_factors"]) == {"F2_DistHigh", "F6_Carry", "F6_Prem"}
+    assert meta["active_weights"] == {"F2_DistHigh": 0.2, "F6_Carry": 0.6, "F6_Prem": 0.2}
+
+    def _sig_fn(sub: dict[str, pd.DataFrame]) -> pd.DataFrame:
+        return generate_cs_neutral_weights(sub, cfg_carry, funding_map=funding_map)
+
+    assert verify_zero_lookahead(_sig_fn, ohlcv_map, cutoff_ratio=0.65)
+    assert verify_extension_invariance(_sig_fn, ohlcv_map, cut_fracs=(0.6, 0.8))

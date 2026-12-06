@@ -464,24 +464,38 @@ def build_causal_merged(
     merged["open_time"] = merged.index
     merged["bar_close_time"] = merged["open_time"] + pd.Timedelta(tf)
 
-    m_df = metrics.sort_index().reset_index()
-    if "create_time" not in m_df.columns:
-        m_df = m_df.rename(columns={m_df.columns[0]: "create_time"})
-    m_df["create_time"] = pd.to_datetime(m_df["create_time"], utc=True)
-    m_df = m_df.sort_values("create_time").reset_index(drop=True)
+    if metrics.empty:
+        joined = merged.reset_index(drop=True).sort_values("bar_close_time").copy()
+        joined["create_time"] = pd.Series(pd.NaT, index=joined.index, dtype="datetime64[ns, UTC]")
+        for col in [
+            "sum_open_interest",
+            "sum_open_interest_value",
+            "count_toptrader_long_short_ratio",
+            "sum_toptrader_long_short_ratio",
+            "count_long_short_ratio",
+            "sum_taker_long_short_vol_ratio",
+        ]:
+            joined[col] = float("nan")
+        joined["metrics_age_min"] = float("nan")
+    else:
+        m_df = metrics.sort_index().reset_index()
+        if "create_time" not in m_df.columns:
+            m_df = m_df.rename(columns={m_df.columns[0]: "create_time"})
+        m_df["create_time"] = pd.to_datetime(m_df["create_time"], utc=True)
+        m_df = m_df.sort_values("create_time").reset_index(drop=True)
 
-    joined = pd.merge_asof(
-        merged.reset_index(drop=True).sort_values("bar_close_time"),
-        m_df,
-        left_on="bar_close_time",
-        right_on="create_time",
-        direction="backward",
-        allow_exact_matches=False,
-        tolerance=pd.Timedelta("2h"),
-    )
-    joined["metrics_age_min"] = (
-        (joined["bar_close_time"] - joined["create_time"]).dt.total_seconds() / 60.0
-    )
+        joined = pd.merge_asof(
+            merged.reset_index(drop=True).sort_values("bar_close_time"),
+            m_df,
+            left_on="bar_close_time",
+            right_on="create_time",
+            direction="backward",
+            allow_exact_matches=False,
+            tolerance=pd.Timedelta("2h"),
+        )
+        joined["metrics_age_min"] = (
+            (joined["bar_close_time"] - joined["create_time"]).dt.total_seconds() / 60.0
+        )
     joined = joined.set_index("open_time").sort_index()
     joined.index.name = "open_time"
     return joined
@@ -497,8 +511,9 @@ async def async_main(args: argparse.Namespace) -> None:
     end_d = datetime.strptime(args.end, "%Y-%m-%d").date()
     symbols = [s.strip().upper() for s in args.symbols.split(",") if s.strip()]
 
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-    print(f"Fetching Binance Vision [{start_d} .. {end_d}] for {symbols} -> {OUT_DIR}")
+    out_dir = Path(getattr(args, "out_dir", str(OUT_DIR)))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    print(f"Fetching Binance Vision [{start_d} .. {end_d}] for {symbols} -> {out_dir}")
 
     conn_limit = max(10, args.concurrency + 2)
     connector = aiohttp.TCPConnector(
@@ -518,76 +533,83 @@ async def async_main(args: argparse.Namespace) -> None:
         for sym in symbols:
             coin = _coin_from_symbol(sym)
             t0 = time.time()
-            metrics_df, missing_m_days = await download_metrics(
-                session,
-                sem,
-                sym,
-                start_d,
-                end_d,
-                OUT_DIR / f"{coin}_metrics_5m.parquet",
-                args.force,
-            )
-            funding_df = await download_funding(
-                session,
-                sem,
-                sym,
-                start_d,
-                end_d,
-                OUT_DIR / f"{coin}_funding.parquet",
-                args.force,
-            )
-
-            tfs = [t.strip() for t in args.timeframes.split(",") if t.strip()]
-            tf_summaries: list[str] = []
-            for tf in tfs:
-                k_df = await download_klines(
+            try:
+                if getattr(args, "skip_metrics", False):
+                    metrics_df = pd.DataFrame()
+                    missing_m_days = 0
+                else:
+                    metrics_df, missing_m_days = await download_metrics(
+                        session,
+                        sem,
+                        sym,
+                        start_d,
+                        end_d,
+                        out_dir / f"{coin}_metrics_5m.parquet",
+                        args.force,
+                    )
+                funding_df = await download_funding(
                     session,
                     sem,
                     sym,
-                    tf,
                     start_d,
                     end_d,
-                    OUT_DIR / f"{coin}_klines_{tf}.parquet",
+                    out_dir / f"{coin}_funding.parquet",
                     args.force,
                 )
-                p_df = await download_premium(
-                    session,
-                    sem,
-                    sym,
-                    tf,
-                    start_d,
-                    end_d,
-                    OUT_DIR / f"{coin}_premium_{tf}.parquet",
-                    args.force,
-                )
-                merged = build_causal_merged(k_df, p_df, metrics_df, tf)
-                merged.to_parquet(OUT_DIR / f"{coin}_{tf}_merged.parquet")
 
-                exp_n = _expected_bars(start_d, end_d, tf)
-                miss_bars = max(0, exp_n - len(merged))
-                cov_cvd = merged["cvd_usd"].notna().mean()
-                cov_prem = merged["premium_close"].notna().mean()
-                cov_oi = merged["sum_open_interest"].notna().mean()
-                cov_top = merged["sum_toptrader_long_short_ratio"].notna().mean()
-                cov_glb = merged["count_long_short_ratio"].notna().mean()
-                cov_tkr = merged["sum_taker_long_short_vol_ratio"].notna().mean()
-                med_age = float(merged["metrics_age_min"].median())
-                tf_summaries.append(
-                    f"  {tf}: rows={len(merged)} (miss_bars={miss_bars}) "
-                    f"[{merged.index[0].strftime('%Y-%m-%d %H:%M')} -> "
-                    f"{merged.index[-1].strftime('%Y-%m-%d %H:%M')}] | "
-                    f"cov cvd={cov_cvd:.1%} prem={cov_prem:.1%} oi={cov_oi:.1%} "
-                    f"topLS={cov_top:.1%} glbLS={cov_glb:.1%} tkrLS={cov_tkr:.1%} | "
-                    f"med_metrics_age={med_age:.1f}m"
-                )
+                tfs = [t.strip() for t in args.timeframes.split(",") if t.strip()]
+                tf_summaries: list[str] = []
+                for tf in tfs:
+                    k_df = await download_klines(
+                        session,
+                        sem,
+                        sym,
+                        tf,
+                        start_d,
+                        end_d,
+                        out_dir / f"{coin}_klines_{tf}.parquet",
+                        args.force,
+                    )
+                    p_df = await download_premium(
+                        session,
+                        sem,
+                        sym,
+                        tf,
+                        start_d,
+                        end_d,
+                        out_dir / f"{coin}_premium_{tf}.parquet",
+                        args.force,
+                    )
+                    merged = build_causal_merged(k_df, p_df, metrics_df, tf)
+                    merged.to_parquet(out_dir / f"{coin}_{tf}_merged.parquet")
 
-            elapsed = time.time() - t0
-            print(
-                f"[{coin}] done in {elapsed:.1f}s | metrics_5m={len(metrics_df)} "
-                f"(miss_days={missing_m_days}) | funding_rows={len(funding_df)}"
-            )
-            for line in tf_summaries:
-                print(line)
+                    exp_n = _expected_bars(start_d, end_d, tf)
+                    miss_bars = max(0, exp_n - len(merged))
+                    cov_cvd = merged["cvd_usd"].notna().mean()
+                    cov_prem = merged["premium_close"].notna().mean()
+                    cov_oi = merged["sum_open_interest"].notna().mean()
+                    cov_top = merged["sum_toptrader_long_short_ratio"].notna().mean()
+                    cov_glb = merged["count_long_short_ratio"].notna().mean()
+                    cov_tkr = merged["sum_taker_long_short_vol_ratio"].notna().mean()
+                    med_age = float(merged["metrics_age_min"].median())
+                    tf_summaries.append(
+                        f"  {tf}: rows={len(merged)} (miss_bars={miss_bars}) "
+                        f"[{merged.index[0].strftime('%Y-%m-%d %H:%M')} -> "
+                        f"{merged.index[-1].strftime('%Y-%m-%d %H:%M')}] | "
+                        f"cov cvd={cov_cvd:.1%} prem={cov_prem:.1%} oi={cov_oi:.1%} "
+                        f"topLS={cov_top:.1%} glbLS={cov_glb:.1%} tkrLS={cov_tkr:.1%} | "
+                        f"med_metrics_age={med_age:.1f}m"
+                    )
+
+                elapsed = time.time() - t0
+                print(
+                    f"[{coin}] done in {elapsed:.1f}s | metrics_5m={len(metrics_df)} "
+                    f"(miss_days={missing_m_days}) | funding_rows={len(funding_df)}"
+                )
+                for line in tf_summaries:
+                    print(line)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[{coin}] SKIPPED: {exc}")
 
 
 def main() -> None:
@@ -606,6 +628,16 @@ def main() -> None:
     )
     parser.add_argument("--concurrency", type=int, default=8)
     parser.add_argument("--force", action="store_true")
+    parser.add_argument(
+        "--skip-metrics",
+        action="store_true",
+        help="Skip daily 5m metrics zip downloads (populate NaN metrics columns).",
+    )
+    parser.add_argument(
+        "--out-dir",
+        default=str(OUT_DIR),
+        help="Target output directory for Binance Vision parquet files.",
+    )
     args = parser.parse_args()
     asyncio.run(async_main(args))
 

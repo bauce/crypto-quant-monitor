@@ -1,0 +1,620 @@
+"""Cross-sectional beta-neutral multi-factor strategy (`Pure4_Core`).
+
+Combines four strictly causal 1h cross-sectional signals across a broad perpetual
+futures universe (~50 liquid USDT-M contracts):
+  1. `F2_DistHigh`: 168h volatility-scaled distance to rolling high (breakout strength)
+  2. `F1_ResidMom`: 72h market-residual momentum vs equal-weight universe (idiosyncratic trend)
+  3. `F6_Carry`: 72h negated smoothed 8h funding rate (crowded-long funding fade)
+  4. `F6_Prem`: 72h negated smoothed perp mark-index premium (crowded-basis fade)
+
+Supports staggered multi-slot rebalancing (`stagger_slots=3` across offsets 0/24/48h for
+a 72h rebalance period) to smooth UTC-clock timing variance and reduce daily turnover, as
+well as capital-aware leg pruning so live accounts below full 50-coin diversification still
+satisfy Binance `MIN_NOTIONAL` limits.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Literal
+
+import numpy as np
+import pandas as pd
+from pydantic import BaseModel, Field
+
+from quant.strategies.futures_pro import align_causal_funding
+
+CS_NEUTRAL_50_COINS: tuple[str, ...] = (
+    "1000PEPE",
+    "1000SHIB",
+    "AAVE",
+    "ADA",
+    "ALGO",
+    "APT",
+    "ARB",
+    "ATOM",
+    "AVAX",
+    "AXS",
+    "BCH",
+    "BNB",
+    "BTC",
+    "CRV",
+    "DOGE",
+    "DOT",
+    "DYDX",
+    "ENA",
+    "ETC",
+    "ETH",
+    "FIL",
+    "GRT",
+    "HBAR",
+    "ICP",
+    "IMX",
+    "INJ",
+    "JUP",
+    "LDO",
+    "LINK",
+    "LTC",
+    "NEAR",
+    "ONDO",
+    "OP",
+    "ORDI",
+    "PENDLE",
+    "SAND",
+    "SEI",
+    "SOL",
+    "STX",
+    "SUI",
+    "TAO",
+    "TIA",
+    "TON",
+    "TRX",
+    "UNI",
+    "VET",
+    "WIF",
+    "WLD",
+    "XLM",
+    "XRP",
+)
+
+
+class CSNeutralConfig(BaseModel):
+    """Configuration for the 50-coin beta-neutral cross-sectional multi-factor strategy."""
+
+    dist_high_win: int = Field(default=168, ge=24)
+    resid_mom_win: int = Field(default=72, ge=12)
+    carry_win: int = Field(default=72, ge=8)
+    prem_win: int = Field(default=72, ge=6)
+    w_dist_high: float = Field(default=0.25, ge=0.0)
+    w_resid_mom: float = Field(default=0.25, ge=0.0)
+    w_carry: float = Field(default=0.25, ge=0.0)
+    w_prem: float = Field(default=0.25, ge=0.0)
+    beta_win: int = Field(default=168, ge=24)
+    vol_span: int = Field(default=48, ge=12)
+    rebal_every: int = Field(default=72, ge=1)
+    stagger_slots: int = Field(default=3, ge=1, le=6)
+    renormalize_stagger: bool = False
+    buffer: float = Field(default=0.02, ge=0.0, le=0.20)
+    gross_target: float = Field(default=1.0, gt=0.0, le=3.0)
+    max_single: float = Field(default=0.08, gt=0.0, le=0.50)
+    warmup: int = Field(default=240, ge=24)
+    min_valid_coins: int = Field(default=20, ge=6)
+    zscore_clip: float = Field(default=3.0, gt=0.0)
+    mode: Literal["rank", "zscore"] = "rank"
+    beta_neutral: bool = True
+    default_funding_rate: float = 0.0001
+
+
+def compute_causal_beta_and_residuals(
+    rets_df: pd.DataFrame,
+    *,
+    beta_win: int = 168,
+    mkt_mode: Literal["ew", "btc"] = "ew",
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Compute strictly causal rolling market beta and idiosyncratic residual returns."""
+    mkt = (
+        rets_df["BTC"]
+        if (mkt_mode == "btc" and "BTC" in rets_df.columns)
+        else rets_df.mean(axis=1)
+    )
+    r_m = mkt.fillna(0.0)
+    min_p = max(24, beta_win // 2)
+    var_m = r_m.rolling(beta_win, min_periods=min_p).var().clip(lower=1e-12)
+    betas = pd.DataFrame(1.0, index=rets_df.index, columns=rets_df.columns, dtype=float)
+    resid = pd.DataFrame(0.0, index=rets_df.index, columns=rets_df.columns, dtype=float)
+    for col in rets_df.columns:
+        r_i = rets_df[col].fillna(0.0)
+        cov_im = r_i.rolling(beta_win, min_periods=min_p).cov(r_m)
+        beta_i = (cov_im / var_m).clip(0.1, 3.0).fillna(1.0)
+        betas[col] = beta_i
+        resid[col] = r_i - beta_i * r_m
+    return betas, resid
+
+
+def cs_zscore(df: pd.DataFrame, clip: float = 3.0) -> pd.DataFrame:
+    """Strictly causal bar-by-bar cross-sectional z-score clipped to `[-clip, clip]`."""
+    mean = df.mean(axis=1)
+    std = df.std(axis=1).replace(0.0, np.nan)
+    z = df.sub(mean, axis=0).div(std, axis=0)
+    return z.clip(lower=-clip, upper=clip).fillna(0.0)
+
+
+def neutralize_weights(
+    raw: np.ndarray,
+    *,
+    betas: np.ndarray | None = None,
+    gross_target: float = 1.0,
+    max_single: float = 0.08,
+    n_iters: int = 8,
+) -> np.ndarray:
+    """Project `raw` to dollar-neutral, optional beta-neutral, single-name-capped weights."""
+    w = np.where(np.isfinite(raw), raw, 0.0).astype(float)
+    if len(w) < 2 or gross_target <= 0.0 or max_single <= 0.0:
+        return np.zeros_like(w)
+
+    w = w - np.mean(w)
+    if float(np.abs(w).sum()) <= 1e-12:
+        return np.zeros_like(w)
+
+    b_c: np.ndarray | None = None
+    if betas is not None:
+        b_clean = np.where(np.isfinite(betas), betas, 1.0).astype(float)
+        b_c = b_clean - np.mean(b_clean)
+        if float(np.dot(b_c, b_c)) <= 1e-10:
+            b_c = None
+
+    for _ in range(max(1, n_iters)):
+        w = w - np.mean(w)
+        if b_c is not None:
+            w = w - (float(np.dot(w, b_c)) / float(np.dot(b_c, b_c))) * b_c
+        abs_sum = float(np.abs(w).sum())
+        if abs_sum <= 1e-12:
+            return np.zeros_like(w)
+        w = w * (gross_target / abs_sum)
+        w = np.clip(w, -max_single, max_single)
+
+    # Final exact dollar + beta projection without breaking single-name cap
+    w = w - np.mean(w)
+    if b_c is not None:
+        w = w - (float(np.dot(w, b_c)) / float(np.dot(b_c, b_c))) * b_c
+
+    abs_sum = float(np.abs(w).sum())
+    max_abs = float(np.max(np.abs(w)))
+    if abs_sum <= 1e-12 or max_abs <= 1e-12:
+        return np.zeros_like(w)
+
+    # Uniform scaling preserves both sum(w)=0 and dot(w, b_c)=0 identically
+    cap_scale = max_single / max_abs
+    gross_scale = gross_target / abs_sum
+    w = w * min(cap_scale, gross_scale)
+    return w
+
+
+def _align_common_ohlcv(
+    ohlcv_map: dict[str, pd.DataFrame],
+) -> tuple[list[str], pd.DatetimeIndex, dict[str, pd.DataFrame]]:
+    """Align coin OHLCV DataFrames on their extension-invariant UTC index intersection."""
+    cleaned: dict[str, pd.DataFrame] = {}
+    for sym in sorted(ohlcv_map):
+        df = ohlcv_map[sym]
+        if df is None or df.empty or "close" not in df.columns:
+            continue
+        d = df.copy()
+        d.index = pd.to_datetime(d.index, utc=True)
+        d = d.loc[~d.index.duplicated(keep="last")].sort_index()
+        cleaned[sym] = d
+
+    coins = list(cleaned.keys())
+    if not coins:
+        return [], pd.DatetimeIndex([], tz="UTC"), {}
+
+    start_ts = max(cleaned[c].index[0] for c in coins)
+    end_ts = min(cleaned[c].index[-1] for c in coins)
+    if start_ts > end_ts:
+        return [], pd.DatetimeIndex([], tz="UTC"), {}
+
+    # Union grid inside [start_ts, end_ts] or primary index of first coin intersected
+    ref_idx = cleaned[coins[0]].index
+    idx = ref_idx[(ref_idx >= start_ts) & (ref_idx <= end_ts)]
+    aligned = {
+        c: cleaned[c][(cleaned[c].index >= start_ts) & (cleaned[c].index <= end_ts)].reindex(idx)
+        for c in coins
+    }
+    return coins, idx, aligned
+
+
+def compute_pure4_composite(
+    ohlcv_map: dict[str, pd.DataFrame],
+    config: CSNeutralConfig | None = None,
+    *,
+    premium_map: dict[str, pd.Series] | None = None,
+    funding_map: dict[str, pd.Series] | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, dict[str, pd.DataFrame]]:
+    """Compute strictly causal Pure4 composite score, daily vol, rolling betas, and factors."""
+    cfg = config or CSNeutralConfig()
+    coins, idx, aligned = _align_common_ohlcv(ohlcv_map)
+    if len(coins) < cfg.min_valid_coins or idx.empty:
+        empty = pd.DataFrame(index=idx, columns=coins, dtype=float)
+        return empty, empty, empty, {}
+
+    closes = pd.DataFrame({c: aligned[c]["close"] for c in coins}, index=idx).ffill()
+    highs = (
+        pd.DataFrame(
+            {
+                c: aligned[c]["high"] if "high" in aligned[c].columns else aligned[c]["close"]
+                for c in coins
+            },
+            index=idx,
+        )
+        .ffill()
+        .fillna(closes)
+    )
+    rets = closes.pct_change()
+    daily_vol = (
+        rets.ewm(span=cfg.vol_span, min_periods=max(12, cfg.vol_span // 2), adjust=False).std()
+        * math.sqrt(24.0)
+    ).clip(lower=1e-4)
+
+    betas_df, resid_df = compute_causal_beta_and_residuals(
+        rets, beta_win=cfg.beta_win, mkt_mode="ew"
+    )
+
+    factors: dict[str, pd.DataFrame] = {}
+
+    # F2: Distance to rolling high (vol-normalized breakout strength)
+    mp_dist = max(48, cfg.dist_high_win // 3)
+    roll_hi = highs.rolling(cfg.dist_high_win, min_periods=mp_dist).max().clip(lower=1e-12)
+    factors["F2_DistHigh"] = (closes / roll_hi - 1.0) / daily_vol
+
+    # F1: Residual momentum vs equal-weight universe
+    mp_resid = max(24, cfg.resid_mom_win // 2)
+    factors["F1_ResidMom"] = (
+        resid_df.rolling(cfg.resid_mom_win, min_periods=mp_resid).sum() / daily_vol
+    )
+
+    # F6_Carry: Negated smoothed 8h funding rate (optional when funding_map provided)
+    if funding_map:
+        fund_al = align_causal_funding(
+            funding_map, coins, idx, default_rate=cfg.default_funding_rate
+        )
+        fund_mat = pd.DataFrame({c: fund_al[c].reindex(idx).fillna(0.0) for c in coins}, index=idx)
+        factors["F6_Carry"] = -fund_mat.rolling(
+            cfg.carry_win, min_periods=min(8, cfg.carry_win)
+        ).mean()
+
+    # F6_Prem: Negated smoothed perp mark-index premium (from premium_map or `premium_close` col)
+    prem_cols: dict[str, pd.Series] = {}
+    end_ts = idx[-1]
+    for c in coins:
+        if premium_map and c in premium_map and not premium_map[c].empty:
+            s = premium_map[c].copy()
+            s.index = pd.to_datetime(s.index, utc=True)
+            s = s[s.index <= end_ts].sort_index()
+            prem_cols[c] = s.reindex(idx.union(s.index)).sort_index().ffill().reindex(idx)
+        elif "premium_close" in aligned[c].columns:
+            prem_cols[c] = aligned[c]["premium_close"].reindex(idx).ffill()
+
+    if len(prem_cols) >= max(6, len(coins) // 2):
+        prem_mat = pd.DataFrame(
+            {c: prem_cols.get(c, pd.Series(0.0, index=idx)).fillna(0.0) for c in coins},
+            index=idx,
+        )
+        factors["F6_Prem"] = -prem_mat.rolling(
+            cfg.prem_win, min_periods=min(6, cfg.prem_win)
+        ).mean()
+
+    weight_map = {
+        "F2_DistHigh": float(cfg.w_dist_high),
+        "F1_ResidMom": float(cfg.w_resid_mom),
+        "F6_Carry": float(cfg.w_carry),
+        "F6_Prem": float(cfg.w_prem),
+    }
+    active_weights = {k: weight_map[k] for k in factors if weight_map.get(k, 0.0) > 0.0}
+    total_w = float(sum(active_weights.values()))
+    if total_w <= 1e-12:
+        empty = pd.DataFrame(0.0, index=idx, columns=coins, dtype=float)
+        return empty, daily_vol, betas_df, {}
+
+    composite = pd.DataFrame(0.0, index=idx, columns=coins, dtype=float)
+    for k, w_val in active_weights.items():
+        composite = composite + (w_val / total_w) * cs_zscore(factors[k], clip=cfg.zscore_clip)
+    active_factors = {k: factors[k] for k in active_weights}
+    # Mask bars where fewer than min_valid_coins have finite closes
+    valid_cnt = closes.notna().sum(axis=1)
+    composite = composite.where(valid_cnt >= cfg.min_valid_coins, np.nan)
+    return composite, daily_vol, betas_df, active_factors
+
+
+def _build_single_slot_weights(
+    signal_df: pd.DataFrame,
+    *,
+    vol_df: pd.DataFrame,
+    beta_df: pd.DataFrame | None,
+    cfg: CSNeutralConfig,
+    rebal_offset: int,
+) -> pd.DataFrame:
+    """Build causal market-neutral weights for one UTC-hour rebalance slot."""
+    idx = signal_df.index
+    cols = list(signal_df.columns)
+    n_rows, n_cols = signal_df.shape
+    raw_mat = signal_df.to_numpy(dtype=float)
+    vol_mat = vol_df.reindex(idx).to_numpy(dtype=float)
+    beta_mat = beta_df.reindex(idx).to_numpy(dtype=float) if beta_df is not None else None
+
+    epoch = pd.Timestamp("1970-01-01", tz="UTC")
+    epoch_hours = ((idx.tz_convert("UTC") - epoch) // pd.Timedelta(hours=1)).to_numpy(
+        dtype=np.int64
+    )
+    out = np.zeros((n_rows, n_cols), dtype=float)
+    cur = np.zeros(n_cols, dtype=float)
+    start_bar = max(1, cfg.warmup)
+
+    for t in range(start_bar, n_rows):
+        if (int(epoch_hours[t]) - rebal_offset) % cfg.rebal_every != 0 and t != start_bar:
+            out[t] = cur
+            continue
+
+        row = raw_mat[t]
+        valid = np.isfinite(row)
+        if int(np.sum(valid)) < min(6, cfg.min_valid_coins):
+            out[t] = cur
+            continue
+
+        vals = np.where(valid, row, np.nanmedian(row[valid]))
+        if cfg.mode == "rank":
+            raw_w = pd.Series(vals).rank(pct=True).to_numpy(dtype=float) - 0.5
+        else:
+            sd = float(np.std(vals))
+            raw_w = (vals - np.mean(vals)) / sd if sd > 1e-12 else np.zeros(n_cols)
+            raw_w = np.clip(raw_w, -2.5, 2.5)
+
+        v_t = np.clip(np.where(np.isfinite(vol_mat[t]), vol_mat[t], 0.03), 0.005, 0.25)
+        raw_w = raw_w / v_t
+
+        b_t = beta_mat[t] if (cfg.beta_neutral and beta_mat is not None) else None
+        tgt = neutralize_weights(
+            raw_w,
+            betas=b_t,
+            gross_target=cfg.gross_target,
+            max_single=cfg.max_single,
+        )
+        if cfg.buffer > 0.0:
+            moved = np.abs(tgt - cur) >= cfg.buffer
+            cur = np.where(moved, tgt, cur)
+            # Re-center dollar neutrality when buffer creates slight imbalance
+            active_mask = np.abs(cur) > 1e-12
+            if int(np.sum(active_mask)) >= 2:
+                s_abs = float(np.abs(cur).sum())
+                if s_abs > cfg.gross_target * 1.02:
+                    cur = cur * (cfg.gross_target / s_abs)
+        else:
+            cur = tgt
+        out[t] = cur
+
+    return pd.DataFrame(out, index=idx, columns=cols)
+
+
+def generate_cs_neutral_weights(
+    ohlcv_map: dict[str, pd.DataFrame],
+    config: CSNeutralConfig | None = None,
+    *,
+    premium_map: dict[str, pd.Series] | None = None,
+    funding_map: dict[str, pd.Series] | None = None,
+    base_offset: int = 0,
+) -> pd.DataFrame:
+    """Generate strictly causal target weights (`sum(|w|) <= gross_target`, dollar+beta neutral)."""
+    cfg = config or CSNeutralConfig()
+    composite, daily_vol, betas_df, factors = compute_pure4_composite(
+        ohlcv_map, cfg, premium_map=premium_map, funding_map=funding_map
+    )
+    if not factors or composite.shape[1] < cfg.min_valid_coins or composite.empty:
+        idx = pd.DatetimeIndex([], tz="UTC")
+        if ohlcv_map:
+            _, idx, _ = _align_common_ohlcv(ohlcv_map)
+        cols = sorted(ohlcv_map.keys())
+        return pd.DataFrame(0.0, index=idx, columns=cols, dtype=float)
+
+    slots = min(cfg.stagger_slots, cfg.rebal_every)
+    offsets = [
+        (base_offset + (k * cfg.rebal_every) // slots) % cfg.rebal_every for k in range(slots)
+    ]
+
+    slot_frames = [
+        _build_single_slot_weights(
+            composite,
+            vol_df=daily_vol,
+            beta_df=betas_df,
+            cfg=cfg,
+            rebal_offset=off,
+        )
+        for off in offsets
+    ]
+    w_df = sum(slot_frames[1:], slot_frames[0].copy()) / float(slots)
+
+    # Guarantee post-buffer exact dollar + beta neutrality & single-name cap
+    w_mat = w_df.to_numpy(dtype=float)
+    b_mat = betas_df.to_numpy(dtype=float) if cfg.beta_neutral else None
+    out_mat = np.zeros_like(w_mat)
+    for t in range(w_mat.shape[0]):
+        row = w_mat[t]
+        if float(np.abs(row).sum()) <= 1e-12:
+            continue
+        b_row = b_mat[t] if b_mat is not None else None
+        if cfg.renormalize_stagger or slots == 1 or cfg.buffer > 0.0:
+            if cfg.renormalize_stagger:
+                out_mat[t] = neutralize_weights(
+                    row,
+                    betas=b_row,
+                    gross_target=cfg.gross_target,
+                    max_single=cfg.max_single,
+                )
+            else:
+                # Preserve exact staggered gross while keeping dollar/beta balance and cap
+                cur_gross = min(cfg.gross_target, float(np.abs(row).sum()))
+                out_mat[t] = neutralize_weights(
+                    row,
+                    betas=b_row,
+                    gross_target=cur_gross,
+                    max_single=cfg.max_single,
+                )
+        else:
+            out_mat[t] = row
+
+    return pd.DataFrame(out_mat, index=w_df.index, columns=w_df.columns)
+
+
+def adapt_weights_for_capital(
+    weights_row: dict[str, float],
+    allocated_capital: float,
+    *,
+    betas: dict[str, float] | None = None,
+    min_leg_notional: float = 25.0,
+    gross_target: float = 1.0,
+    max_single: float = 0.08,
+) -> dict[str, float]:
+    """Prune thin tails so every non-zero leg meets `min_leg_notional` while staying neutral."""
+    if allocated_capital <= 0.0 or not weights_row:
+        return {}
+
+    clean = {k: float(v) for k, v in weights_row.items() if math.isfinite(v) and abs(v) > 1e-6}
+    if not clean:
+        return {}
+
+    pos = sorted(((k, v) for k, v in clean.items() if v > 0.0), key=lambda x: x[1], reverse=True)
+    neg = sorted(((k, v) for k, v in clean.items() if v < 0.0), key=lambda x: x[1])
+    if not pos or not neg:
+        return {}
+
+    min_leg = max(5.0, min_leg_notional)
+    # 15% headroom so weighted/neutralized allocations clear min_leg without immediate re-prune
+    k_cap = max(2, int((allocated_capital * gross_target * 0.5) // (min_leg * 1.15)))
+    need_prune = (
+        len(pos) > k_cap
+        or len(neg) > k_cap
+        or any(abs(v) * allocated_capital < min_leg for _, v in clean.items())
+    )
+    if not need_prune:
+        return clean
+
+    k_side = min(k_cap, len(pos), len(neg))
+    while k_side >= 2:
+        sel = pos[:k_side] + neg[:k_side]
+        sel_coins = [c for c, _ in sel]
+        raw_arr = np.array([v for _, v in sel], dtype=float)
+        beta_arr = (
+            np.array([float(betas.get(c, 1.0)) for c in sel_coins], dtype=float)
+            if betas
+            else None
+        )
+        eff_max = max(max_single, min(0.35, (gross_target / float(2 * k_side)) * 1.6))
+        w_arr = neutralize_weights(
+            raw_arr, betas=beta_arr, gross_target=gross_target, max_single=eff_max
+        )
+        nonzero = np.abs(w_arr) > 1e-6
+        if nonzero.all() and float(np.min(np.abs(w_arr)) * allocated_capital) >= min_leg:
+            return {
+                c: float(w)
+                for c, w in zip(sel_coins, w_arr, strict=True)
+                if abs(w) > 1e-6
+            }
+        k_side -= 1
+
+    # Fallback symmetric top-2 vs bottom-2
+    sel_pos = [c for c, _ in pos[:2]]
+    sel_neg = [c for c, _ in neg[:2]]
+    n_p, n_n = len(sel_pos), len(sel_neg)
+    if n_p == 0 or n_n == 0:
+        return {}
+    w_p = (gross_target * 0.5) / float(n_p)
+    w_n = -(gross_target * 0.5) / float(n_n)
+    out = {c: w_p for c in sel_pos}
+    for c in sel_neg:
+        out[c] = w_n
+    return out
+
+
+def compute_live_cs_neutral_targets(
+    ohlcv_map: dict[str, pd.DataFrame],
+    config: CSNeutralConfig | None = None,
+    *,
+    premium_map: dict[str, pd.Series] | None = None,
+    funding_map: dict[str, pd.Series] | None = None,
+    allocated_capital: float | None = None,
+    min_leg_notional: float = 25.0,
+    symbol_suffix: str = "/USDT",
+) -> tuple[dict[str, float], dict[str, object]]:
+    """Compute latest closed-bar target weights and health metadata for live execution."""
+    cfg = config or CSNeutralConfig()
+    composite, daily_vol, betas_df, factors = compute_pure4_composite(
+        ohlcv_map, cfg, premium_map=premium_map, funding_map=funding_map
+    )
+    if not factors or composite.shape[1] < cfg.min_valid_coins or composite.empty:
+        return {}, {
+            "valid_coins": int(composite.shape[1]) if not composite.empty else 0,
+            "gross": 0.0,
+            "net_dollar": 0.0,
+            "net_beta": 0.0,
+            "active_longs": 0,
+            "active_shorts": 0,
+            "last_bar_utc": None,
+            "rebal_every": cfg.rebal_every,
+            "stagger_slots": cfg.stagger_slots,
+            "active_factors": list(factors.keys()),
+            "reason": "insufficient_data",
+        }
+
+    w_df = generate_cs_neutral_weights(
+        ohlcv_map, cfg, premium_map=premium_map, funding_map=funding_map
+    )
+    last_ts = w_df.index[-1]
+    raw_row = {str(c): float(w_df.iloc[-1][c]) for c in w_df.columns}
+    last_betas = {str(c): float(betas_df.iloc[-1][c]) for c in betas_df.columns}
+
+    if allocated_capital is not None:
+        final_row = adapt_weights_for_capital(
+            raw_row,
+            allocated_capital,
+            betas=last_betas,
+            min_leg_notional=min_leg_notional,
+            gross_target=cfg.gross_target,
+            max_single=cfg.max_single,
+        )
+    else:
+        final_row = {k: v for k, v in raw_row.items() if abs(v) > 1e-6}
+
+    targets: dict[str, float] = {}
+    for coin, w in final_row.items():
+        key = coin if ("/" in coin or not symbol_suffix) else f"{coin}{symbol_suffix}"
+        targets[key] = float(w)
+
+    gross = float(sum(abs(v) for v in final_row.values()))
+    net_dollar = float(sum(final_row.values()))
+    net_beta = float(sum(v * last_betas.get(c, 1.0) for c, v in final_row.items()))
+    active_longs = sum(1 for v in final_row.values() if v > 1e-6)
+    active_shorts = sum(1 for v in final_row.values() if v < -1e-6)
+
+    weight_map = {
+        "F2_DistHigh": float(cfg.w_dist_high),
+        "F1_ResidMom": float(cfg.w_resid_mom),
+        "F6_Carry": float(cfg.w_carry),
+        "F6_Prem": float(cfg.w_prem),
+    }
+    raw_aw = {k: weight_map.get(k, 0.0) for k in factors if weight_map.get(k, 0.0) > 0.0}
+    tot_aw = float(sum(raw_aw.values())) or 1.0
+    norm_aw = {k: round(v / tot_aw, 4) for k, v in raw_aw.items()}
+
+    meta: dict[str, object] = {
+        "valid_coins": int(w_df.shape[1]),
+        "gross": round(gross, 4),
+        "net_dollar": round(net_dollar, 6),
+        "net_beta": round(net_beta, 4),
+        "active_longs": active_longs,
+        "active_shorts": active_shorts,
+        "last_bar_utc": last_ts.isoformat(),
+        "rebal_every": cfg.rebal_every,
+        "stagger_slots": cfg.stagger_slots,
+        "active_factors": list(factors.keys()),
+        "active_weights": norm_aw,
+        "reason": "ok" if gross > 1e-6 else "warmup_or_flat",
+    }
+    return targets, meta

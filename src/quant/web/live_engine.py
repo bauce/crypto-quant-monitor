@@ -13,6 +13,7 @@ from typing import Literal
 
 import ccxt
 
+from quant.strategies.cs_neutral import adapt_weights_for_capital
 from quant.web.timeutil import format_hms, format_md_hms, now_epoch_ms
 
 # Trailing-grid risk controls: cap total inventory so a persistent downtrend cannot
@@ -699,6 +700,17 @@ class LiveStrategyEngine:
                 allocated_capital=200.0,
                 allocation_pct=2.0,
             ),
+            RuntimeStrategy(
+                id="cs-neutral-50",
+                name="⚖️ CS-Neutral 50币 Beta中性多因子",
+                strategy_type="CS-Neutral 50",
+                tier="neutral",
+                symbol="50币 Beta中性永续",
+                status="paused",
+                allocated_capital=0.0,
+                allocation_pct=0.0,
+                signal_summary="Pure4_Core 3槽72h交错(默认暂停·0%资金 · 待同步50币矩阵...)",
+            ),
         ]
 
     def reset(self, clear_ticks: bool = False) -> None:
@@ -1366,6 +1378,8 @@ class LiveStrategyEngine:
         futures_pro_crowding: dict[str, object] | None = None,
         futures_pro_stops: dict[str, dict[str, float]] | None = None,
         fusion_targets: dict[str, float] | None = None,
+        cs_neutral_targets: dict[str, float] | None = None,
+        cs_neutral_meta: dict[str, object] | None = None,
         whale_signals: dict[str, WhaleSignal] | None = None,
         micro_closes_1m: dict[str, list[float]] | None = None,
         exchange: ccxt.Exchange | None = None,
@@ -1418,6 +1432,15 @@ class LiveStrategyEngine:
                     self._eval_futures_pro(
                         s, prices, fusion_targets or {}, exchange, can_send_testnet_order,
                         label="Fusion V1",
+                    )
+                elif s.id == "cs-neutral-50":
+                    self._eval_cs_neutral(
+                        s,
+                        prices,
+                        cs_neutral_targets or {},
+                        exchange,
+                        can_send_testnet_order,
+                        meta_info=cs_neutral_meta,
                     )
                 elif s.id == "whale-flow-pro":
                     self._eval_whale_flow(
@@ -1586,6 +1609,70 @@ class LiveStrategyEngine:
             s.unrealized_pnl = 0.0
             s.position_summary = "空仓待突破" if s.status == "running" else "已暂停"
 
+    def _eval_cs_neutral(
+        self,
+        s: RuntimeStrategy,
+        prices: dict[str, float],
+        targets: dict[str, float],
+        exchange: ccxt.Exchange | None,
+        send_order: bool,
+        meta_info: dict[str, object] | None = None,
+    ) -> None:
+        """Execute 50-coin beta-neutral weights with capital-aware leg pruning."""
+        if not targets:
+            reason = str((meta_info or {}).get("reason", "pending"))
+            valid_c = int((meta_info or {}).get("valid_coins", 0) or 0)
+            mode_tag = "PostOnly优先" if self.use_maker_orders else "市价Taker"
+            if s.pro_legs:
+                s.signal_summary = (
+                    f"CS50中性({mode_tag} · 降级持仓中 {len(s.pro_legs)}腿 · "
+                    f"矩阵={reason}/{valid_c}币)"
+                )
+            else:
+                s.signal_summary = (
+                    f"Pure4_Core 3槽72h交错({mode_tag} · 待同步50币矩阵 {reason}/{valid_c}币)"
+                )
+            return
+
+        eff_targets = dict(targets)
+        if s.allocated_capital > 0:
+            raw_coins = {k.split("/")[0]: v for k, v in targets.items()}
+            adapted = adapt_weights_for_capital(
+                raw_coins,
+                s.allocated_capital,
+                min_leg_notional=25.0,
+                gross_target=1.0,
+                max_single=0.08,
+            )
+            if adapted:
+                eff_targets = {
+                    (c if "/" in c else f"{c}/USDT"): w for c, w in adapted.items()
+                }
+
+        meta_tag = ""
+        if meta_info:
+            vc = int(meta_info.get("valid_coins", 0) or 0)
+            nb = float(meta_info.get("net_beta", 0.0) or 0.0)
+            slots = int(meta_info.get("stagger_slots", 3) or 3)
+            reb = int(meta_info.get("rebal_every", 72) or 72)
+            meta_tag = f" · {vc}币 {slots}槽/{reb}h Δβ={nb:+.2f}"
+
+        self._eval_futures_pro(
+            s,
+            prices,
+            eff_targets,
+            exchange,
+            send_order,
+            label="CS50中性",
+            entry_weight_thr=0.012,
+            exit_weight_thr=0.005,
+            rebal_weight_thr=0.015,
+            display_weight_thr=0.01,
+            hard_stop_pct=0.35,
+            place_exchange_stop=False,
+            meta_tag=meta_tag,
+        )
+
     def _eval_futures_pro(
         self,
         s: RuntimeStrategy,
@@ -1596,19 +1683,27 @@ class LiveStrategyEngine:
         label: str = "V5稳健档",
         crowding_info: dict[str, object] | None = None,
         chandelier_stops: dict[str, dict[str, float]] | None = None,
+        *,
+        entry_weight_thr: float = 0.05,
+        exit_weight_thr: float = 0.03,
+        rebal_weight_thr: float = 0.06,
+        display_weight_thr: float = 0.05,
+        hard_stop_pct: float = HARD_STOP_PCT,
+        place_exchange_stop: bool = True,
+        meta_tag: str = "",
     ) -> None:
-        """Execute multi-coin target weights (FuturesPro V5 / Fusion V1) with Maker Post-Only."""
+        """Execute multi-coin target weights (FuturesPro V5 / Fusion V1 / CS-Neutral)."""
         if not targets:
             s.signal_summary = f"{label}(正在同步 1h/6h/8h 永续矩阵...)"
             return
 
         long_items = sorted(
-            ((k, v) for k, v in targets.items() if v > 0.05),
+            ((k, v) for k, v in targets.items() if v > display_weight_thr),
             key=lambda x: abs(x[1]),
             reverse=True,
         )
         short_items = sorted(
-            ((k, v) for k, v in targets.items() if v < -0.05),
+            ((k, v) for k, v in targets.items() if v < -display_weight_thr),
             key=lambda x: abs(x[1]),
             reverse=True,
         )
@@ -1653,7 +1748,7 @@ class LiveStrategyEngine:
         mode_tag = "PostOnly优先" if self.use_maker_orders else "市价Taker"
         halt_prefix = "[⛔风控熔断停开新仓] " if self.risk_halted else ""
         s.signal_summary = (
-            f"{halt_prefix}{label}({mode_tag} · 目标杠杆 {gross:.2f}x{crowd_tag}) | "
+            f"{halt_prefix}{label}({mode_tag} · 目标杠杆 {gross:.2f}x{crowd_tag}{meta_tag}) | "
             f"多: {long_str} | 空: {short_str}"
         )
 
@@ -1691,8 +1786,8 @@ class LiveStrategyEngine:
                     (qty > 0 and cur_p <= chand_lvl) or (qty < 0 and cur_p >= chand_lvl)
                 )
                 hard_hit = send_order and (
-                    (qty < 0 and cur_p >= entry_p * (1.0 + HARD_STOP_PCT))
-                    or (qty > 0 and cur_p <= entry_p * (1.0 - HARD_STOP_PCT))
+                    (qty < 0 and cur_p >= entry_p * (1.0 + hard_stop_pct))
+                    or (qty > 0 and cur_p <= entry_p * (1.0 - hard_stop_pct))
                 )
                 if chand_hit or hard_hit:
                     eff_targets[sym] = 0.0
@@ -1741,8 +1836,8 @@ class LiveStrategyEngine:
 
             # Allow initial entry >= 5% weight; keep 6% hysteresis on normal rebalances
             # and relax to 3% for reduce-only crowding throttle cuts.
-            is_initial_entry = abs(cur_qty) <= 1e-8 and abs(target_w) >= 0.05
-            is_exit = abs(target_w) < 0.03 and abs(cur_qty) > 1e-8
+            is_initial_entry = abs(cur_qty) <= 1e-8 and abs(target_w) >= entry_weight_thr
+            is_exit = abs(target_w) < exit_weight_thr and abs(cur_qty) > 1e-8
             is_flip = (not is_exit) and (target_w * cur_qty) < 0
             is_crowding_reduce = (
                 sym in throttled_syms
@@ -1750,7 +1845,9 @@ class LiveStrategyEngine:
                 and (cur_qty * delta_notional) < 0
                 and not is_flip
             )
-            min_rebal_notional = s.allocated_capital * (0.03 if is_crowding_reduce else 0.06)
+            min_rebal_notional = s.allocated_capital * (
+                min(0.03, rebal_weight_thr) if is_crowding_reduce else rebal_weight_thr
+            )
             if (
                 not is_initial_entry
                 and not is_exit
@@ -1770,7 +1867,7 @@ class LiveStrategyEngine:
                     now >= expiry_ts
                     or want_dir == 0
                     or want_dir != stopped_dir
-                    or abs(target_w) < 0.03
+                    or abs(target_w) < exit_weight_thr
                 ):
                     s.pro_stop_cooldowns.pop(sym, None)
                 elif is_initial_entry:
@@ -1924,7 +2021,11 @@ class LiveStrategyEngine:
 
             eff_lev = self.leverage if self.market_type == "future" else 1
             is_flat_after = is_exit or abs(new_qty) * exec_p < DUST_NOTIONAL_USD
-            hard_sl = HARD_STOP_PCT if (self.hard_stop_enabled and not is_flat_after) else 0.0
+            hard_sl = (
+                hard_stop_pct
+                if (place_exchange_stop and self.hard_stop_enabled and not is_flat_after)
+                else 0.0
+            )
             post_side: Literal["BUY", "SELL"] = "BUY" if new_qty > 0 else "SELL"
             post_qty = abs(new_qty)
             status = self._dispatch_testnet_order(

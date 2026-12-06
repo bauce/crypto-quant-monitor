@@ -26,6 +26,11 @@ from pydantic import BaseModel, Field
 from quant.realtime.labeling import atr_1m, label_triple_barrier
 from quant.realtime.micro_feed import MicroStructureFeed
 from quant.realtime.whale_scoring import SCORE_BAND_ORDER, score_band, score_whale_signal
+from quant.strategies.cs_neutral import (
+    CS_NEUTRAL_50_COINS,
+    CSNeutralConfig,
+    compute_live_cs_neutral_targets,
+)
 from quant.strategies.fusion import FusionConfig, generate_fusion_weights
 from quant.strategies.futures_pro import (
     FuturesProConfig,
@@ -198,6 +203,33 @@ def _build_futures_pro_cfg_from_env() -> FuturesProConfig:
     except Exception as exc:  # noqa: BLE001
         logger.warning("Invalid FuturesProConfig env overrides (%s); using defaults", exc)
         return FuturesProConfig(crowding_scope=scope)  # type: ignore[arg-type]
+
+
+def _build_cs_neutral_cfg_from_env() -> CSNeutralConfig:
+    """Build CSNeutralConfig with optional environment overrides."""
+    kwargs: dict[str, object] = {}
+    specs: tuple[tuple[str, str, type[int] | type[float]], ...] = (
+        ("QUANT_CS_REBAL_EVERY", "rebal_every", int),
+        ("QUANT_CS_STAGGER_SLOTS", "stagger_slots", int),
+        ("QUANT_CS_GROSS_TARGET", "gross_target", float),
+        ("QUANT_CS_MAX_SINGLE", "max_single", float),
+    )
+    for env_key, field_name, caster in specs:
+        raw_val = os.getenv(env_key, "").strip()
+        if not raw_val:
+            continue
+        try:
+            kwargs[field_name] = caster(raw_val)
+        except ValueError:
+            logger.warning("Ignoring invalid %s=%r", env_key, raw_val)
+    raw_renorm = os.getenv("QUANT_CS_RENORM_STAGGER", "").strip().lower()
+    if raw_renorm in {"1", "true", "yes", "on"}:
+        kwargs["renormalize_stagger"] = True
+    try:
+        return CSNeutralConfig(**kwargs)  # type: ignore[arg-type]
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Invalid CSNeutralConfig env overrides (%s); using defaults", exc)
+        return CSNeutralConfig()
 
 _BASE_PRICES: dict[str, float] = {
     "BTC/USDT": 60000.0,
@@ -554,6 +586,15 @@ class DashboardState:
         self._last_fusion_closed_hour: int = -1
         self._fusion_cfg = FusionConfig()
         self._futures_pro_cfg = _build_futures_pro_cfg_from_env()
+        self._cs_neutral_cfg: CSNeutralConfig = _build_cs_neutral_cfg_from_env()
+        self._cs_neutral_targets: dict[str, float] = {}
+        self._cs_neutral_meta: dict[str, object] = {}
+        self._last_cs_neutral_ts: float = 0.0
+        self._last_cs_neutral_closed_hour: int = -1
+        self._cs_neutral_fetching: bool = False
+        self._cs50_ohlcv_cache: dict[str, pd.DataFrame] = {}
+        self._cs50_prem_cache: dict[str, pd.Series] = {}
+        self._cs50_fund_cache: dict[str, pd.Series] = {}
         self._deriv_1h_cache: dict[str, dict[str, pd.Series]] = {}
         self._deriv_funding_cache: dict[str, pd.Series] = {}
         self._futures_pro_crowding_info: dict[str, object] = {}
@@ -2363,6 +2404,196 @@ class DashboardState:
                 self._last_futures_pro_ts = time.monotonic()
             finally:
                 self._futures_pro_fetching = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _refresh_cs_neutral_targets_async(self) -> None:
+        """Compute 50-coin beta-neutral targets on closed 1h OHLCV, premium, and funding."""
+        if not self._enable_public_market_fetch or not self._is_strategy_active("cs-neutral-50"):
+            return
+        expected_closed_hour = (int(time.time()) // 3600) - 1
+        with self._lock:
+            has_targets = bool(self._cs_neutral_targets)
+            last_hour = self._last_cs_neutral_closed_hour
+        if has_targets and last_hour >= expected_closed_hour:
+            return
+        now = time.monotonic()
+        if self._cs_neutral_fetching or (
+            self._last_cs_neutral_ts > 0 and (now - self._last_cs_neutral_ts) < 30.0
+        ):
+            return
+        self._cs_neutral_fetching = True
+
+        def _worker() -> None:
+            try:
+                ex: ccxt.Exchange | None = None
+                try:
+                    ex = self._get_futures_public_exchange()
+                except Exception:  # noqa: BLE001
+                    ex = None
+
+                # 1. Single batch /fapi/v1/premiumIndex request updates mark prices for all 50 coins
+                if ex is not None and hasattr(ex, "fapiPublicGetPremiumIndex"):
+                    try:
+                        prem_rows = ex.fapiPublicGetPremiumIndex()
+                        if isinstance(prem_rows, list):
+                            wanted = {f"{c}USDT": f"{c}/USDT" for c in CS_NEUTRAL_50_COINS}
+                            price_updates: dict[str, float] = {}
+                            for row in prem_rows:
+                                if not isinstance(row, dict):
+                                    continue
+                                sym_u = str(row.get("symbol", ""))
+                                key = wanted.get(sym_u)
+                                mp = row.get("markPrice")
+                                if key and mp is not None:
+                                    val = float(mp)
+                                    if val > 0:
+                                        price_updates[key] = val
+                            if price_updates:
+                                with self._lock:
+                                    self._prices.update(price_updates)
+                    except Exception:  # noqa: BLE001
+                        pass
+
+                now_utc = pd.Timestamp.now(tz="UTC")
+                vision_dir = Path("data/raw/binance_vision")
+                fut_dir = Path("data/raw/futures")
+                ohlcv_1h: dict[str, pd.DataFrame] = {}
+                prem_map: dict[str, pd.Series] = {}
+                fund_map: dict[str, pd.Series] = {}
+
+                for coin in CS_NEUTRAL_50_COINS:
+                    df = self._cs50_ohlcv_cache.get(coin)
+                    if df is None:
+                        vpath = vision_dir / f"{coin}_1h_merged.parquet"
+                        fpath = fut_dir / f"binance_{coin}_USDT_USDT_1h.parquet"
+                        src = vpath if vpath.exists() else fpath
+                        if src.exists():
+                            df = pd.read_parquet(src).sort_index().tail(600)
+                            df.index = pd.to_datetime(df.index, utc=True)
+
+                    if df is not None and not df.empty:
+                        gap_h = (
+                            int(
+                                math.ceil(
+                                    max(0.0, (now_utc - df.index[-1]).total_seconds()) / 3600.0
+                                )
+                            )
+                            + 4
+                        )
+                        k_limit = min(480, max(24, gap_h)) if gap_h <= 480 else 360
+                    else:
+                        k_limit = 360
+
+                    if ex is not None:
+                        try:
+                            bars = ex.fetch_ohlcv(
+                                f"{coin}/USDT:USDT", timeframe="1h", limit=k_limit
+                            )
+                            if bars:
+                                fresh = pd.DataFrame(
+                                    bars,
+                                    columns=["timestamp", "open", "high", "low", "close", "volume"],
+                                )
+                                fresh["timestamp"] = pd.to_datetime(
+                                    fresh["timestamp"], unit="ms", utc=True
+                                )
+                                fresh = fresh.set_index("timestamp").sort_index()
+                                if df is not None and not df.empty:
+                                    df = pd.concat(
+                                        [df[["open", "high", "low", "close", "volume"]], fresh]
+                                    )
+                                    df = (
+                                        df[~df.index.duplicated(keep="last")]
+                                        .sort_index()
+                                        .tail(600)
+                                    )
+                                else:
+                                    df = fresh
+                        except Exception:  # noqa: BLE001
+                            pass
+
+                    if df is not None and not df.empty:
+                        self._cs50_ohlcv_cache[coin] = df
+                        closed_df = (
+                            df.iloc[:-1]
+                            if len(df) > 1 and (now_utc - df.index[-1]) < pd.Timedelta(hours=1)
+                            else df
+                        )
+                        if not closed_df.empty:
+                            ohlcv_1h[coin] = closed_df
+
+                    mkt_sym = f"{coin}USDT"
+                    c_prem = self._cs50_prem_cache.get(coin)
+                    p_pairs: list[tuple[int, float]] = []
+                    if ex is not None and hasattr(ex, "fapiPublicGetPremiumIndexKlines"):
+                        try:
+                            p_lim = 24 if (c_prem is not None and not c_prem.empty) else 168
+                            rows = ex.fapiPublicGetPremiumIndexKlines(
+                                {"symbol": mkt_sym, "interval": "1h", "limit": p_lim}
+                            )
+                            if isinstance(rows, list):
+                                for r in rows:
+                                    if isinstance(r, (list, tuple)) and len(r) >= 5:
+                                        p_pairs.append((int(r[0]), float(r[4])))
+                        except Exception:  # noqa: BLE001
+                            pass
+                    m_prem = self._merge_utc_series(c_prem, p_pairs, 480)
+                    if m_prem is not None:
+                        self._cs50_prem_cache[coin] = m_prem
+                        prem_map[coin] = m_prem
+
+                    c_fund = self._cs50_fund_cache.get(coin)
+                    f_pairs: list[tuple[int, float]] = []
+                    if ex is not None and hasattr(ex, "fapiPublicGetFundingRate"):
+                        try:
+                            f_lim = 15 if (c_fund is not None and not c_fund.empty) else 60
+                            rows = ex.fapiPublicGetFundingRate({"symbol": mkt_sym, "limit": f_lim})
+                            if isinstance(rows, list):
+                                for r in rows:
+                                    if isinstance(r, dict):
+                                        ts_ms = r.get("fundingTime")
+                                        val = r.get("fundingRate")
+                                        if ts_ms is not None and val is not None:
+                                            f_pairs.append((int(ts_ms), float(val)))
+                        except Exception:  # noqa: BLE001
+                            pass
+                    m_fund = self._merge_utc_series(c_fund, f_pairs, 200)
+                    if m_fund is not None:
+                        self._cs50_fund_cache[coin] = m_fund
+                        fund_map[coin] = m_fund
+
+                if len(ohlcv_1h) >= self._cs_neutral_cfg.min_valid_coins:
+                    max_end = max(v.index[-1] for v in ohlcv_1h.values())
+                    fresh_map = {
+                        c: v
+                        for c, v in ohlcv_1h.items()
+                        if (max_end - v.index[-1]) <= pd.Timedelta(hours=2)
+                    }
+                    if len(fresh_map) >= self._cs_neutral_cfg.min_valid_coins:
+                        common_end = min(v.index[-1] for v in fresh_map.values())
+                        aligned_map = {c: v[v.index <= common_end] for c, v in fresh_map.items()}
+                        if min(len(v) for v in aligned_map.values()) >= self._cs_neutral_cfg.warmup:
+                            bar_hour = int(common_end.timestamp()) // 3600
+                            new_targets, new_meta = compute_live_cs_neutral_targets(
+                                aligned_map,
+                                self._cs_neutral_cfg,
+                                premium_map=prem_map,
+                                funding_map=fund_map,
+                                symbol_suffix="/USDT",
+                            )
+                            with self._lock:
+                                if new_targets:
+                                    self._cs_neutral_targets = new_targets
+                                    self._last_cs_neutral_closed_hour = bar_hour
+                                self._cs_neutral_meta = new_meta
+                self._last_cs_neutral_ts = time.monotonic()
+            except Exception:  # noqa: BLE001
+                with self._lock:
+                    self._cs_neutral_meta = {"reason": "fetch_error"}
+                self._last_cs_neutral_ts = time.monotonic()
+            finally:
+                self._cs_neutral_fetching = False
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -4404,6 +4635,7 @@ class DashboardState:
                 # Drive real-time strategies against live market prices!
                 self._refresh_live_trades_async(exchange)
                 self._refresh_futures_pro_targets_async()
+                self._refresh_cs_neutral_targets_async()
                 self._refresh_whale_from_micro()
                 self._refresh_whale_flow_async()
                 with self._lock:
@@ -4412,6 +4644,8 @@ class DashboardState:
                     fpro_crowding_copy = dict(self._futures_pro_crowding_info)
                     fpro_stops_copy = {k: dict(v) for k, v in self._futures_pro_stops.items()}
                     fusion_copy = dict(self._fusion_targets)
+                    cs50_copy = dict(self._cs_neutral_targets)
+                    cs50_meta_copy = dict(self._cs_neutral_meta)
                     whale_copy = dict(self._whale_signals)
                 self._engine.on_market_tick(
                     self._prices,
@@ -4421,6 +4655,8 @@ class DashboardState:
                     futures_pro_crowding=fpro_crowding_copy,
                     futures_pro_stops=fpro_stops_copy,
                     fusion_targets=fusion_copy,
+                    cs_neutral_targets=cs50_copy,
+                    cs_neutral_meta=cs50_meta_copy,
                     whale_signals=whale_copy,
                     micro_closes_1m=self._collect_micro_closes_1m(),
                     exchange=exchange,
@@ -4481,6 +4717,8 @@ class DashboardState:
                 fpro_crowding_copy = dict(self._futures_pro_crowding_info)
                 fpro_stops_copy = {k: dict(v) for k, v in self._futures_pro_stops.items()}
                 fusion_copy = dict(self._fusion_targets)
+                cs50_copy = dict(self._cs_neutral_targets)
+                cs50_meta_copy = dict(self._cs_neutral_meta)
                 whale_copy = dict(self._whale_signals)
             self._engine.on_market_tick(
                 self._prices,
@@ -4490,6 +4728,8 @@ class DashboardState:
                 futures_pro_crowding=fpro_crowding_copy,
                 futures_pro_stops=fpro_stops_copy,
                 fusion_targets=fusion_copy,
+                cs_neutral_targets=cs50_copy,
+                cs_neutral_meta=cs50_meta_copy,
                 whale_signals=whale_copy,
                 micro_closes_1m=self._collect_micro_closes_1m(),
                 exchange=None,
