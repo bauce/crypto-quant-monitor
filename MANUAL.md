@@ -1,6 +1,6 @@
 # Quant 本地量化研究与监控台使用手册
 
-本手册涵盖 `/Users/harv3y/Documents/quant` 项目的环境启动、本地监控网页使用、策略回测运行、代码开发与常见排错。完整学习路线请配合 [ROADMAP.md](./ROADMAP.md) 使用。
+本手册涵盖 `/Users/harv3y/Documents/quant` 项目的环境启动、轻量化运行时配置、监控网页使用、策略回测实证与常见排错。完整演进路线请配合 [ROADMAP.md](./ROADMAP.md) 使用。
 
 ---
 
@@ -9,136 +9,211 @@
 ```text
 quant/
 ├── pyproject.toml                  # 项目与依赖配置（uv + Python 3.12）
-├── ROADMAP.md                      # 四阶段量化学习与实战打卡路线图
+├── Dockerfile                      # 云端容器化部署配置（内设 QUANT_STATE_DIR=/data）
+├── README.md                       # 项目概览与云部署环境变量说明
+├── ROADMAP.md                      # 量化研究与实盘演进路线图
 ├── MANUAL.md                       # 本使用手册
 ├── scripts/
-│   ├── run_web.py                  # 启动本地监控网页（前端 + 后端一体化）
+│   ├── run_web.py                  # 启动监控网页（FastAPI + WebSocket 前后端一体化）
+│   ├── fetch_futures_data.py       # 增量拉取 18 币种 Binance 永续 K 线、资金费率与交易规则
+│   ├── run_futures_pro.py          # FuturesPro V5 高拟真回测与 5 折 Walk-Forward 审计
+│   ├── tune_futures_pro.py         # 粗筛 + 细调参数搜索脚本
+│   ├── audit_strategies.py         # 多策略扣费实证对比审计
+│   ├── audit_whale_radar.py        # 5 维度主力雷达评分分层回测审计
+│   ├── audit_live_scalpers.py      # 短周期实盘/模拟盘策略损耗诊断
 │   └── run_demo.py                 # 命令行运行网格 & 配对交易回测演示
 ├── src/quant/
 │   ├── config.py                   # 交易所、费率、滑点与数据路径配置
 │   ├── data/fetcher.py             # ccxt 历史 K 线抓取 + Parquet 缓存 + 离线合成数据
-│   ├── backtest/metrics.py         # 绩效评估（CAGR、Sharpe、Sortino、MaxDD、Calmar）
+│   ├── backtest/
+│   │   ├── futures_engine.py       # 零前视高拟真永续合约组合回测引擎（资金费/滑点/延迟/爆仓校验）
+│   │   ├── coarse_screen.py        # FuturesProCoarseScreener 向量化快速粗筛引擎（1e-12 对齐）
+│   │   ├── maker_queue.py          # Post-Only Maker 挂单排队成交建模
+│   │   ├── monte_carlo.py          # Bootstrap / 路径随机化鲁棒性检验
+│   │   └── metrics.py              # 绩效评估（CAGR、Sharpe、Sortino、MaxDD、Calmar）
+│   ├── realtime/
+│   │   ├── micro_feed.py           # 5 大主流币实时微观结构采集（默认 BTC/ETH/SOL/BNB/XRP，轻量化 kline_1m + forceOrder）
+│   │   ├── whale_scoring.py        # 5 维度机构主力资金评分与动向标签
+│   │   └── labeling.py             # 5m/15m/1h 信号校准账本自动回填与统计
 │   ├── strategies/
+│   │   ├── futures_pro.py          # FuturesPro V5 三引擎趋势组合（含 1h 只减不加通道）
+│   │   ├── fusion.py               # Fusion V1 多因子自适应融合（趋势 + 均值回归 + Kalman）
+│   │   ├── funding_arb.py          # 跨币高费率资金费套利
 │   │   ├── grid.py                 # 等差 / 等比现货网格策略回测器
-│   │   └── pairs.py                # 协整检验 + 无未来函数滚动 Z-Score 配对交易回测器
+│   │   └── pairs.py                # 协整检验 + 因果滚动 Z-Score 配对交易回测器
 │   └── web/
-│       ├── server.py               # FastAPI 后端路由（托管前端与 /api/* 接口）
-│       ├── state.py                # 实时行情拉取、API 凭证管理与策略监控状态
-│       └── static/                 # 前端页面（index.html / styles.css / app.js）
-├── tests/
-│   ├── test_backtest.py            # 回测指标、网格与零未来函数单元测试
-│   └── test_web.py                 # 监控台后端接口单元测试
+│       ├── server.py               # FastAPI 路由、Basic/Session 鉴权守卫与 /ws/snapshot 推送
+│       ├── state.py                # 实时行情拉取、数据库持久化、微观采集调度与风控状态
+│       ├── live_engine.py          # 多策略实时执行引擎、Maker 追单、保护止损与账本记账
+│       ├── database.py             # SQLite / PostgreSQL / MySQL 统一 ORM 持久化层
+│       ├── reconciler.py           # 交易所持仓对账与 Binance Algo 孤儿条件单清理
+│       ├── risk_notify.py          # 账户级熔断控制与 TG/飞书/钉钉/企微 Webhook 推送
+│       ├── ws_feed.py              # 3s `@markPrice` 公开行情 WebSocket 订阅
+│       └── static/                 # 前端页面与 PWA 静态资源（index.html / styles.css / app.js / service-worker.js）
+├── tests/                          # pytest 完整单元测试集（256+ 用例）
 └── data/raw/                       # 自动生成的本地行情 Parquet 缓存（已加入 .gitignore）
 ```
 
 ---
 
-## 2. 环境准备与日常启动
+## 2. 环境准备、启动与轻量化环境变量
 
 ### 2.1 首次/更新安装依赖
 ```bash
 cd /Users/harv3y/Documents/quant
-uv sync --python 3.12
+uv sync --dev
 ```
 
-### 2.2 启动本地监控网页（前端 + 后端一体化）
+### 2.2 启动监控网页（前后端一体化）
 前端静态文件由 FastAPI 直接托管，**只需一条命令**：
 ```bash
 cd /Users/harv3y/Documents/quant
-uv run python scripts/run_web.py
+.venv/bin/python scripts/run_web.py
 ```
 浏览器打开：**http://127.0.0.1:8000**（终端按 `Ctrl + C` 停止）。
 
 - **指定端口**（如 `8000` 被占用）：
   ```bash
-  uv run python scripts/run_web.py --port 8001
+  .venv/bin/python scripts/run_web.py --port 8001
   ```
 - **开发热重载模式**（改完 Python 后端代码自动重启）：
   ```bash
-  uv run uvicorn quant.web.server:app --host 127.0.0.1 --port 8000 --reload
+  .venv/bin/uvicorn quant.web.server:app --host 127.0.0.1 --port 8000 --reload
   ```
-  > 修改前端 `src/quant/web/static/` 下的文件后，直接刷新浏览器即可生效。
+  > 若修改前端 `src/quant/web/static/` 下的资源并启用了 PWA Service Worker，需同步递增 `index.html` 的资源版本号或 `service-worker.js` 缓存版本并强刷浏览器。
 
-### 2.3 启动 JupyterLab（画图与数据分析）
-```bash
-cd /Users/harv3y/Documents/quant
-uv run jupyter lab
-```
+### 2.3 运行与性能调优环境变量
+
+系统默认已启用**「轻量化套餐」**：公开行情改为 3s `@markPrice`、`FuturesPro`/`Fusion` 权重整点缓存、`micro_feed` 保留 `kline_1m` + `forceOrder` 并将 `depth20@100ms`/`aggTrade`/`bookTicker` 默认关闭（由 1m K 线主动买入额推导 CVD），在不丢失 `micro_bars` 后台数据采集的前提下大幅降低下行带宽与闲置 CPU 占用。可通过以下环境变量按需微调：
+
+| 环境变量 | 默认值 | 用途 |
+| :--- | :--- | :--- |
+| `QUANT_WORKER_INTERVAL_SEC` | `5.0` | 后端主循环步进间隔（秒，最小 `0.5`） |
+| `QUANT_WS_PUSH_SEC` | `2.5` | `/ws/snapshot` 前端推送间隔（秒，最小 `0.5`） |
+| `QUANT_ENABLE_MICRO_FEED` | `1` | 是否启动微观采集流（设 `0` 可完全关闭 `micro_feed`） |
+| `QUANT_MICRO_SYMBOLS` | `BTC/USDT,ETH/USDT,SOL/USDT,BNB/USDT,XRP/USDT` | 微观采集币种列表（逗号分隔） |
+| `QUANT_MICRO_HEAVY_STREAMS` | `0` | 设 `1` 可恢复订阅 `depth20@100ms` / `aggTrade` / `bookTicker` |
+| `DASHBOARD_PASSWORD` | 未设置 | 公网/云端部署访问密码（设置后未登录为公开只读模式） |
+| `DASHBOARD_USER` | `admin` | 登录用户名 |
+| `QUANT_STATE_DIR` | `.` | 状态与 SQLite 数据目录（Docker 内默认 `/data`） |
+| `DATABASE_URL` | `sqlite:///<QUANT_STATE_DIR>/quant.db` | 数据库连接串（支持 SQLite / PostgreSQL / MySQL） |
+| `QUANT_TIMEZONE` / `TZ` | `Asia/Shanghai` | 日志与日报展示时区 |
 
 ---
 
-## 3. 本地监控网页使用指南
+## 3. 监控网页使用指南
 
-### 3.1 两种运行模式
-| 模式 | 触发方式 | 大盘行情来源 | 盈利 / 持仓 / 策略日志 |
+### 3.1 运行模式与只读权限锁
+
+| 模式 | 触发方式 | 行情与持仓来源 | 发单行为 |
 | :--- | :--- | :--- | :--- |
-| **演示模式（Demo）** | 默认打开，或点击「切回演示模式」 | **真实交易所公开行情**（Binance，自动回退 OKX/Bybit，无需 API Key） | 本地模拟数据 |
-| **实时 API 模式（Live）** | 填入交易所 API Key & Secret 并点击「连接交易所」 | 所选交易所实时行情 | **交易所真实账户余额与估值** |
+| **演示模式（Demo）** | 默认打开，或未连接交易所 API 时 | Binance 公开实时行情（自动回退 OKX/Bybit） | 仅本地模拟计算与账本记录 |
+| **模拟盘 API 模式（Testnet）** | 勾选 `Testnet / 模拟盘` 并连接交易所 API | 交易所 Testnet / Demo 账户实时余额与持仓 | 受「模拟盘/实盘API发单」开关控制，支持真实发送测试网订单 |
+| **实盘 API 模式（Mainnet）** | 取消勾选 `Testnet / 模拟盘` 并连接实盘 API | 交易所真实账户余额、持仓与挂单 | 受「模拟盘/实盘API发单」开关控制，可真实发单、撤单与平仓 |
 
-> 页面默认 **每 1 秒自动刷新一次**；大盘卡片右上角会实时标注当前数据源（例如 `BINANCE 实时公开行情`）。
+- **只读访问锁**：当环境变量配置了 `DASHBOARD_PASSWORD` 且尚未登录时，顶部显示 `🔒 登录`，页面自动隐藏「⚙️ 设置」并锁定所有策略操作、资金分配、交易开关等写操作按钮（未登录点击不会弹出意外提示），仅允许只读查看净值、行情、持仓与日志。点击 `🔒 登录` 输入密码即可解锁控制权限。
+- **API 凭证安全**：勾选「记住配置」后密钥加密/掩码保存在当前配置的数据库 `app_settings` 表中；所有 `/api/*` 与 WebSocket 响应中 API Key / Secret 一律掩码回显。
 
-### 3.2 填写交易所 API 的安全规范
-1. **权限最小化**：在交易所创建 API Key 时，**强烈建议仅勾选「读取 / Read-Only」权限**，**绝对不要勾选「提币 / Withdraw」权限**。
-2. **先用模拟盘测试**：建议先勾选页面里的 `Testnet / 模拟盘` 开关，用交易所测试网 Key 验证流程。
-3. **凭证存储位置**：API Key / Secret 仅保存在你本机后端进程的内存中，**不会写入磁盘，也不会明文回显到网页**；关闭终端进程或点击「切回演示模式」后立即清空。
-4. **OKX 用户注意**：OKX 除了 Key 和 Secret 外，还需填写创建 API 时设置的 `Passphrase`。
-5. **网络代理**：如所在网络无法直连 Binance/OKX，可在页面「代理地址」栏填入本地代理（如 `http://127.0.0.1:7890`）。
+### 3.2 顶部「⚙️ 设置」四标签详解
 
-### 3.3 界面核心模块说明
-- **顶部 KPI 卡片**：实时显示总权益（USDT）、今日盈亏与涨跌幅、夏普比率、最大回撤、累计手续费损耗。
-- **实时净值曲线 & 账户资产**：展示动态净值走势以及各币种可用/冻结余额、USDT 估值与未实现盈亏。
-- **大盘实时行情**：监控 `BTC/USDT`、`ETH/USDT`、`SOL/USDT`、`BNB/USDT`、`ARB/USDT`、`OP/USDT` 的最新价、24h 涨跌幅、高低点、成交额、资金费率与迷你走势图。
-- **策略执行监控 & 日志**：展示网格、配对交易、资金费率套利策略的运行状态与实时信号，支持一键「启动 / 暂停」及最近 50 条成交记录流。
+点击顶部 `⚙️ 设置` 可切换四个配置页签：
+
+1. **API 配置**：
+   - 配置交易所（Binance / OKX / Bybit）、账户类型（U 本位永续合约 `Futures`）、合约杠杆（`1x–20x`）、API Key / Secret / Passphrase（OKX 必填）与可选代理（如 `http://127.0.0.1:7890`）。
+   - 支持「连接交易所」「断开并清除保存」，以及位于本页签内的 **「全平清零」** 危险操作按钮。
+2. **风控通知**：
+   - 设置**单日最大亏损熔断（%）**、**账户最大总回撤熔断（%）**，勾选是否启用总风控、熔断后自动全停策略与成交通知推送。
+   - 支持 Telegram Bot（可直接填 Bot Token 或完整 URL + Chat ID）、飞书 Feishu、钉钉 DingTalk、企业微信 WeCom 与通用 JSON Webhook，提供「测试推送」与「解除熔断」。
+3. **数据库**：
+   - 支持 PostgreSQL、MySQL、SQLite 连接串配置；支持勾选「迁移现有数据到新数据库」，点击 **「测试并保存」即时热生效（无需重启服务）**；另提供「重启后端服务」按钮用于需要清理进程的场景。
+4. **策略管理**：
+   - 独立开关各个策略在主页面的**显示与启用状态**。
+   - 关闭某个策略时，系统会自动暂停该策略并平掉其名下持仓（保留历史记录与后台大盘采集），随后主页面不再显示该策略卡片，且后端 `on_market_tick` 会自动跳过已关闭且空仓 `0%` 的策略以节省 CPU。
+
+### 3.3 策略控制栏与三类「平仓 / 休息 / 清零」动作对比
+
+页面上方策略控制栏内置鼠标悬停提示（Popover），**切勿混淆以下三个按钮**：
+
+| 按钮位置与名称 | 后端接口 | 平仓 & 撤单 | 运行中策略状态 | 历史盈亏 & 成交账本 | API / 数据库 / 推送配置 | 后台行情 & 微观采集 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 策略栏 **「一键全平」** | `POST /api/positions/flatten` | 全部平仓 + 撤挂单 | **保持不变（不暂停）** | 完整保留 | 完整保留 | 继续采集 |
+| 策略栏 **「🛋️ 一键躺平」** | `POST /api/flat-and-rest` | 全部平仓 + 撤挂单 | **全部暂停** | 完整保留 | 完整保留 | 继续采集 |
+| ⚙️ 设置 → API 配置 **「全平清零」** | `POST /api/reset` | 全部平仓 + 撤挂单 | **全部暂停** | **清空重置** | **完整保留** | **继续采集** |
+
+- **策略默认资金与防损耗保护**：
+  - 核心实证策略：**`FuturesPro V5 多周期趋势组合`**（`futures-pro-v4`，默认 50% 分配）与 **`跨币高费率资金费套利`**（`funding-btc`，默认 2% 分配）。
+  - 仅观察信号源：**`主力资金跟庄策略`**（`whale-flow-pro`）与 **`Fusion V1`**（`fusion-pro`）默认 `0%` 资金，用于实时信号观察与校准验证。
+  - 负期望 / 未通过扣费实证的短周期策略（`leader-rotation`、`ema-cross-btc`、`breakout-sol`、`breakout-btc`、`grid-eth`、`mr-sol`、`pairs-eth-btc`）默认锁定 `0%` 资金（`[仅观察·0%资金]`），防止高频手续费磨损。
+- **仓位对账与孤儿单清理**：持仓面板提供 **「仓位对账」**（`POST /api/reconcile`）比对引擎账本与交易所真实持仓；挂单面板提供 **「🧹 检测孤儿条件单」**，可扫描并一键清理残留的 Binance Algo 条件止损单。
+
+### 3.4 核心面板与实时诊断接口
+
+- **KPI 双口径分离**：严格区分「账户总权益 (USDT)」与「运行中策略盈亏 (Active PnL)」，并展示今日净值变动、24h 领涨风向标与累计手续费。
+- **实时净值曲线 & 30 天实战归因**：支持 `实时 / 24H / 7D / 30D` 净值切换；归因表统计各策略近 30 天成交数、胜率、盈亏比、Maker 成率及累计净盈亏。
+- **移动端适配与 PWA**：支持底部四栏切换（总览 / 行情 / 策略 / 日志）与「添加到主屏幕」。
+- **微观采集与校准诊断接口（只读 JSON）**：
+  - `GET /api/realtime/micro`：查看 `micro_feed` 各币种流状态与 1m 微观特征；
+  - `GET /api/realtime/ledger`：查看 `signal_ledger` 最近采集的信号样本；
+  - `GET /api/realtime/calibration`：查看 5m / 15m / 1h 分评分档位胜率与收益校准统计。
 
 ---
 
-## 4. 策略回测与研究指南
+## 4. 策略回测、历史数据与实证审计指南
 
-### 4.1 离线演示回测（无需网络）
+### 4.1 拉取真实 18 币种永续合约历史数据
 ```bash
-uv run python scripts/run_demo.py --offline
-```
-会使用合成的震荡序列和协整双资产序列，一键对比**等差网格**、**等比网格**和**滚动 Z-Score 配对交易**的绩效指标。
-
-### 4.2 真实历史数据回测（ccxt + Parquet 缓存）
-```bash
-# 直连拉取 Binance 历史 1h K 线（自动缓存到 data/raw/，下次秒开）
-uv run python scripts/run_demo.py --live-data --exchange binance
-
-# 如需切换 OKX 或使用代理
-uv run python scripts/run_demo.py --live-data --exchange okx --proxy http://127.0.0.1:7890
+# 拉取 Binance 18 大主流永续 1h/15m K 线、8h 资金费率及交易所精度规则（增量缓存至 data/raw/futures/）
+.venv/bin/python scripts/fetch_futures_data.py
 ```
 
-### 4.3 核心策略参数说明
-- **网格策略**（`src/quant/strategies/grid.py` → `GridConfig`）：
-  - `lower_price` / `upper_price`：网格价格上下边界。
-  - `num_grids`：网格数量（格数越多成交越密，但单格利润越薄，需注意 Maker 手续费磨损）。
-  - `mode`：`"arithmetic"`（等差）或 `"geometric"`（等比，推荐用于波动大的币种）。
-  - `stop_loss_pct`：可选组合止损线（如 `0.15` 表示权益回撤 15% 时清仓止损）。
-- **配对交易策略**（`src/quant/strategies/pairs.py` → `PairsConfig`）：
-  - `lookback`：滚动 OLS 计算对冲比例 $\beta$ 与价差均值/标准差的窗口长度（单位：K 线根数）。
-  - `entry_z` / `exit_z` / `stop_z`：开仓（如 `2.0`）、平仓（如 `0.5`）、协整破裂止损（如 `4.0`）的 Z-Score 阈值。
-  - 引擎采用严格因果滚动窗口，已通过单元测试确保**零未来函数（Zero Look-Ahead Bias）**。
+### 4.2 FuturesPro V5 高拟真回测与实证审计
+```bash
+# 18 币种 Taker/Maker 分档损耗 + 5 折 Walk-Forward + 零前视审计
+.venv/bin/python scripts/run_futures_pro.py
+
+# 向量化粗筛与参数网格搜索
+.venv/bin/python scripts/tune_futures_pro.py
+
+# 对比全市场短周期策略扣费实证表现
+.venv/bin/python scripts/audit_strategies.py
+
+# 主力雷达分层校准审计
+.venv/bin/python scripts/audit_whale_radar.py
+```
+
+### 4.3 离线网格 & 配对演示回测
+```bash
+.venv/bin/python scripts/run_demo.py --offline
+```
+
+### 4.4 核心策略参数说明
+- **FuturesPro V5**（`src/quant/strategies/futures_pro.py` → `FuturesProConfig`）：
+  - `rebalance_every = 24`：常规每 24 根 1h K 线执行开仓、加仓与常规调仓，显著降低换手与双边手续费磨损。
+  - `fast_reduce_every = 1`：**1h「只减不加」快速退出通道**（默认开启）：在两次 24h 常规调仓之间按小时检查各子引擎信号——只允许减仓、止损平仓或随波动率收缩降杠杆，禁止在非调仓整点新开仓或加仓。
+  - 三子引擎联合配置：对齐动量（`TSMOM 7d/14d/21d`）、14 日吊灯突破（`Chandelier`）、6h/8h 因果超级趋势（`Supertrend`），叠加 BTC 宏观趋势与逆波动率定仓，保证总杠杆不超过 `max_total_lev`。
+- **网格策略**（`src/quant/strategies/grid.py` → `GridConfig`）：支持 `"arithmetic"` 等差 / `"geometric"` 等比网格及 `stop_loss_pct` 组合止损。
+- **配对交易策略**（`src/quant/strategies/pairs.py` → `PairsConfig`）：严格因果滚动 OLS 对冲比例 + `entry_z` / `exit_z` / `stop_z` 止损。
 
 ---
 
-## 5. 代码检查、测试与常见问题
+## 5. 代码检查、测试与常见排错
 
 ### 5.1 运行代码检查与单元测试
-每次修改代码后，建议运行：
 ```bash
-uv run ruff check src tests scripts
-uv run pytest -v
+.venv/bin/ruff check src tests scripts
+.venv/bin/pytest -q
 ```
 
 ### 5.2 常见排错
-1. **提示 `Address already in use`（端口被占用）**
-   - 换个端口启动：`uv run python scripts/run_web.py --port 8001`
-   - 或查找并关闭占用 8000 端口的进程：`lsof -i :8000`
-2. **大盘显示「离线模拟数据（未连接外网行情）」**
-   - 说明当前网络无法直连 Binance / OKX / Bybit 公开 API。在页面「代理地址」填入本地代理（如 `http://127.0.0.1:7890`）或在终端先设置环境变量 `export HTTPS_PROXY=http://127.0.0.1:7890` 后重启服务。
-3. **API 连接报错 `Invalid API-key, IP, or permissions`**
-   - 检查是否选错了 `Testnet / 模拟盘` 开关（实盘 Key 与模拟盘 Key 不通用）。
-   - 检查交易所后台是否绑定了 IP 白名单，或 Key/Secret 复制时带了多余空格。
-4. **如何扩展自定义监控币种？**
-   - 修改 `src/quant/web/state.py` 顶部的 `DEFAULT_SYMBOLS` 列表，重启服务即可。
+1. **`Address already in use`（端口被占用）**：
+   - 改用其它端口：`.venv/bin/python scripts/run_web.py --port 8001`
+   - 或检查占用进程：`lsof -i :8000`
+2. **公网部署后按钮点不动 / 设置按钮消失**：
+   - 这是因为配置了 `DASHBOARD_PASSWORD` 后页面默认处于**未登录只读保护态**。点击右上角 `🔒 登录` 输入用户名与密码即可解锁全部设置与交易按钮。
+3. **云端服务器下行流量或 CPU 占用偏高**：
+   - 检查环境变量，确认未误开启 `QUANT_MICRO_HEAVY_STREAMS=1`（默认 `0` 仅保留 `kline_1m` + `forceOrder`）；若只需长周期趋势且不统计 1m 微观指标，可将 `QUANT_ENABLE_MICRO_FEED=0` 并适当调大 `QUANT_WORKER_INTERVAL_SEC`（如 `10.0`~`15.0`）。
+   - 在「⚙️ 设置 → 策略管理」中关闭不需要展示和监控的策略卡片，后台 `on_market_tick` 会自动跳过已关闭的空仓策略。
+4. **API 连接报错 `Invalid API-key, IP, or permissions`**：
+   - 确认 `Testnet / 模拟盘` 开关与所填密钥类型一致（模拟盘 Key 与实盘 Key 不通用），并检查交易所后台 IP 白名单与代理地址。
+5. **大盘显示连接异常或无行情**：
+   - 在「⚙️ 设置 → API 配置 → 代理地址」填写本地/云端代理，或通过 `HTTPS_PROXY` 环境变量转发网络，同时确保部署服务器不在 Binance 限制地区。

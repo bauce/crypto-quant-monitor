@@ -1,40 +1,40 @@
-# Crypto 量化交易学习与实战路线图（中性 / 套利 / 网格方向）
+# Crypto 量化交易研究与实战路线图
 
-本仓库采用 **「研究先行 → 严格回测 → 模拟盘验证 → 小资金实盘」** 的四阶段演进路线。每完成一个里程碑，建议在对应清单打勾并记录复盘笔记。
+本仓库采用 **「研究先行 → 零前视高拟真回测 → 微观校准与模拟盘验证 → 实盘与风控迭代」** 的演进路线。以下标记涵盖已落地工程基建与持续迭代中的实盘验证清单。
 
 ---
 
-## Stage 0：量化基础与 Crypto 市场微观结构（第 1–2 周）
+## Stage 0：量化基础与零前视回测基建
 
-- [ ] 理解限价单（Maker）与市价单（Taker）的撮合机制及费率差异
-- [ ] 理解永续合约（Perpetual Futures）的资金费率（Funding Rate）与标记价格（Mark Price）
-- [ ] 掌握核心绩效指标的计算与含义：CAGR、Sharpe、Sortino、Max Drawdown、Calmar
-- [ ] 牢记并识别回测三大陷阱：未来函数（Look-ahead Bias）、过拟合（Overfitting）、幸存者偏差（Survivorship Bias）
-- [ ] 使用 `uv run python scripts/run_demo.py --offline` 跑通离线回测闭环
+- [x] 建立标准化绩效评估体系：CAGR、Sharpe、Sortino、Max Drawdown、Calmar（`src/quant/backtest/metrics.py`）
+- [x] 构建零前视高拟真永续合约回测引擎：纳入 Taker/Maker 分档手续费、滑点、执行延迟、真实 8h 资金费率、最小名义价值与杠杆爆仓校验（`src/quant/backtest/futures_engine.py`）
+- [x] 落地自动化前视偏差审计：`verify_zero_lookahead` 与 `verify_extension_invariance` 前缀不变性校验
+- [x] 跑通离线回测演示：`scripts/run_demo.py --offline`
 
-## Stage 1：本地数据管线、回测基建与网格策略（第 3–4 周）
+## Stage 1：多币种历史数据管线、网格与统计套利
 
-- [ ] 配置网络/代理并拉取 `BTC/USDT`、`ETH/USDT` 至少 1 年 1h 历史 K 线缓存至 `data/raw/`
-- [ ] 对比**等差网格**与**等比网格**在不同波动率行情下的表现与手续费占比
-- [ ] 实现参数敏感性分析（格数、区间宽度、手续费率对夏普与回撤的影响）
-- [ ] 探索动态网格改进：基于 ATR 设定格距、破位止损与动态移网
+- [x] 搭建 18 大主流永续合约（`BTC/ETH/SOL/...`）增量 Parquet 数据管线，同步拉取 `1h/15m` OHLCV、真实 8h Funding Rate 与交易所 `LOT_SIZE` / `MIN_NOTIONAL` 规则（`scripts/fetch_futures_data.py`）
+- [x] 实现等差/等比动态网格回测器（`src/quant/strategies/grid.py`）与因果滚动 OLS 配对协整回测器（`src/quant/strategies/pairs.py`）
+- [x] 实现跨币高费率资金费套利引擎与组合回测（`src/quant/strategies/funding_arb.py`）
+- [x] 完成短周期剥头皮策略全量扣费审计，确认高频策略负期望特征并在实盘引擎默认锁定 `0%` 防磨损（`scripts/audit_strategies.py`）
 
-## Stage 2：统计套利、配对交易与资金费率套利（第 5–8 周）
+## Stage 2：多周期趋势组合与向量化实证筛选
 
-- [ ] 对主流同赛道币对（如 `ETH/BTC`、`OP/ARB`、`SOL/AVAX`）批量运行 Engle-Granger 协整检验
-- [ ] 对比静态 OLS、滚动 OLS（Rolling OLS）与卡尔曼滤波（Kalman Filter）估计的对冲比例稳定性
-- [ ] 实现样本外滚动验证（Walk-Forward Validation），防止 Z-Score 阈值过拟合
-- [ ] 研究**期现/资金费率套利**：拉取永续合约历史 Funding Rate，测算现货多 + 永续空的年化收益与保证金占用
+- [x] 构建 **FuturesPro V5** 三引擎组合：7d/14d/21d 对齐动量（TSMOM）+ 14 日吊灯突破（Chandelier）+ 6h/8h 因果超级趋势（Supertrend）+ BTC 宏观过滤（`src/quant/strategies/futures_pro.py`）
+- [x] 落地向量化粗筛引擎 `FuturesProCoarseScreener`（`src/quant/backtest/coarse_screen.py`）与 5 折 Walk-Forward 样本外验证（`scripts/run_futures_pro.py`），与事件回测保持 `1e-12` 精度一致
+- [x] 实现 18 币种 12 变体消融实验与 **2a：`1h` 只减不加快速风控减仓通道**（`fast_reduce_every=1`），在保持 24h 低换手开/加仓的同时降低最大回撤与换手率
+- [x] 补充 Post-Only Maker 排队成交模型（`src/quant/backtest/maker_queue.py`）与 Monte Carlo 鲁棒性评估（`src/quant/backtest/monte_carlo.py`）
 
-## Stage 3：事件驱动模拟盘（Paper Trading）与风控体系（第 9–12 周）
+## Stage 3：微观结构采集、主力雷达校准与事件驱动监控台
 
-- [ ] 接入交易所 Testnet（Binance Futures Testnet / OKX Demo Trading）WebSocket 实时行情
-- [ ] 将策略改造为事件驱动架构，保证回测与模拟盘共用同一套信号生成逻辑
-- [ ] 补齐风控模块：单策略仓位上限、日内最大回撤熔断（Kill Switch）、断线重连与持仓对账
-- [ ] 接入结构化日志与 Telegram / 飞书告警通知
+- [x] 上线 5 维度机构主力雷达（`src/quant/realtime/whale_scoring.py`）与 BTC/ETH 微观采集流 `micro_feed`（`src/quant/realtime/micro_feed.py`）
+- [x] 构建 `micro_bars` + `signal_ledger` 数据库持久化与 `5m/15m/1h` 自动回填校准接口（`src/quant/realtime/labeling.py`、`/api/realtime/calibration`）
+- [x] 落地 **轻量化采集套餐**：`micro_feed` 默认保留 `kline_1m` + `forceOrder` 并从 K 线主动买入额推导 CVD，剔除高带宽 `depth20@100ms`/`aggTrade`/`bookTicker`，公开行情切换 3s `@markPrice`，并支持环境变量精细调控
+- [x] 完成 Web 监控台与双模执行引擎：支持 Testnet 与真实账户接入、Post-Only Maker 追单、账户级风控熔断（TG/飞书/钉钉/企微推送）、仓位对账与 Binance Algo 孤儿单清理
+- [x] 完善防混淆交互与配置体系：「一键全平」vs「🛋️ 一键躺平」vs「全平清零」分层语义（悬停 Popover 提示）、`⚙️ 设置` 四页签（API / 风控通知 / 数据库热迁移 / 策略显隐管理）与 `DASHBOARD_PASSWORD` 只读保护
 
-## Stage 4：小资金实盘与多策略组合（第 13 周+）
+## Stage 4：实盘跟踪、执行审计与策略持续演进
 
-- [ ] 使用可完全承受亏损的极小资金上线运行 2–4 周
-- [ ] 每周做实盘成交滑点与回测理论成交的偏差审计（Execution Audit）
-- [ ] 组合低相关性策略（资金费率套利 + 配对交易 + 轻仓网格），持续监控组合夏普与回撤
+- [ ] 持续积累轻量化 `micro_bars`（1m 级别 K 线与爆仓流）与 `signal_ledger` 样本，定期使用 `/api/realtime/calibration` 与 `scripts/audit_whale_radar.py` 评估主力雷达各评分段真实期望
+- [ ] 在模拟盘或极小资金实盘环境下按周统计 **理论信号价 vs 实际成交均价** 滑点偏差与 Maker 成率（结合 30 天归因表）
+- [ ] 跟踪 **FuturesPro V5 + 1h 快速减仓通道 (`fast_reduce_every=1`)** 与 **跨币高费率资金费套利** 实盘净值回撤与换手表现，再审慎评估卫星策略（如高位反向均值回归 / `Fusion V1`）的资金放开条件
