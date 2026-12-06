@@ -1,4 +1,4 @@
-"""Order-flow microstructure feed for BTC/ETH (Binance USDT-M public WebSocket).
+"""Order-flow microstructure feed for major coins (Binance USDT-M public WebSocket).
 
 By default runs in lightweight mode consuming two streams per symbol:
 
@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import os
 import threading
@@ -35,8 +36,12 @@ from dataclasses import dataclass, field
 
 import aiohttp
 
-MAINNET_WS_BASE = "wss://fstream.binance.com/stream?streams="
-TESTNET_WS_BASE = "wss://stream.binancefuture.com/stream?streams="
+logger = logging.getLogger(__name__)
+
+MAINNET_WS_BASE = "wss://fstream.binance.com/market/stream?streams="
+MAINNET_PUBLIC_WS_BASE = "wss://fstream.binance.com/public/stream?streams="
+TESTNET_WS_BASE = "wss://stream.binancefuture.com/market/stream?streams="
+TESTNET_PUBLIC_WS_BASE = "wss://stream.binancefuture.com/public/stream?streams="
 
 _BIG_TRADE_LOOKBACK = 400  # rolling trade count used for the large-trade quantile
 _CVD_WINDOWS = (1.0, 5.0, 60.0)
@@ -139,10 +144,17 @@ class MicroStructureFeed:
         rest_fallback: bool = True,
         rest_exchange: object | None = None,
         enable_heavy_streams: bool | None = None,
+        public_ws_base: str | None = None,
     ) -> None:
         self._symbols = list(symbols)
         self._proxy = proxy.strip() if proxy and proxy.strip() else None
         self._ws_base = ws_base
+        if public_ws_base is not None:
+            self._public_ws_base = public_ws_base
+        elif "/market/" in self._ws_base:
+            self._public_ws_base = self._ws_base.replace("/market/", "/public/", 1)
+        else:
+            self._public_ws_base = self._ws_base
         self._on_bar_close = on_bar_close
         self._rest_fallback = rest_fallback
         self._rest_exchange = rest_exchange
@@ -159,23 +171,29 @@ class MicroStructureFeed:
         self._stream_to_sym: dict[str, str] = {
             s.replace("/", "").upper(): s for s in self._symbols
         }
-        parts: list[str] = []
+        market_parts: list[str] = []
+        public_parts: list[str] = []
         for s in self._symbols:
             low = s.replace("/", "").lower()
             if self._enable_heavy_streams:
-                parts += [
+                market_parts += [
                     f"{low}@aggTrade",
+                    f"{low}@forceOrder",
+                    f"{low}@kline_1m",
+                ]
+                public_parts += [
                     f"{low}@bookTicker",
                     f"{low}@depth20@100ms",
-                    f"{low}@forceOrder",
-                    f"{low}@kline_1m",
                 ]
             else:
-                parts += [
+                market_parts += [
                     f"{low}@forceOrder",
                     f"{low}@kline_1m",
                 ]
-        self._url = f"{self._ws_base}{'/'.join(parts)}"
+        self._url = f"{self._ws_base}{'/'.join(market_parts)}"
+        self._public_url: str | None = (
+            f"{self._public_ws_base}{'/'.join(public_parts)}" if public_parts else None
+        )
 
         self._lock = threading.Lock()
         self._states: dict[str, _SymState] = {s: _SymState(s) for s in self._symbols}
@@ -196,6 +214,14 @@ class MicroStructureFeed:
     @property
     def url(self) -> str:
         return self._url
+
+    @property
+    def public_url(self) -> str | None:
+        return self._public_url
+
+    @property
+    def urls(self) -> list[str]:
+        return [u for u in (self._url, self._public_url) if u]
 
     @property
     def proxy(self) -> str | None:
@@ -948,54 +974,92 @@ class MicroStructureFeed:
             with self._lock:
                 self._connected = False
 
-    async def _run_loop(self, stop_ev: threading.Event | None = None) -> None:
-        ev = stop_ev or self._stop_event
+    async def _consume_url(
+        self,
+        session: aiohttp.ClientSession,
+        url: str,
+        ev: threading.Event,
+        *,
+        is_primary: bool,
+        reset_book: bool,
+    ) -> None:
         backoff = 1.0
-        timeout = aiohttp.ClientTimeout(total=15.0)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            while not ev.is_set():
-                try:
-                    async with session.ws_connect(
-                        self._url, proxy=self._proxy, heartbeat=20.0
-                    ) as ws:
-                        with self._lock:
+        while not ev.is_set():
+            try:
+                async with session.ws_connect(
+                    url, proxy=self._proxy, heartbeat=20.0
+                ) as ws:
+                    with self._lock:
+                        if is_primary:
                             self._connected = True
+                        if reset_book:
                             for st in self._states.values():
                                 st.prev_bid = None
                                 st.prev_ask = None
-                        backoff = 1.0
-                        while not ev.is_set():
+                    backoff = 1.0
+                    while not ev.is_set():
+                        try:
+                            msg = await ws.receive(timeout=1.0)
+                        except TimeoutError:
+                            continue
+                        if msg.type == aiohttp.WSMsgType.TEXT:
                             try:
-                                msg = await ws.receive(timeout=1.0)
-                            except TimeoutError:
+                                parsed = json.loads(msg.data)
+                            except ValueError:
                                 continue
-                            if msg.type == aiohttp.WSMsgType.TEXT:
-                                try:
-                                    parsed = json.loads(msg.data)
-                                except ValueError:
-                                    continue
-                                if isinstance(parsed, dict):
-                                    self.ingest_message(parsed)
-                            elif msg.type in (
-                                aiohttp.WSMsgType.CLOSED,
-                                aiohttp.WSMsgType.CLOSE,
-                                aiohttp.WSMsgType.ERROR,
-                            ):
-                                break
-                except Exception:  # noqa: BLE001
-                    pass
-                finally:
-                    with self._lock:
+                            if isinstance(parsed, dict):
+                                self.ingest_message(parsed)
+                        elif msg.type in (
+                            aiohttp.WSMsgType.CLOSED,
+                            aiohttp.WSMsgType.CLOSE,
+                            aiohttp.WSMsgType.ERROR,
+                        ):
+                            break
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(
+                    "MicroStructureFeed WS reconnect (%s): %s",
+                    url.split("?")[0],
+                    exc,
+                )
+            finally:
+                with self._lock:
+                    if is_primary:
                         self._connected = False
+                    if reset_book:
                         for st in self._states.values():
                             st.prev_bid = None
                             st.prev_ask = None
-                if ev.is_set():
-                    break
-                end_t = time.monotonic() + backoff
-                while not ev.is_set() and time.monotonic() < end_t:
-                    await asyncio.sleep(0.2)
-                backoff = min(30.0, backoff * 2.0)
+            if ev.is_set():
+                break
+            end_t = time.monotonic() + backoff
+            while not ev.is_set() and time.monotonic() < end_t:
+                await asyncio.sleep(0.2)
+            backoff = min(30.0, backoff * 2.0)
+
+    async def _run_loop(self, stop_ev: threading.Event | None = None) -> None:
+        ev = stop_ev or self._stop_event
+        timeout = aiohttp.ClientTimeout(total=15.0)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            tasks = [
+                self._consume_url(
+                    session,
+                    self._url,
+                    ev,
+                    is_primary=True,
+                    reset_book=self._public_url is None,
+                )
+            ]
+            if self._public_url:
+                tasks.append(
+                    self._consume_url(
+                        session,
+                        self._public_url,
+                        ev,
+                        is_primary=False,
+                        reset_book=True,
+                    )
+                )
+            await asyncio.gather(*tasks)
 
 
 def is_sane_snapshot(snap: MicroSnapshot) -> bool:

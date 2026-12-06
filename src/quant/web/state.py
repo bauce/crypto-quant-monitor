@@ -119,6 +119,33 @@ DEFAULT_SYMBOLS = [
     "DOT/USDT",
 ]
 
+DEFAULT_MICRO_SYMBOLS = [
+    "BTC/USDT",
+    "ETH/USDT",
+    "SOL/USDT",
+    "BNB/USDT",
+    "XRP/USDT",
+]
+
+
+def _parse_micro_symbols() -> list[str]:
+    """Parse `QUANT_MICRO_SYMBOLS` comma-separated list, defaulting to 5 majors."""
+    raw = os.getenv("QUANT_MICRO_SYMBOLS", "").strip()
+    if not raw:
+        return list(DEFAULT_MICRO_SYMBOLS)
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in raw.split(","):
+        sym = part.strip().upper()
+        if not sym:
+            continue
+        if "/" not in sym and sym.endswith("USDT") and len(sym) > 4:
+            sym = f"{sym[:-4]}/USDT"
+        if sym not in seen:
+            seen.add(sym)
+            out.append(sym)
+    return out or list(DEFAULT_MICRO_SYMBOLS)
+
 _BASE_PRICES: dict[str, float] = {
     "BTC/USDT": 60000.0,
     "ETH/USDT": 1700.0,
@@ -518,8 +545,8 @@ class DashboardState:
             if self._enable_ws_feed
             else None
         )
-        # BTC/ETH order-flow microstructure feed (public streams, no keys needed).
-        self._micro_symbols = ["BTC/USDT", "ETH/USDT"]
+        # Major-coin order-flow microstructure feed (public streams, no keys needed).
+        self._micro_symbols = _parse_micro_symbols()
         enable_micro_feed = (
             (os.getenv("QUANT_ENABLE_MICRO_FEED", "1") or "1").strip().lower()
             not in {"0", "false", "no", "off"}

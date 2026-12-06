@@ -475,6 +475,8 @@ def test_get_calibration_returns_score_buckets_and_net_of_cost_ev() -> None:
 def test_micro_feed_default_lightweight_streams_and_heavy_toggle(monkeypatch) -> None:
     monkeypatch.delenv("QUANT_MICRO_HEAVY_STREAMS", raising=False)
     light = MicroStructureFeed(["BTC/USDT", "ETH/USDT"])
+    assert light.url.startswith("wss://fstream.binance.com/market/stream?streams=")
+    assert light.public_url is None
     for sym in ("btcusdt", "ethusdt"):
         assert f"{sym}@kline_1m" in light.url
         assert f"{sym}@forceOrder" in light.url
@@ -483,15 +485,81 @@ def test_micro_feed_default_lightweight_streams_and_heavy_toggle(monkeypatch) ->
         assert f"{sym}@bookTicker" not in light.url
 
     heavy = MicroStructureFeed(["BTC/USDT", "ETH/USDT"], enable_heavy_streams=True)
+    assert heavy.url.startswith("wss://fstream.binance.com/market/stream?streams=")
+    assert heavy.public_url is not None
+    assert heavy.public_url.startswith("wss://fstream.binance.com/public/stream?streams=")
     for sym in ("btcusdt", "ethusdt"):
-        for suffix in ("aggTrade", "bookTicker", "depth20@100ms", "forceOrder", "kline_1m"):
+        for suffix in ("aggTrade", "forceOrder", "kline_1m"):
             assert f"{sym}@{suffix}" in heavy.url
+        for suffix in ("bookTicker", "depth20@100ms"):
+            assert f"{sym}@{suffix}" not in heavy.url
+            assert f"{sym}@{suffix}" in heavy.public_url
 
     monkeypatch.setenv("QUANT_MICRO_HEAVY_STREAMS", "1")
     env_heavy = MicroStructureFeed(["BTC/USDT"])
-    assert "btcusdt@depth20@100ms" in env_heavy.url
     assert "btcusdt@aggTrade" in env_heavy.url
-    assert "btcusdt@bookTicker" in env_heavy.url
+    assert env_heavy.public_url is not None
+    assert "btcusdt@depth20@100ms" in env_heavy.public_url
+    assert "btcusdt@bookTicker" in env_heavy.public_url
+
+
+def test_micro_feed_routed_wrapped_payloads() -> None:
+    f = MicroStructureFeed(["BTC/USDT"], enable_heavy_streams=True)
+    base_ms = int(time.time() * 1000) // 60_000 * 60_000
+    # /market/stream wrapped payloads
+    assert f.ingest_message(
+        {
+            "stream": "btcusdt@kline_1m",
+            "data": {
+                "e": "kline",
+                "s": "BTCUSDT",
+                "k": {
+                    "t": base_ms,
+                    "o": 100,
+                    "h": 101,
+                    "l": 99,
+                    "c": 100.5,
+                    "v": "2",
+                    "q": "201",
+                    "V": "1",
+                    "Q": "100.5",
+                    "x": False,
+                },
+            },
+        }
+    )
+    assert f.ingest_message(
+        {
+            "stream": "btcusdt@forceOrder",
+            "data": {
+                "e": "forceOrder",
+                "E": base_ms + 1000,
+                "o": {"s": "BTCUSDT", "S": "SELL", "ap": "100.2", "q": "1.5"},
+            },
+        }
+    )
+    # /public/stream wrapped payload
+    assert f.ingest_message(
+        {
+            "stream": "btcusdt@bookTicker",
+            "data": {
+                "e": "bookTicker",
+                "s": "BTCUSDT",
+                "b": "100.0",
+                "a": "100.2",
+                "B": "5.0",
+                "A": "3.0",
+            },
+        }
+    )
+    health = f.stream_health()
+    assert health["kline"]["count"] == 1
+    assert health["forceOrder"]["count"] == 1
+    assert health["bookTicker"]["count"] == 1
+    snaps = f.snapshot(max_age_sec=10.0)
+    assert "BTC/USDT" in snaps
+    assert snaps["BTC/USDT"].liq_sell_usd_300s > 0
+    assert snaps["BTC/USDT"].price == 100.1
 
 
 def test_lightweight_kline_close_computes_cvd_from_taker_buy_quote() -> None:
@@ -614,6 +682,34 @@ def test_ws_feed_uses_3s_mark_price_stream() -> None:
     from quant.web.ws_feed import BinanceWebSocketFeed
 
     feed = BinanceWebSocketFeed(["BTC/USDT"])
+    assert feed.url.startswith("wss://fstream.binance.com/market/stream?streams=")
     assert "btcusdt@markPrice" in feed._url
     assert "@markPrice@1s" not in feed._url
     assert "btcusdt@ticker" in feed._url
+
+
+def test_dashboard_default_micro_symbols_five_majors_and_env_override(
+    tmp_path, monkeypatch
+) -> None:
+    from quant.web.state import DEFAULT_MICRO_SYMBOLS, DashboardState, _parse_micro_symbols
+
+    assert DEFAULT_MICRO_SYMBOLS == [
+        "BTC/USDT",
+        "ETH/USDT",
+        "SOL/USDT",
+        "BNB/USDT",
+        "XRP/USDT",
+    ]
+
+    monkeypatch.delenv("QUANT_MICRO_SYMBOLS", raising=False)
+    st = DashboardState(
+        database_url=f"sqlite:///{tmp_path / 'test.db'}",
+        enable_public_market_fetch=False,
+        auto_load_saved=False,
+        enable_ws_feed=False,
+        enable_background_worker=False,
+    )
+    assert st._micro_symbols == DEFAULT_MICRO_SYMBOLS
+
+    monkeypatch.setenv("QUANT_MICRO_SYMBOLS", "BTC/USDT, solusdt , ETH/USDT")
+    assert _parse_micro_symbols() == ["BTC/USDT", "SOL/USDT", "ETH/USDT"]

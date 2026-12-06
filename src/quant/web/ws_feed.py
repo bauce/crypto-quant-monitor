@@ -26,7 +26,7 @@ class WsTickerData:
 class BinanceWebSocketFeed:
     """Binance USDT-M combined `@ticker` + `@markPrice` (3s) WebSocket consumer."""
 
-    _BASE_URL = "wss://fstream.binance.com/stream?streams="
+    _BASE_URL = "wss://fstream.binance.com/market/stream?streams="
 
     def __init__(self, symbols: list[str], proxy: str | None = None) -> None:
         self._symbols = list(symbols)
@@ -265,9 +265,9 @@ class BinanceWebSocketFeed:
 class BinanceUserDataStream:
     """Binance USDT-M Futures User Data Stream (`ACCOUNT_UPDATE` & `ORDER_TRADE_UPDATE`)."""
 
-    _MAINNET_WS = "wss://fstream.binance.com/ws/"
-    _TESTNET_WS = "wss://stream.binancefuture.com/ws/"
-    _DEMO_WS = "wss://fstream.binancefuture.com/ws/"
+    _MAINNET_WS = "wss://fstream.binance.com/private/ws/"
+    _TESTNET_WS = "wss://stream.binancefuture.com/private/ws/"
+    _DEMO_WS = "wss://fstream.binancefuture.com/private/ws/"
 
     _STABLE_FEE_ASSETS = frozenset(
         {"", "USDT", "USDC", "FDUSD", "BUSD", "TUSD", "USDE", "USD", "BFUSD", "BNFCR", "LDUSDT"}
@@ -370,7 +370,9 @@ class BinanceUserDataStream:
 
     def ingest_event(self, payload: dict[str, object]) -> str | None:
         """Process a parsed Binance Futures user-data JSON payload."""
-        ev = str(payload.get("e") or "")
+        raw_data = payload.get("data")
+        data = raw_data if isinstance(raw_data, dict) else payload
+        ev = str(data.get("e") or "")
         if ev == "ACCOUNT_UPDATE":
             if self._on_account_event is not None:
                 try:
@@ -380,7 +382,7 @@ class BinanceUserDataStream:
             return "ACCOUNT_UPDATE"
 
         if ev == "ORDER_TRADE_UPDATE":
-            raw_o = payload.get("o")
+            raw_o = data.get("o")
             if isinstance(raw_o, dict):
                 status = str(raw_o.get("X") or "").upper()
                 exec_type = str(raw_o.get("x") or "").upper()

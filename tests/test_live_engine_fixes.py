@@ -345,26 +345,36 @@ def test_user_ws_base_follows_exchange_environment() -> None:
     ex_sandbox.set_sandbox_mode(True)
     assert (
         BinanceUserDataStream.resolve_ws_base(ex_sandbox, sandbox=True)
-        == "wss://stream.binancefuture.com/ws/"
+        == "wss://stream.binancefuture.com/private/ws/"
     )
 
     ex_demo = ccxt.binance({"options": {"defaultType": "future"}})
     ex_demo.enable_demo_trading(True)
     # demo REST + legacy sandbox=True must NOT connect to the testnet stream
     assert BinanceUserDataStream.resolve_ws_base(ex_demo, sandbox=True) == (
-        "wss://fstream.binancefuture.com/ws/"
+        "wss://fstream.binancefuture.com/private/ws/"
     )
 
     ex_main = ccxt.binance({"options": {"defaultType": "future"}})
     assert (
         BinanceUserDataStream.resolve_ws_base(ex_main, sandbox=True)
-        == "wss://fstream.binance.com/ws/"
+        == "wss://fstream.binance.com/private/ws/"
     )
     # non-ccxt object -> legacy fallback
     assert (
         BinanceUserDataStream.resolve_ws_base(object(), sandbox=True)
-        == "wss://stream.binancefuture.com/ws/"
+        == "wss://stream.binancefuture.com/private/ws/"
     )
+
+    events: list[str] = []
+    uds = BinanceUserDataStream(
+        ex_main,
+        sandbox=False,
+        on_account_event=lambda: events.append("acct"),
+    )
+    assert uds.ingest_event({"e": "ACCOUNT_UPDATE"}) == "ACCOUNT_UPDATE"
+    assert uds.ingest_event({"data": {"e": "ACCOUNT_UPDATE"}}) == "ACCOUNT_UPDATE"
+    assert len(events) == 2
 
 
 # ----------------------------------------------------------------------------- fix 8
