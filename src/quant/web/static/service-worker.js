@@ -5,7 +5,7 @@
  * loads and the dashboard shows its offline/connection error banner.
  */
 
-const CACHE_NAME = "quant-monitor-shell-v7";
+const CACHE_NAME = "quant-monitor-shell-v8";
 const SHELL_ASSETS = [
   "/",
   "/static/styles.css",

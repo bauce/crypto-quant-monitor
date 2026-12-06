@@ -16,9 +16,12 @@ quant/
 ├── scripts/
 │   ├── run_web.py                  # 启动监控网页（FastAPI + WebSocket 前后端一体化）
 │   ├── fetch_futures_data.py       # 增量拉取 18 币种 Binance 永续 K 线、资金费率与交易规则
+│   ├── fetch_binance_vision.py     # 批量拉取 Binance Vision 衍生品历史 K 线/OI/多空比/资金费率/基差
 │   ├── run_futures_pro.py          # FuturesPro V5 高拟真回测与 5 折 Walk-Forward 审计
 │   ├── tune_futures_pro.py         # 粗筛 + 细调参数搜索脚本
 │   ├── audit_strategies.py         # 多策略扣费实证对比审计
+│   ├── audit_derivatives_alpha.py  # 衍生品多因子零前视回测审计
+│   ├── audit_v5_crowding_throttle.py # FuturesPro V5 拥挤度只减仓衰减器 A/B 实证
 │   ├── audit_whale_radar.py        # 5 维度主力雷达评分分层回测审计
 │   ├── audit_live_scalpers.py      # 短周期实盘/模拟盘策略损耗诊断
 │   └── run_demo.py                 # 命令行运行网格 & 配对交易回测演示
@@ -36,7 +39,7 @@ quant/
 │   │   ├── whale_scoring.py        # 5 维度机构主力资金评分与动向标签
 │   │   └── labeling.py             # 5m/15m/1h 信号校准账本自动回填与统计
 │   ├── strategies/
-│   │   ├── futures_pro.py          # FuturesPro V5 三引擎趋势组合（含 1h 只减不加通道）
+│   │   ├── futures_pro.py          # FuturesPro V5 三引擎趋势组合（含 1h 只减不加通道与 5 主流币拥挤度只减仓衰减器）
 │   │   ├── fusion.py               # Fusion V1 多因子自适应融合（趋势 + 均值回归 + Kalman）
 │   │   ├── funding_arb.py          # 跨币高费率资金费套利
 │   │   ├── grid.py                 # 等差 / 等比现货网格策略回测器
@@ -50,7 +53,7 @@ quant/
 │       ├── risk_notify.py          # 账户级熔断控制与 TG/飞书/钉钉/企微 Webhook 推送
 │       ├── ws_feed.py              # 3s `@markPrice` 公开行情 WebSocket 订阅
 │       └── static/                 # 前端页面与 PWA 静态资源（index.html / styles.css / app.js / service-worker.js）
-├── tests/                          # pytest 完整单元测试集（256+ 用例）
+├── tests/                          # pytest 完整单元测试集（266+ 用例）
 └── data/raw/                       # 自动生成的本地行情 Parquet 缓存（已加入 .gitignore）
 ```
 
@@ -98,6 +101,25 @@ cd /Users/harv3y/Documents/quant
 | `QUANT_STATE_DIR` | `.` | 状态与 SQLite 数据目录（Docker 内默认 `/data`） |
 | `DATABASE_URL` | `sqlite:///<QUANT_STATE_DIR>/quant.db` | 数据库连接串（支持 SQLite / PostgreSQL / MySQL） |
 | `QUANT_TIMEZONE` / `TZ` | `Asia/Shanghai` | 日志与日报展示时区 |
+| `QUANT_WEBHOOK_URL` / `QUANT_TELEGRAM_CHAT_ID` | 未设置 | Webhook / Telegram 推送兜底环境变量（优先使用页面风控配置） |
+
+#### FuturesPro V5 拥挤度「只减仓」风控环境变量
+
+| 环境变量 | 默认值 | 用途 |
+| :--- | :--- | :--- |
+| `QUANT_CROWDING_SCOPE` | `mkt_all_5m` | 拥挤度「只减仓」风控作用域：`mkt_all_5m` / `hybrid_mkt` / `5m_only` / `off` |
+| `QUANT_CROWDING_ENTER_THR` | 自动（`0.90` / `1.35`） | 拥挤度锁存触发阈值（`> 0`）；未设置或留空时按模式自动解析 |
+| `QUANT_CROWDING_EXIT_THR` | 自动（`0.25` / `0.35`） | 拥挤度锁存解除阈值（`>= 0`）；未设置或留空时按模式自动解析 |
+| `QUANT_CROWDING_CUT_MULT` | `0.50` | 同向拥挤锁存期间的目标仓位乘数（`0.0`–`1.0`，只减仓不反向） |
+| `QUANT_CROWDING_MAX_HOLD` | `48` | 拥挤锁存最长保持根数/小时数，到期自动释放（`>= 0`，`0` 表示无上限） |
+
+- **四种 `QUANT_CROWDING_SCOPE` 模式说明**：
+  - `mkt_all_5m`（**推荐默认**）：以 `BTC/ETH/SOL/BNB/XRP` 5 大主流币拥挤度均值作为全市场拥挤指数覆盖全 18 币，平均后有效压低单币噪音。
+  - `hybrid_mkt`：5 大主流币各自采用原生拥挤评分，其余 13 个山寨币统一使用 5 主流币市场拥挤指数。
+  - `5m_only`：仅对 `BTC/ETH/SOL/BNB/XRP` 5 大主流币启用原生拥挤减仓，山寨币保持 `1.0x`。
+  - `off`：关闭拥挤度风控衰减器，完全退回纯 OHLCV 策略权重。
+- **阈值自动解析与容错**：当 `QUANT_CROWDING_ENTER_THR` / `QUANT_CROWDING_EXIT_THR` 未配置或为空时，`mkt_all_5m` 自动解析为 `(0.90, 0.25)`，`hybrid_mkt` 与 `5m_only` 自动解析为 `(1.35, 0.35)`；若环境变量填写了非法值或超出校验范围，系统将记录警告日志并安全回退至对应默认值。
+- **实盘采集规范与降级保护**：线上仅拉取 `BTC/ETH/SOL/BNB/XRP` 5 大主流币的 Binance Futures 衍生品数据（币本位 `openInterestHist` 的 `sumOpenInterest`、`globalLongShortAccountRatio`、`premiumIndexKlines` 与 `fundingRate`），按整点闭合严格因果对齐；当有效且新鲜（`<= 2h`）的主流币不足 3 个时自动降级为 `1.0x` 不减仓；仅在触发同向「只减仓」拥挤衰减的币种上将调仓迟滞阈值由 `6%` 放宽至 `3%`（非拥挤币种与任何加仓/开仓动作仍保持 `6%`）。
 
 ---
 
@@ -122,8 +144,9 @@ cd /Users/harv3y/Documents/quant
    - 配置交易所（Binance / OKX / Bybit）、账户类型（U 本位永续合约 `Futures`）、合约杠杆（`1x–20x`）、API Key / Secret / Passphrase（OKX 必填）与可选代理（如 `http://127.0.0.1:7890`）。
    - 支持「连接交易所」「断开并清除保存」，以及位于本页签内的 **「全平清零」** 危险操作按钮。
 2. **风控通知**：
-   - 设置**单日最大亏损熔断（%）**、**账户最大总回撤熔断（%）**，勾选是否启用总风控、熔断后自动全停策略与成交通知推送。
-   - 支持 Telegram Bot（可直接填 Bot Token 或完整 URL + Chat ID）、飞书 Feishu、钉钉 DingTalk、企业微信 WeCom 与通用 JSON Webhook，提供「测试推送」与「解除熔断」。
+   - 设置**单日最大亏损熔断（%）**（默认 `6.0%`）、**账户最大总回撤熔断（%）**（默认 `22.0%`）及**熔断执行动作**：支持「**软硬分级**（推荐：单日先停开新仓、总回撤才全平暂停）」「**硬熔断**（触发即全平并暂停）」「**软熔断**（仅停开新仓保留持仓与止损）」；手动出入金后可点击「同步净值基准」刷新日初/峰值净值防止误熔断。
+   - 主动告警覆盖：**仓位对账连续 2 次异常/恢复**、**拥挤度风控持续降级超 2 小时/恢复**、账户级熔断及下单失败；FuturesPro V5 实盘已补齐盘中 **Chandelier 动态吊灯止损**（与 18% 硬止损联动，立即市价减仓退出）。
+   - 支持 Telegram Bot（可直接填 Bot Token 或完整 URL + Chat ID）、飞书 Feishu、钉钉 DingTalk、企业微信 WeCom 与通用 JSON Webhook，提供「测试推送」「同步净值基准」与「解除熔断」。
 3. **数据库**：
    - 支持 PostgreSQL、MySQL、SQLite 连接串配置；支持勾选「迁移现有数据到新数据库」，点击 **「测试并保存」即时热生效（无需重启服务）**；另提供「重启后端服务」按钮用于需要清理进程的场景。
 4. **策略管理**：
@@ -152,7 +175,7 @@ cd /Users/harv3y/Documents/quant
 - **实时净值曲线 & 30 天实战归因**：支持 `实时 / 24H / 7D / 30D` 净值切换；归因表统计各策略近 30 天成交数、胜率、盈亏比、Maker 成率及累计净盈亏。
 - **移动端适配与 PWA**：支持底部四栏切换（总览 / 行情 / 策略 / 日志）与「添加到主屏幕」。
 - **微观采集与校准诊断接口（只读 JSON）**：
-  - `GET /api/realtime/micro`：查看 `micro_feed` 各币种流状态与 1m 微观特征；
+  - `GET /api/realtime/micro`：查看 `micro_feed` 各币种流状态与 1m 微观特征，以及 FuturesPro V5 `crowding_throttle` 实时状态（包含 `scope`、`active`、`reason`、`enter_thr`、`exit_thr`、`cut_mult`、`mkt_cs_5m`、`mkt_latched_dir`、`throttled_coins`、`majors_used`、`asof`）；同时监控台 FuturesPro V5 策略卡片的 `signal_summary` 会实时展示 `🛡️拥挤减半(...)`、`拥挤风控(...)` 或 `待同步/降级1.0x` 状态徽章；
   - `GET /api/realtime/ledger`：查看 `signal_ledger` 最近采集的信号样本；
   - `GET /api/realtime/calibration`：查看 5m / 15m / 1h 分评分档位胜率与收益校准统计。
 
@@ -170,6 +193,10 @@ cd /Users/harv3y/Documents/quant
 ```bash
 # 18 币种 Taker/Maker 分档损耗 + 5 折 Walk-Forward + 零前视审计
 .venv/bin/python scripts/run_futures_pro.py
+
+# 拉取 Binance Vision 18 币种衍生品历史数据并运行 FuturesPro V5 拥挤度衰减器 A/B 实证
+.venv/bin/python scripts/fetch_binance_vision.py
+.venv/bin/python scripts/audit_v5_crowding_throttle.py
 
 # 向量化粗筛与参数网格搜索
 .venv/bin/python scripts/tune_futures_pro.py
@@ -191,6 +218,7 @@ cd /Users/harv3y/Documents/quant
   - `rebalance_every = 24`：常规每 24 根 1h K 线执行开仓、加仓与常规调仓，显著降低换手与双边手续费磨损。
   - `fast_reduce_every = 1`：**1h「只减不加」快速退出通道**（默认开启）：在两次 24h 常规调仓之间按小时检查各子引擎信号——只允许减仓、止损平仓或随波动率收缩降杠杆，禁止在非调仓整点新开仓或加仓。
   - 三子引擎联合配置：对齐动量（`TSMOM 7d/14d/21d`）、14 日吊灯突破（`Chandelier`）、6h/8h 因果超级趋势（`Supertrend`），叠加 BTC 宏观趋势与逆波动率定仓，保证总杠杆不超过 `max_total_lev`。
+  - 拥挤度「只减仓」衰减器配置：`crowding_scope = "mkt_all_5m"`（可选 `"mkt_all_5m"` / `"hybrid_mkt"` / `"5m_only"` / `"off"`）、`crowding_enter_thr = None` / `crowding_exit_thr = None`（`None` 时按作用域自动解析为 `0.90 / 0.25` 或 `1.35 / 0.35`）、`crowding_cut_mult = 0.50`、`crowding_max_hold = 48`、`crowding_warmup_bars = 200`、`crowding_major_coins = ("BTC", "ETH", "SOL", "BNB", "XRP")`；当 `crowding_scores=None` 时保持纯 OHLCV 权重向后完全兼容。
 - **网格策略**（`src/quant/strategies/grid.py` → `GridConfig`）：支持 `"arithmetic"` 等差 / `"geometric"` 等比网格及 `stop_loss_pct` 组合止损。
 - **配对交易策略**（`src/quant/strategies/pairs.py` → `PairsConfig`）：严格因果滚动 OLS 对冲比例 + `entry_z` / `exit_z` / `stop_z` 止损。
 

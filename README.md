@@ -4,7 +4,7 @@ Crypto 量化研究、零前视偏差回测框架与实时 Web 监控执行引�
 
 ## 核心特性
 
-- **FuturesPro V5 多周期三引擎组合**：结合 7d/14d/21d 对齐动量（TSMOM）、14 日吊灯突破（Chandelier）、6h/8h 因果超级趋势（Supertrend）与 BTC 宏观趋势过滤；内置 **1h「只减不加」快速风控减仓通道（`fast_reduce_every=1`）**（保留 24h 常规开仓/加仓低换手节奏的同时，按小时快速响应止损回撤与波动率收缩），严格通过 `verify_zero_lookahead` 与 `verify_extension_invariance` 零前视审计，并与 `FuturesProCoarseScreener` 向量化粗筛引擎保持 `1e-12` 精度一致。
+- **FuturesPro V5 多周期三引擎组合**：结合 7d/14d/21d 对齐动量（TSMOM）、14 日吊灯突破（Chandelier）、6h/8h 因果超级趋势（Supertrend）与 BTC 宏观趋势过滤；内置 **1h「只减不加」快速风控减仓通道（`fast_reduce_every=1`）**（保留 24h 常规开仓/加仓低换手节奏的同时，按小时快速响应止损回撤与波动率收缩），以及 **5 主流币衍生品拥挤度「只减仓」风控衰减器（默认 `mkt_all_5m`）**（聚合 `BTC/ETH/SOL/BNB/XRP` 持仓量 + 大户多空比 + 资金费率 + 永续基差，同向极度拥挤时减半至 `0.50x`、绝不反向开单，有效主流币不足 3 个或数据陈旧时自动降级为 `1.0x`），严格通过 `verify_zero_lookahead` 与 `verify_extension_invariance` 零前视审计，并与 `FuturesProCoarseScreener` 向量化粗筛引擎保持 `1e-12` 精度一致。
 - **5 维度机构主力雷达与轻量化微观采集（`micro_feed` + 校准账本）**：融合 5m 收盘净主动买卖（15m CVD）、相对 3h 异常放量比、合约真实持仓量扩张（Open Interest）、15m 突破与 3h VWAP、大户多空持仓变动（Top Long/Short Position Ratio），低于 85 分或未满足放量/增仓硬过滤一律观望；内置 BTC/ETH/SOL/BNB/XRP 5 大主流币实时微观流采集（默认轻量化模式仅订阅 `kline_1m` + `forceOrder`，砍掉高带宽 `depth20@100ms` / `aggTrade` / `bookTicker`，并由 1m K 线主动买入额推导 CVD）与 5m/15m/1h 自动回填信号校准账本（`/api/realtime/calibration`）。
 - **独立监控台、模拟盘 / 实盘双模执行与精细化控制**：
   - 支持 Binance / OKX / Bybit **模拟盘（Testnet / Demo Trading）与实盘（Mainnet）** API 连接及「模拟盘/实盘API发单」开关；API 密钥落库掩码保护；设置 `DASHBOARD_PASSWORD` 后未登录态触发前后端双重只读锁定。
@@ -56,6 +56,11 @@ uv sync --dev
 | `QUANT_MICRO_HEAVY_STREAMS` | 设 `1` 可恢复订阅 `depth20@100ms` / `aggTrade` / `bookTicker` | `0` |
 | `QUANT_TIMEZONE` / `TZ` | 界面、日志与日报时间戳时区 | `Asia/Shanghai` |
 | `QUANT_WEBHOOK_URL` / `QUANT_TELEGRAM_CHAT_ID` | Webhook / Telegram 推送兜底环境变量（优先使用页面风控配置） | 未设置 |
+| `QUANT_CROWDING_SCOPE` | FuturesPro V5 拥挤度「只减仓」风控模式：`mkt_all_5m`（5 主流币市场拥挤指数覆盖全 18 币，默认）、`hybrid_mkt`（5 主流各自 + 13 山寨用 5 币指数）、`5m_only`（仅 5 主流）、`off`（关闭） | `mkt_all_5m` |
+| `QUANT_CROWDING_ENTER_THR` | 拥挤度锁存触发阈值（`> 0`）；留空时按模式自动解析：`mkt_all_5m` 为 `0.90`，`hybrid_mkt` / `5m_only` 为 `1.35` | 自动（`0.90` / `1.35`） |
+| `QUANT_CROWDING_EXIT_THR` | 拥挤度锁存解除阈值（`>= 0`）；留空时按模式自动解析：`mkt_all_5m` 为 `0.25`，`hybrid_mkt` / `5m_only` 为 `0.35` | 自动（`0.25` / `0.35`） |
+| `QUANT_CROWDING_CUT_MULT` | 同向拥挤锁存期间的目标仓位乘数（`0.0`–`1.0`，只减仓不反向） | `0.50` |
+| `QUANT_CROWDING_MAX_HOLD` | 拥挤锁存最长保持根数/小时数，到期自动释放（`>= 0`，`0` 表示无上限） | `48` |
 
 > 数据统一存进关系数据库（默认 SQLite，可配 PostgreSQL / MySQL）：`app_settings`（API 凭证、风控与策略启停配置）、`equity_history`（净值曲线）、`trade_ledger`（真实成交归因账本）、`micro_bars`（1m 微观采集）与 `signal_ledger`（信号校准账本）。网页顶部「⚙️ 设置」面板集中管理 **API 配置 / 风控通知 / 数据库 / 策略管理** 四项配置，并支持 PWA 安装到主屏。
 

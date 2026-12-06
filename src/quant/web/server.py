@@ -213,6 +213,10 @@ def create_app(state: DashboardState | None = None) -> FastAPI:
     def reset_risk_breaker() -> RiskStatus:
         return dashboard_state.reset_risk_breaker()
 
+    @app.post("/api/risk/sync-baseline", response_model=RiskStatus)
+    def sync_risk_baseline() -> RiskStatus:
+        return dashboard_state.sync_risk_baseline()
+
     @app.get("/api/settings/database", response_model=DatabaseSettings)
     def get_database_settings() -> DatabaseSettings:
         return dashboard_state.get_database_settings()

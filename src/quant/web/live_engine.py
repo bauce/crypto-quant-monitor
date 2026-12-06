@@ -1364,6 +1364,7 @@ class LiveStrategyEngine:
         funding_rates_pct: dict[str, float] | None = None,
         futures_pro_targets: dict[str, float] | None = None,
         futures_pro_crowding: dict[str, object] | None = None,
+        futures_pro_stops: dict[str, dict[str, float]] | None = None,
         fusion_targets: dict[str, float] | None = None,
         whale_signals: dict[str, WhaleSignal] | None = None,
         micro_closes_1m: dict[str, list[float]] | None = None,
@@ -1411,6 +1412,7 @@ class LiveStrategyEngine:
                         can_send_testnet_order,
                         label="V5稳健档",
                         crowding_info=futures_pro_crowding,
+                        chandelier_stops=futures_pro_stops,
                     )
                 elif s.id == "fusion-pro":
                     self._eval_futures_pro(
@@ -1593,6 +1595,7 @@ class LiveStrategyEngine:
         send_order: bool,
         label: str = "V5稳健档",
         crowding_info: dict[str, object] | None = None,
+        chandelier_stops: dict[str, dict[str, float]] | None = None,
     ) -> None:
         """Execute multi-coin target weights (FuturesPro V5 / Fusion V1) with Maker Post-Only."""
         if not targets:
@@ -1662,23 +1665,36 @@ class LiveStrategyEngine:
                 eff_targets[held_sym] = 0.0
 
         # Software-side protective stop (runs every tick, before the 300s rebalance
-        # throttle): force-close a leg whose price has crossed the 18% hard-stop
-        # level. Exchange STOP_MARKET orders hit -4045 algo-order caps in demo
-        # trading, so this is the reliable fallback that keeps every leg hedged.
+        # throttle): checks both live Chandelier dynamic ATR trailing stops (to match
+        # backtest intrabar exits) and the fallback HARD_STOP_PCT cap when live orders
+        # are active. Exchange STOP_MARKET orders hit -4045 algo-order caps in demo
+        # trading, so this keeps every leg hedged.
         stopped_dirs: dict[str, int] = {}
-        if send_order and s.pro_legs:
+        stopped_reasons: dict[str, str] = {}
+        if s.pro_legs:
             for sym, (qty, entry_p) in list(s.pro_legs.items()):
                 if abs(qty) <= 1e-8 or entry_p <= 0:
                     continue
                 cur_p = prices.get(sym, 0.0)
                 if cur_p <= 0:
                     continue
-                hit = (qty < 0 and cur_p >= entry_p * (1.0 + HARD_STOP_PCT)) or (
-                    qty > 0 and cur_p <= entry_p * (1.0 - HARD_STOP_PCT)
+                chand_lvl = 0.0
+                if chandelier_stops and sym in chandelier_stops:
+                    st_dict = chandelier_stops[sym]
+                    chand_lvl = float(
+                        (st_dict.get("long") if qty > 0 else st_dict.get("short")) or 0.0
+                    )
+                chand_hit = chand_lvl > 0.0 and (
+                    (qty > 0 and cur_p <= chand_lvl) or (qty < 0 and cur_p >= chand_lvl)
                 )
-                if hit:
+                hard_hit = send_order and (
+                    (qty < 0 and cur_p >= entry_p * (1.0 + HARD_STOP_PCT))
+                    or (qty > 0 and cur_p <= entry_p * (1.0 - HARD_STOP_PCT))
+                )
+                if chand_hit or hard_hit:
                     eff_targets[sym] = 0.0
                     stopped_dirs[sym] = -1 if qty < 0 else 1
+                    stopped_reasons[sym] = "chandelier" if chand_hit else "hard_stop"
 
         if s.pro_legs and (now - s.last_trade_mono) < 300.0:
             if not stopped_dirs:
@@ -1688,22 +1704,32 @@ class LiveStrategyEngine:
             eval_items = list(eff_targets.items())
 
         rebalanced = False
-        fee_rate = self._maker_blended_fee_rate if self.use_maker_orders else self._fee_rate
-        order_style: Literal["market", "maker_post_only"] = (
-            "maker_post_only" if self.use_maker_orders else "market"
-        )
-        order_type_lbl = "LIMIT (Post-Only)" if self.use_maker_orders else "MARKET"
         strat_gen = self._strategy_generations.get(s.id, 0)
 
         for sym, target_w in eval_items:
             cur_p = prices.get(sym, 0.0)
             if cur_p <= 0:
                 continue
-            slip_bps = (
-                self._estimate_maker_slip_bps(sym)
-                if self.use_maker_orders
-                else self._estimate_slip_bps(sym)
-            )
+            stop_reason = stopped_reasons.get(sym)
+            if stop_reason is not None:
+                # Protective stops must exit immediately via reduce-only market order.
+                fee_rate = self._fee_rate
+                slip_bps = self._estimate_slip_bps(sym)
+                order_style: Literal["market", "maker_post_only"] = "market"
+                order_type_lbl = (
+                    "MARKET (吊灯止损)" if stop_reason == "chandelier" else "MARKET (硬止损)"
+                )
+            else:
+                fee_rate = (
+                    self._maker_blended_fee_rate if self.use_maker_orders else self._fee_rate
+                )
+                slip_bps = (
+                    self._estimate_maker_slip_bps(sym)
+                    if self.use_maker_orders
+                    else self._estimate_slip_bps(sym)
+                )
+                order_style = "maker_post_only" if self.use_maker_orders else "market"
+                order_type_lbl = "LIMIT (Post-Only)" if self.use_maker_orders else "MARKET"
             slip_ratio = slip_bps / 10_000.0
             target_notional = s.allocated_capital * target_w
             cur_qty, cur_entry = s.pro_legs.get(sym, (0.0, 0.0))
@@ -1960,7 +1986,8 @@ class LiveStrategyEngine:
         # Apply the software-stop cooldown AFTER the rebalance (the cooldown check
         # clears when the target is zero, so setting it before would be a no-op).
         for sym, d in stopped_dirs.items():
-            s.pro_stop_cooldowns[sym] = (d, now + 900.0)
+            cd_sec = 3600.0 if stopped_reasons.get(sym) == "chandelier" else 900.0
+            s.pro_stop_cooldowns[sym] = (d, now + cd_sec)
         if stopped_dirs:
             s.last_trade_mono = now
 

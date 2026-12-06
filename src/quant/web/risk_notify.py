@@ -27,6 +27,8 @@ def _today_ymd() -> str:
 
 
 WebhookType = Literal["auto", "feishu", "dingtalk", "wecom", "telegram", "generic"]
+TripAction = Literal["flatten_and_pause", "tiered", "halt_new_only"]
+TripKind = Literal["", "daily_loss", "total_dd", "zero_equity"]
 
 # Sentinel embedded in masked secrets echoed back by GET APIs. If a save request
 # still contains it, the field is treated as "unchanged" and the stored secret
@@ -59,8 +61,9 @@ def mask_webhook_url(url: str) -> str:
 
 class RiskConfig(BaseModel):
     enabled: bool = True
-    max_daily_loss_pct: float = Field(default=3.0, ge=0.5, le=50.0)
-    max_total_dd_pct: float = Field(default=10.0, ge=1.0, le=80.0)
+    max_daily_loss_pct: float = Field(default=6.0, ge=0.5, le=50.0)
+    max_total_dd_pct: float = Field(default=22.0, ge=1.0, le=80.0)
+    trip_action: TripAction = "flatten_and_pause"
     auto_pause_on_trip: bool = True
     webhook_url: str = ""
     webhook_type: WebhookType = "auto"
@@ -68,9 +71,16 @@ class RiskConfig(BaseModel):
     notify_trades: bool = True
     notify_alerts: bool = True
 
+    def effective_trip_action(self) -> TripAction:
+        """Resolve effective trip behavior while preserving legacy auto_pause_on_trip=False."""
+        if self.trip_action == "flatten_and_pause" and not self.auto_pause_on_trip:
+            return "halt_new_only"
+        return self.trip_action
+
 
 class RiskStatus(BaseModel):
     tripped: bool = False
+    trip_kind: TripKind = ""
     trip_reason: str = ""
     tripped_at: str = ""
     daily_start_equity: float = 0.0
@@ -93,6 +103,7 @@ class AccountRiskGuard:
             config = RiskConfig(webhook_url=env_url, telegram_chat_id=env_chat)
         self._config = config
         self._tripped: bool = False
+        self._trip_kind: TripKind = ""
         self._trip_reason: str = ""
         self._tripped_at: str = ""
         self._daily_date: str = ""
@@ -115,6 +126,7 @@ class AccountRiskGuard:
         safe_cfg.webhook_url = mask_webhook_url(safe_cfg.webhook_url)
         return RiskStatus(
             tripped=self._tripped,
+            trip_kind=self._trip_kind,
             trip_reason=self._trip_reason,
             tripped_at=self._tripped_at,
             daily_start_equity=round(self._daily_start_equity, 2),
@@ -141,8 +153,9 @@ class AccountRiskGuard:
                 if eq == 0.0 and self._peak_equity <= 0.0 and self._daily_start_equity <= 0.0:
                     return self._build_status_locked(), False
                 # 穿仓/净值归零是最极端的触发条件，必须熔断而非跳过
-                if self._config.enabled and not self._tripped:
+                if self._config.enabled and (not self._tripped or self._trip_kind != "zero_equity"):
                     self._tripped = True
+                    self._trip_kind = "zero_equity"
                     self._tripped_at = _now_hms()
                     self._trip_reason = "账户净值已归零或穿仓（equity <= 0），熔断触发"
                     if self._daily_start_equity > 0.0:
@@ -172,21 +185,24 @@ class AccountRiskGuard:
             self._last_daily_loss_pct = daily_loss_pct
             self._last_total_dd_pct = total_dd_pct
 
-            if self._config.enabled and not self._tripped:
-                if daily_loss_pct >= self._config.max_daily_loss_pct:
+            if self._config.enabled:
+                if total_dd_pct >= self._config.max_total_dd_pct:
+                    if not self._tripped or self._trip_kind == "daily_loss":
+                        self._tripped = True
+                        self._trip_kind = "total_dd"
+                        self._tripped_at = _now_hms()
+                        self._trip_reason = (
+                            f"账户总回撤达到 -{total_dd_pct:.2f}% "
+                            f"(阈值 -{self._config.max_total_dd_pct:.1f}%)"
+                        )
+                        newly_tripped = True
+                elif daily_loss_pct >= self._config.max_daily_loss_pct and not self._tripped:
                     self._tripped = True
+                    self._trip_kind = "daily_loss"
                     self._tripped_at = _now_hms()
                     self._trip_reason = (
                         f"单日亏损达到 -{daily_loss_pct:.2f}% "
                         f"(阈值 -{self._config.max_daily_loss_pct:.1f}%)"
-                    )
-                    newly_tripped = True
-                elif total_dd_pct >= self._config.max_total_dd_pct:
-                    self._tripped = True
-                    self._tripped_at = _now_hms()
-                    self._trip_reason = (
-                        f"账户总回撤达到 -{total_dd_pct:.2f}% "
-                        f"(阈值 -{self._config.max_total_dd_pct:.1f}%)"
                     )
                     newly_tripped = True
 
@@ -205,6 +221,7 @@ class AccountRiskGuard:
             self._config = new_cfg
             if not self._config.enabled and self._tripped:
                 self._tripped = False
+                self._trip_kind = ""
                 self._trip_reason = ""
                 self._tripped_at = ""
             return self._build_status_locked()
@@ -212,6 +229,7 @@ class AccountRiskGuard:
     def reset_breaker(self, current_equity: float = 0.0) -> RiskStatus:
         with self._lock:
             self._tripped = False
+            self._trip_kind = ""
             self._trip_reason = ""
             self._tripped_at = ""
             self._daily_date = _today_ymd()
@@ -225,11 +243,24 @@ class AccountRiskGuard:
             self._last_total_dd_pct = 0.0
             return self._build_status_locked()
 
+    def sync_baseline(self, current_equity: float) -> RiskStatus:
+        """Recalibrate daily-start and peak equity after manual deposits/withdrawals."""
+        with self._lock:
+            eq = float(current_equity)
+            if math.isfinite(eq) and eq > 0.0:
+                self._daily_date = _today_ymd()
+                self._daily_start_equity = eq
+                self._peak_equity = eq
+                self._last_daily_loss_pct = 0.0
+                self._last_total_dd_pct = 0.0
+            return self._build_status_locked()
+
     def export_state(self) -> dict[str, object]:
         with self._lock:
             return {
                 "config": self._config.model_dump(),
                 "tripped": self._tripped,
+                "trip_kind": self._trip_kind,
                 "trip_reason": self._trip_reason,
                 "tripped_at": self._tripped_at,
                 "daily_date": self._daily_date,
@@ -246,6 +277,10 @@ class AccountRiskGuard:
                 except Exception:  # noqa: BLE001
                     pass
             self._tripped = bool(payload.get("tripped", False))
+            raw_kind = str(payload.get("trip_kind") or "")
+            self._trip_kind = (
+                raw_kind if raw_kind in ("daily_loss", "total_dd", "zero_equity") else ""
+            )  # type: ignore[assignment]
             self._trip_reason = str(payload.get("trip_reason") or "")
             self._tripped_at = str(payload.get("tripped_at") or "")
             self._daily_date = str(payload.get("daily_date") or "")

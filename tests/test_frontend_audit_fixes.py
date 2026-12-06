@@ -55,8 +55,8 @@ def test_asset_cache_busters_and_sw_version_aligned() -> None:
     sw = SW_JS.read_text(encoding="utf-8")
 
     assert "/static/styles.css?v=14" in html
-    assert "/static/app.js?v=34" in html
-    assert 'CACHE_NAME = "quant-monitor-shell-v7"' in sw
+    assert "/static/app.js?v=35" in html
+    assert 'CACHE_NAME = "quant-monitor-shell-v8"' in sw
     assert 'cache: "reload"' in sw
     assert 'id="btn-flat-rest"' in html
     assert 'data-tab="strategies"' in html
@@ -587,8 +587,8 @@ def test_service_worker_rejects_error_caching_and_falls_back_offline() -> None:
       fetch: (...args) => nextFetch(...args),
       caches: {{
         async open() {{ return fakeCache; }},
-        async keys() {{ return ["quant-monitor-shell-v6", "quant-monitor-shell-v7"]; }},
-        async delete(k) {{ return k !== "quant-monitor-shell-v7"; }},
+        async keys() {{ return ["quant-monitor-shell-v7", "quant-monitor-shell-v8"]; }},
+        async delete(k) {{ return k !== "quant-monitor-shell-v8"; }},
         async match(k) {{ return cacheStore.get(typeof k === "string" ? k : k.url); }},
       }},
       self: {{
@@ -650,7 +650,7 @@ def test_service_worker_rejects_error_caching_and_falls_back_offline() -> None:
       listeners.fetch({{
         request: {{
           method: "GET",
-          url: "http://127.0.0.1:8000/static/app.js?v=34",
+          url: "http://127.0.0.1:8000/static/app.js?v=35",
           mode: "no-cors",
         }},
         respondWith(p) {{ respPromise = p; }},

@@ -128,7 +128,7 @@
         <div class="card-header">
           <div>
             <h2>账户级风控熔断与 Webhook 手机通知</h2>
-            <p class="hint">触发单日亏损或总回撤上限时自动熔断并停止新开仓；支持飞书 / 钉钉 / 企业微信 / Telegram 机器人推送。Telegram 可直接填 Bot Token 或 https://api.telegram.org/bot&lt;TOKEN&gt;/sendMessage（需先给 Bot 发 /start）。</p>
+            <p class="hint">按 V5 默认 50% 仓位建议设为「单日 6% / 总回撤 22%」并启用「软硬分级」（单日先停开新仓、总回撤才全平暂停）；支持飞书 / 钉钉 / 企业微信 / Telegram 机器人推送。手动出入金后请点「同步净值基准」避免误熔断。</p>
           </div>
           <div class="btn-group">
             <span id="risk-status-badge" class="tag up">风控正常</span>
@@ -139,11 +139,19 @@
         <form id="risk-form" class="api-grid">
           <label class="field">
             <span>单日最大亏损熔断 (%)</span>
-            <input id="risk-max-daily" type="number" step="0.5" min="0.5" max="50" value="3.0" />
+            <input id="risk-max-daily" type="number" step="0.5" min="0.5" max="50" value="6.0" />
           </label>
           <label class="field">
             <span>账户最大总回撤熔断 (%)</span>
-            <input id="risk-max-dd" type="number" step="0.5" min="1.0" max="80" value="10.0" />
+            <input id="risk-max-dd" type="number" step="0.5" min="1.0" max="80" value="22.0" />
+          </label>
+          <label class="field">
+            <span>熔断执行动作</span>
+            <select id="risk-trip-action">
+              <option value="tiered">软硬分级：单日停开新仓 / 总回撤全平暂停（推荐）</option>
+              <option value="flatten_and_pause">硬熔断：触发即全平并暂停策略</option>
+              <option value="halt_new_only">软熔断：仅停开新仓（保留持仓与止损）</option>
+            </select>
           </label>
           <label class="field">
             <span>Webhook 推送地址 / TG Token</span>
@@ -171,10 +179,6 @@
                 <span>启用总风控</span>
               </label>
               <label class="checkbox-label">
-                <input id="risk-auto-pause" type="checkbox" checked />
-                <span>熔断后全停策略</span>
-              </label>
-              <label class="checkbox-label">
                 <input id="risk-notify-trades" type="checkbox" checked />
                 <span>成交推送</span>
               </label>
@@ -182,6 +186,7 @@
             <div class="btn-group">
               <button type="submit" id="btn-save-risk" class="btn btn-primary btn-sm">保存风控</button>
               <button type="button" id="btn-test-webhook" class="btn btn-outline btn-sm">测试推送</button>
+              <button type="button" id="btn-sync-risk-baseline" class="btn btn-outline btn-sm" title="手动充值/提现后点击，以当前总净值刷新日初与峰值基准，防止误触发熔断">同步净值基准</button>
               <button type="button" id="btn-reset-risk" class="btn btn-ghost btn-sm">解除熔断</button>
             </div>
           </div>
@@ -551,6 +556,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=34"></script>
+  <script src="/static/app.js?v=35"></script>
 </body>
 </html>

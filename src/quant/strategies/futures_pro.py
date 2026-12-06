@@ -867,15 +867,21 @@ def _chandelier_direction(
     return direction
 
 
-def _chandelier_direction_with_stops(
+def _chandelier_core(
     ohlcv_map: dict[str, pd.DataFrame],
     cfg: FuturesProConfig,
-) -> tuple[pd.DataFrame, dict[str, pd.DataFrame]]:
-    """Chandelier position matrix PLUS the protective ATR-trail stop in force during
-    each bar. The level for bar `t` uses only data up to bar `t-1` (trailing extreme
+) -> tuple[pd.DataFrame, dict[str, pd.DataFrame], dict[str, dict[str, float]]]:
+    """Compute Chandelier position matrix, historical bar stops, and upcoming bar live stops.
+
+    The level for bar ``t`` uses only data up to bar ``t-1`` (trailing extreme
     and ATR before the current bar is observed), so the backtest engine can fill an
-    intrabar touch at the stop price without look-ahead.
+    intrabar touch at the stop price without look-ahead. ``next_stops`` projects the
+    same trailing stop formula from the last closed bar onto the upcoming live bar.
     """
+    if not ohlcv_map:
+        empty = pd.DataFrame()
+        return empty, {}, {}
+
     closes = pd.DataFrame({k: v["close"] for k, v in ohlcv_map.items()}).sort_index().ffill()
     highs = pd.DataFrame({k: v["high"] for k, v in ohlcv_map.items()}).sort_index().ffill()
     lows = pd.DataFrame({k: v["low"] for k, v in ohlcv_map.items()}).sort_index().ffill()
@@ -939,7 +945,41 @@ def _chandelier_direction_with_stops(
         )
         for j, col in enumerate(closes.columns)
     }
+    next_stops: dict[str, dict[str, float]] = {}
+    if n_rows > 0:
+        for j, col in enumerate(closes.columns):
+            a_last = atr_mat[-1, j]
+            if not np.isfinite(a_last) or pos[j] == 0.0:
+                continue
+            if pos[j] > 0.0:
+                lvl = float(ext[j] - cfg.atr_mult * a_last)
+                if lvl > 0.0:
+                    next_stops[str(col)] = {"long": round(lvl, 8)}
+            elif pos[j] < 0.0:
+                lvl = float(ext[j] + cfg.atr_mult * a_last)
+                if lvl > 0.0:
+                    next_stops[str(col)] = {"short": round(lvl, 8)}
+    return direction, stops, next_stops
+
+
+def _chandelier_direction_with_stops(
+    ohlcv_map: dict[str, pd.DataFrame],
+    cfg: FuturesProConfig,
+) -> tuple[pd.DataFrame, dict[str, pd.DataFrame]]:
+    """Chandelier position matrix PLUS the protective ATR-trail stop in force during each bar."""
+    direction, stops, _ = _chandelier_core(ohlcv_map, cfg)
     return direction, stops
+
+
+def compute_live_chandelier_stops(
+    ohlcv_map: dict[str, pd.DataFrame],
+    config: FuturesProConfig | None = None,
+) -> dict[str, dict[str, float]]:
+    """Compute causal Chandelier protective stop levels for the upcoming live 1h bar."""
+    if not ohlcv_map:
+        return {}
+    _, _, next_stops = _chandelier_core(ohlcv_map, config or FuturesProConfig())
+    return next_stops
 
 
 def generate_futures_pro_score(

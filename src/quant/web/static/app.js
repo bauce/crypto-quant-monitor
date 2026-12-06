@@ -1389,7 +1389,7 @@ function switchSettingsTab(tab) {
 const _OP_BUTTON_IDS = [
   "btn-start-all", "btn-start-agg", "btn-stop-all", "btn-flat-rest", "btn-reset-all",
   "btn-connect", "btn-disconnect", "btn-reconcile", "btn-testnet-order",
-  "btn-save-risk", "btn-reset-risk", "btn-test-webhook", "btn-restart-server",
+  "btn-save-risk", "btn-reset-risk", "btn-sync-risk-baseline", "btn-test-webhook", "btn-restart-server",
   "btn-save-db",
 ];
 
@@ -1770,18 +1770,27 @@ async function loadRiskStatus() {
     if (badge) {
       badge.textContent = st.tripped ? "⛔ 已触发熔断" : "风控正常";
       badge.className = st.tripped ? "tag down" : "tag up";
+      badge.title = st.tripped ? (st.trip_reason || "已触发账户级风控熔断") : "风控状态正常";
     }
     if (meta) {
-      meta.textContent = `今日亏损 -${Number(st.daily_loss_pct || 0).toFixed(2)}% · 总回撤 -${Number(st.total_dd_pct || 0).toFixed(2)}%`;
+      const baseNote =
+        Number(st.peak_equity || 0) > 0
+          ? `（日初 $${Number(st.daily_start_equity || 0).toLocaleString(undefined, { maximumFractionDigits: 2 })} · 峰值 $${Number(st.peak_equity || 0).toLocaleString(undefined, { maximumFractionDigits: 2 })}）`
+          : "";
+      meta.textContent = `今日亏损 -${Number(st.daily_loss_pct || 0).toFixed(2)}% · 总回撤 -${Number(st.total_dd_pct || 0).toFixed(2)}%${baseNote}`;
     }
     const cfg = st.config || {};
-    document.getElementById("risk-max-daily").value = cfg.max_daily_loss_pct ?? 3.0;
-    document.getElementById("risk-max-dd").value = cfg.max_total_dd_pct ?? 10.0;
+    document.getElementById("risk-max-daily").value = cfg.max_daily_loss_pct ?? 6.0;
+    document.getElementById("risk-max-dd").value = cfg.max_total_dd_pct ?? 22.0;
+    const actionSel = document.getElementById("risk-trip-action");
+    if (actionSel) {
+      actionSel.value =
+        cfg.trip_action || (cfg.auto_pause_on_trip === false ? "halt_new_only" : "flatten_and_pause");
+    }
     document.getElementById("risk-webhook-url").value = cfg.webhook_url || "";
     document.getElementById("risk-webhook-type").value = cfg.webhook_type || "auto";
     document.getElementById("risk-tg-chat-id").value = cfg.telegram_chat_id || "";
     document.getElementById("risk-enabled").checked = cfg.enabled !== false;
-    document.getElementById("risk-auto-pause").checked = cfg.auto_pause_on_trip !== false;
     document.getElementById("risk-notify-trades").checked = cfg.notify_trades !== false;
   } catch (err) {
     console.warn("load risk failed", err);
@@ -1882,11 +1891,14 @@ document.addEventListener("visibilitychange", () => {
 });
 
 function collectRiskPayload() {
+  const actionEl = document.getElementById("risk-trip-action");
+  const tripAction = (actionEl && actionEl.value) || "tiered";
   return {
     enabled: document.getElementById("risk-enabled").checked,
-    max_daily_loss_pct: Number(document.getElementById("risk-max-daily").value) || 3.0,
-    max_total_dd_pct: Number(document.getElementById("risk-max-dd").value) || 10.0,
-    auto_pause_on_trip: document.getElementById("risk-auto-pause").checked,
+    max_daily_loss_pct: Number(document.getElementById("risk-max-daily").value) || 6.0,
+    max_total_dd_pct: Number(document.getElementById("risk-max-dd").value) || 22.0,
+    trip_action: tripAction,
+    auto_pause_on_trip: tripAction !== "halt_new_only",
     webhook_url: document.getElementById("risk-webhook-url").value.trim(),
     webhook_type: document.getElementById("risk-webhook-type").value || "auto",
     telegram_chat_id: document.getElementById("risk-tg-chat-id").value.trim(),
@@ -1949,6 +1961,21 @@ if (resetRiskBtn) {
       fb.textContent = resp.ok
         ? "✅ 已解除熔断并重置净值基线"
         : `❌ 解除熔断失败: ${await _readErrorDetail(resp)}`;
+    }
+    await loadRiskStatus();
+    await fetchSnapshot();
+  });
+}
+
+const syncBaselineBtn = document.getElementById("btn-sync-risk-baseline");
+if (syncBaselineBtn) {
+  syncBaselineBtn.addEventListener("click", async () => {
+    const fb = document.getElementById("risk-feedback");
+    const resp = await fetch("/api/risk/sync-baseline", { method: "POST" });
+    if (fb) {
+      fb.textContent = resp.ok
+        ? "✅ 已同步当前净值为日初与峰值基准"
+        : `❌ 同步基准失败: ${await _readErrorDetail(resp)}`;
     }
     await loadRiskStatus();
     await fetchSnapshot();

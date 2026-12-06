@@ -31,6 +31,7 @@ from quant.strategies.futures_pro import (
     FuturesProConfig,
     _inactive_crowding_summary,
     compute_crowding_scores,
+    compute_live_chandelier_stops,
     generate_futures_pro_weights,
 )
 from quant.web.database import (
@@ -546,6 +547,10 @@ class DashboardState:
         self._deriv_1h_cache: dict[str, dict[str, pd.Series]] = {}
         self._deriv_funding_cache: dict[str, pd.Series] = {}
         self._futures_pro_crowding_info: dict[str, object] = {}
+        self._futures_pro_stops: dict[str, dict[str, float]] = {}
+        self._crowding_degraded_since: float = 0.0
+        self._crowding_degraded_alert_active: bool = False
+        self._crowding_degraded_alert_sec: float = 7200.0
         self._whale_signals: dict[str, WhaleSignal] = {}
         self._last_whale_ts: float = 0.0
         self._whale_fetching: bool = False
@@ -618,6 +623,8 @@ class DashboardState:
         self._reconciler = PositionReconciler()
         self._last_reconcile_ts: float = 0.0
         self._last_reconcile_report: ReconcileReport | None = None
+        self._reconcile_mismatch_streak: int = 0
+        self._reconcile_alert_active: bool = False
         self._risk_guard = AccountRiskGuard()
         self._notifier = WebhookNotifier(proxy=self._proxy)
         self._user_ws: BinanceUserDataStream | None = None
@@ -961,6 +968,8 @@ class DashboardState:
             self._cached_live_total_eq = 0.0
             self._last_reconcile_report = None
             self._last_reconcile_ts = 0.0
+            self._reconcile_mismatch_streak = 0
+            self._reconcile_alert_active = False
             self._invalidate_snapshot_cache()
             return self._connection_status()
 
@@ -1001,6 +1010,8 @@ class DashboardState:
             self._notifier.set_proxy(None)
             self._last_reconcile_report = None
             self._last_reconcile_ts = 0.0
+            self._reconcile_mismatch_streak = 0
+            self._reconcile_alert_active = False
             self._engine.reset(clear_ticks=False)
             self._delete_saved_credentials()
             self._save_runtime_state()
@@ -1164,6 +1175,8 @@ class DashboardState:
             )
             self._last_reconcile_report = None
             self._last_reconcile_ts = 0.0
+            self._reconcile_mismatch_streak = 0
+            self._reconcile_alert_active = False
             self._cached_live_balances = []
             self._cached_live_positions = []
             self._cached_live_total_eq = 0.0
@@ -1560,19 +1573,28 @@ class DashboardState:
         if newly_tripped:
             # risk_st.config 里的 webhook_url 已脱敏，动作与推送必须取真实配置
             real_cfg = self._risk_guard.config
-            if real_cfg.auto_pause_on_trip:
+            action = real_cfg.effective_trip_action()
+            should_flatten_pause = (
+                risk_st.trip_kind == "zero_equity"
+                or action == "flatten_and_pause"
+                or (action == "tiered" and risk_st.trip_kind == "total_dd")
+            )
+            if should_flatten_pause:
                 self._engine.set_all_strategies(
                     False, self._prices, exchange=self._exchange, is_sandbox=self._sandbox
                 )
-                self._force_save_runtime_state()
+                action_msg = "已立即市价全平所有策略持仓并暂停全部策略（需人工解除熔断后重启）"
+            else:
+                action_msg = "已进入软熔断：禁止新开仓/加仓，现有持仓保留并继续受止损保护"
+            self._force_save_runtime_state()
             if real_cfg.notify_alerts:
+                kind_key = risk_st.trip_kind or "trip"
                 self._notifier.notify_async(
                     real_cfg,
-                    event_key="risk:circuit_breaker",
+                    event_key=f"risk:circuit_breaker:{kind_key}",
                     title="账户级风控熔断触发",
                     message=(
-                        f"{risk_st.trip_reason}\n当前净值: ${total_equity:,.2f} · "
-                        f"已暂停所有新开仓保护资金"
+                        f"{risk_st.trip_reason}\n当前净值: ${total_equity:,.2f}\n{action_msg}"
                     ),
                     level="ALERT",
                     min_interval_sec=30.0,
@@ -1665,23 +1687,27 @@ class DashboardState:
         self._invalidate_snapshot_cache()
         return st
 
-    def reset_risk_breaker(self) -> RiskStatus:
+    def _current_risk_equity(self) -> float:
         if self._mode == "live":
             if self._live_equity_history:
-                cur_eq = self._live_equity_history[-1].equity
-            elif self._cached_live_total_eq > 0.0:
-                cur_eq = self._cached_live_total_eq
-            else:
-                cur_eq = 0.0
-        else:
-            cur_eq = (
-                self._equity_history[-1].equity
-                if self._equity_history
-                else self._initial_equity
-            )
+                return self._live_equity_history[-1].equity
+            if self._cached_live_total_eq > 0.0:
+                return self._cached_live_total_eq
+            return 0.0
+        return self._equity_history[-1].equity if self._equity_history else self._initial_equity
+
+    def reset_risk_breaker(self) -> RiskStatus:
+        cur_eq = self._current_risk_equity()
         self._live_zero_eq_streak = 0
         st = self._risk_guard.reset_breaker(cur_eq)
         self._engine.risk_halted = False
+        self._force_save_runtime_state()
+        self._invalidate_snapshot_cache()
+        return st
+
+    def sync_risk_baseline(self) -> RiskStatus:
+        cur_eq = self._current_risk_equity()
+        st = self._risk_guard.sync_baseline(cur_eq)
         self._force_save_runtime_state()
         self._invalidate_snapshot_cache()
         return st
@@ -2263,6 +2289,7 @@ class DashboardState:
                             or bar_hour != self._last_fusion_closed_hour
                         )
                     targets: dict[str, float] | None = None
+                    stops_new: dict[str, dict[str, float]] | None = None
                     crowding_info_new: dict[str, object] | None = None
                     if need_fpro:
                         crowding_info_new = {}
@@ -2285,6 +2312,8 @@ class DashboardState:
                             crowding_scores=crowding_scores,
                             crowding_info_out=crowding_info_new,
                         )
+                        raw_stops = compute_live_chandelier_stops(ohlcv_1h, self._futures_pro_cfg)
+                        stops_new = {f"{coin}/USDT": dict(st) for coin, st in raw_stops.items()}
                         last_row = weights_df.iloc[-1]
                         targets = {
                             f"{coin}/USDT": round(float(val), 4)
@@ -2305,6 +2334,8 @@ class DashboardState:
                         if targets is not None:
                             self._futures_pro_targets = targets
                             self._last_futures_pro_closed_hour = bar_hour
+                            if stops_new is not None:
+                                self._futures_pro_stops = stops_new
                             if crowding_info_new is not None:
                                 self._futures_pro_crowding_info = crowding_info_new
                         if fusion_targets is not None:
@@ -2313,6 +2344,8 @@ class DashboardState:
                                 self._last_fusion_closed_hour = bar_hour
                         elif not need_fusion_now:
                             self._fusion_targets = {}
+                    if crowding_info_new is not None:
+                        self._check_crowding_health_alert(crowding_info_new)
                 self._last_futures_pro_ts = time.monotonic()
             except Exception:  # noqa: BLE001
                 with self._futures_exchange_lock:
@@ -2950,12 +2983,14 @@ class DashboardState:
     def get_micro_snapshot(self) -> dict[str, object]:
         with self._lock:
             crowding_copy = dict(self._futures_pro_crowding_info)
+            stops_copy = {k: dict(v) for k, v in self._futures_pro_stops.items()}
         if self._micro_feed is None:
             return {
                 "ok": False,
                 "enabled": False,
                 "symbols": [],
                 "crowding_throttle": crowding_copy,
+                "chandelier_stops": stops_copy,
             }
         try:
             snaps = self._micro_feed.snapshot(max_age_sec=10.0)
@@ -2969,6 +3004,7 @@ class DashboardState:
             "streams": self._micro_feed.stream_health(),
             "symbols": {s: dataclasses.asdict(v) for s, v in snaps.items()},
             "crowding_throttle": crowding_copy,
+            "chandelier_stops": stops_copy,
         }
 
     def get_signal_ledger(
@@ -4067,9 +4103,104 @@ class DashboardState:
                 report.summary = "; ".join(report.repaired_actions)
                 self._save_runtime_state()
 
+        real_cfg = self._risk_guard.config
+        if report.status == "DRIFT" and report.mismatches > 0:
+            self._reconcile_mismatch_streak += 1
+            if self._reconcile_mismatch_streak >= 2:
+                self._reconcile_alert_active = True
+                if real_cfg.notify_alerts and real_cfg.webhook_url.strip():
+                    lines = [
+                        (
+                            f"- {d.symbol} [{d.drift_type}]: "
+                            f"账本 {d.expected_qty:+.4f} vs 实盘 {d.actual_qty:+.4f}"
+                        )
+                        for d in report.drifts[:6]
+                    ]
+                    if len(report.drifts) > 6:
+                        lines.append(f"... 共 {len(report.drifts)} 项差异")
+                    self._notifier.notify_async(
+                        real_cfg,
+                        event_key="reconcile:drift",
+                        title="仓位对账异常告警",
+                        message=(
+                            f"连续 {self._reconcile_mismatch_streak} 次检测到账本与交易所持仓不一致"
+                            f"（{report.mismatches} 项）:\n" + "\n".join(lines)
+                        ),
+                        level="ALERT",
+                        min_interval_sec=1800.0,
+                    )
+        else:
+            if self._reconcile_alert_active:
+                if real_cfg.notify_alerts and real_cfg.webhook_url.strip():
+                    self._notifier.notify_async(
+                        real_cfg,
+                        event_key="reconcile:recovered",
+                        title="仓位对账已恢复正常",
+                        message=report.summary or "账本与交易所持仓已重新对齐",
+                        level="INFO",
+                        min_interval_sec=60.0,
+                    )
+            self._reconcile_mismatch_streak = 0
+            self._reconcile_alert_active = False
+
         self._last_reconcile_report = report
         self._last_reconcile_ts = time.monotonic()
         return report
+
+    def _check_crowding_health_alert(
+        self, crowding_info: dict[str, object], now_mono: float | None = None
+    ) -> None:
+        """Emit an active alert if crowding throttle stays degraded (1.0x) beyond threshold."""
+        now_m = time.monotonic() if now_mono is None else float(now_mono)
+        scope = str(crowding_info.get("scope") or "")
+        if not crowding_info or scope == "off":
+            self._crowding_degraded_since = 0.0
+            self._crowding_degraded_alert_active = False
+            return
+
+        real_cfg = self._risk_guard.config
+        if bool(crowding_info.get("active")):
+            if self._crowding_degraded_alert_active:
+                if real_cfg.notify_alerts and real_cfg.webhook_url.strip():
+                    majors = crowding_info.get("majors_used") or []
+                    n_maj = len(majors) if isinstance(majors, (list, tuple, set)) else 0
+                    self._notifier.notify_async(
+                        real_cfg,
+                        event_key="crowding:recovered",
+                        title="拥挤度风控已恢复正常",
+                        message=(
+                            f"模式 {scope} 已恢复生效（有效主流币 {n_maj} 个，"
+                            f"mkt_cs_5m={crowding_info.get('mkt_cs_5m')}）"
+                        ),
+                        level="INFO",
+                        min_interval_sec=60.0,
+                    )
+            self._crowding_degraded_since = 0.0
+            self._crowding_degraded_alert_active = False
+            return
+
+        if self._crowding_degraded_since <= 0.0:
+            self._crowding_degraded_since = now_m
+        elapsed = now_m - self._crowding_degraded_since
+        if elapsed >= self._crowding_degraded_alert_sec:
+            self._crowding_degraded_alert_active = True
+            if real_cfg.notify_alerts and real_cfg.webhook_url.strip():
+                hrs = elapsed / 3600.0
+                reason = str(crowding_info.get("reason") or "unknown")
+                majors = crowding_info.get("majors_used") or []
+                n_maj = len(majors) if isinstance(majors, (list, tuple, set)) else 0
+                self._notifier.notify_async(
+                    real_cfg,
+                    event_key="crowding:degraded",
+                    title="拥挤度风控持续降级告警",
+                    message=(
+                        f"FuturesPro V5 拥挤度风控（{scope}）已持续降级 1.0x 达 {hrs:.1f} 小时\n"
+                        f"原因: {reason} | 有效主流币: {n_maj} 个\n"
+                        f"请检查 Binance 衍生品 REST 接口连通性或限流状态。"
+                    ),
+                    level="ALERT",
+                    min_interval_sec=7200.0,
+                )
 
     def reconcile_now(self, repair: bool = False) -> ReconcileReport:
         """Run immediate position reconciliation against connected futures account."""
@@ -4269,6 +4400,7 @@ class DashboardState:
                     funding_copy = dict(self._funding_rates_pct)
                     fpro_copy = dict(self._futures_pro_targets)
                     fpro_crowding_copy = dict(self._futures_pro_crowding_info)
+                    fpro_stops_copy = {k: dict(v) for k, v in self._futures_pro_stops.items()}
                     fusion_copy = dict(self._fusion_targets)
                     whale_copy = dict(self._whale_signals)
                 self._engine.on_market_tick(
@@ -4277,6 +4409,7 @@ class DashboardState:
                     funding_rates_pct=funding_copy,
                     futures_pro_targets=fpro_copy,
                     futures_pro_crowding=fpro_crowding_copy,
+                    futures_pro_stops=fpro_stops_copy,
                     fusion_targets=fusion_copy,
                     whale_signals=whale_copy,
                     micro_closes_1m=self._collect_micro_closes_1m(),
@@ -4336,6 +4469,7 @@ class DashboardState:
                 funding_copy = dict(self._funding_rates_pct)
                 fpro_copy = dict(self._futures_pro_targets)
                 fpro_crowding_copy = dict(self._futures_pro_crowding_info)
+                fpro_stops_copy = {k: dict(v) for k, v in self._futures_pro_stops.items()}
                 fusion_copy = dict(self._fusion_targets)
                 whale_copy = dict(self._whale_signals)
             self._engine.on_market_tick(
@@ -4344,6 +4478,7 @@ class DashboardState:
                 funding_rates_pct=funding_copy,
                 futures_pro_targets=fpro_copy,
                 futures_pro_crowding=fpro_crowding_copy,
+                futures_pro_stops=fpro_stops_copy,
                 fusion_targets=fusion_copy,
                 whale_signals=whale_copy,
                 micro_closes_1m=self._collect_micro_closes_1m(),
