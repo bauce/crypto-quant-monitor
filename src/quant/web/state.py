@@ -401,6 +401,7 @@ class StrategyEnabledRequest(BaseModel):
 class AllocationRequest(BaseModel):
     allocation_pct: float | None = Field(default=None, ge=0.0, le=100.0)
     allocated_capital: float | None = Field(default=None, ge=0.0)
+    confirm_running: bool = False
 
 
 class ExecutionLog(BaseModel):
@@ -592,6 +593,8 @@ class DashboardState:
         self._last_cs_neutral_ts: float = 0.0
         self._last_cs_neutral_closed_hour: int = -1
         self._cs_neutral_fetching: bool = False
+        self._last_cs50_price_ts: float = 0.0
+        self._cs50_price_fetching: bool = False
         self._cs50_ohlcv_cache: dict[str, pd.DataFrame] = {}
         self._cs50_prem_cache: dict[str, pd.Series] = {}
         self._cs50_fund_cache: dict[str, pd.Series] = {}
@@ -973,6 +976,9 @@ class DashboardState:
                     except Exception:  # noqa: BLE001
                         pass
                 self._engine.reset(clear_ticks=False)
+                self._engine.clear_symbol_quarantine()
+                self._engine.clear_leverage_cache()
+                self._last_cs_neutral_closed_hour = -1
                 with self._exchange_io_lock:
                     self._refresh_open_orders(ex)
 
@@ -1064,6 +1070,9 @@ class DashboardState:
             self._reconcile_mismatch_streak = 0
             self._reconcile_alert_active = False
             self._engine.reset(clear_ticks=False)
+            self._engine.clear_symbol_quarantine()
+            self._engine.clear_leverage_cache()
+            self._last_cs_neutral_closed_hour = -1
             self._delete_saved_credentials()
             self._save_runtime_state()
             self._invalidate_snapshot_cache()
@@ -1355,6 +1364,7 @@ class DashboardState:
             available_capital=self.current_available_capital(),
             allocation_pct=req.allocation_pct,
             allocated_capital=req.allocated_capital,
+            confirm_running=req.confirm_running,
         )
         if updated:
             self._save_runtime_state()
@@ -2407,15 +2417,102 @@ class DashboardState:
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _get_tradable_cs50_coins(
+        self, public_ex: ccxt.Exchange | None
+    ) -> tuple[list[str], int]:
+        """Filter CS50 coins against live exchange markets (fallback public) & quarantine."""
+        ref_ex = (
+            self._exchange
+            if (
+                self._mode == "live"
+                and self._exchange is not None
+                and isinstance(getattr(self._exchange, "markets", None), dict)
+                and len(self._exchange.markets) >= 10
+            )
+            else public_ex
+        )
+        tradable: list[str] = []
+        for coin in CS_NEUTRAL_50_COINS:
+            sym = f"{coin}/USDT"
+            if self._engine.is_symbol_quarantined(sym):
+                continue
+            if not LiveStrategyEngine._is_exchange_symbol_tradable(ref_ex, sym, "future"):
+                continue
+            tradable.append(coin)
+        return tradable, len(CS_NEUTRAL_50_COINS) - len(tradable)
+
+    def _refresh_cs50_prices_async(self) -> None:
+        """Keep mark prices and funding rates fresh (~8s) for all 50 CS-Neutral coins."""
+        if not self._enable_public_market_fetch:
+            return
+        cs50_active = self._is_strategy_active("cs-neutral-50") or any(
+            s.id == "cs-neutral-50" and bool(s.pro_legs) for s in self._engine.strategies
+        )
+        if not cs50_active:
+            return
+        now = time.monotonic()
+        if self._cs50_price_fetching or (
+            self._last_cs50_price_ts > 0 and (now - self._last_cs50_price_ts) < 8.0
+        ):
+            return
+        self._cs50_price_fetching = True
+
+        def _worker() -> None:
+            try:
+                ex = self._get_futures_public_exchange()
+                if hasattr(ex, "fapiPublicGetPremiumIndex"):
+                    prem_rows = ex.fapiPublicGetPremiumIndex()
+                    if isinstance(prem_rows, list):
+                        wanted = {f"{c}USDT": f"{c}/USDT" for c in CS_NEUTRAL_50_COINS}
+                        price_updates: dict[str, float] = {}
+                        funding_updates: dict[str, float] = {}
+                        for row in prem_rows:
+                            if not isinstance(row, dict):
+                                continue
+                            key = wanted.get(str(row.get("symbol", "")))
+                            if not key:
+                                continue
+                            mp = row.get("markPrice")
+                            if mp is not None:
+                                try:
+                                    val = float(mp)
+                                    if math.isfinite(val) and val > 0.0:
+                                        price_updates[key] = val
+                                except (TypeError, ValueError):
+                                    pass
+                            fr = row.get("lastFundingRate")
+                            if fr is not None:
+                                try:
+                                    f_val = float(fr) * 100.0
+                                    if math.isfinite(f_val):
+                                        funding_updates[key] = round(f_val, 5)
+                                except (TypeError, ValueError):
+                                    pass
+                        if price_updates or funding_updates:
+                            with self._lock:
+                                if price_updates:
+                                    self._prices.update(price_updates)
+                                if funding_updates:
+                                    self._funding_rates_pct.update(funding_updates)
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                self._last_cs50_price_ts = time.monotonic()
+                self._cs50_price_fetching = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def _refresh_cs_neutral_targets_async(self) -> None:
         """Compute 50-coin beta-neutral targets on closed 1h OHLCV, premium, and funding."""
         if not self._enable_public_market_fetch or not self._is_strategy_active("cs-neutral-50"):
             return
         expected_closed_hour = (int(time.time()) // 3600) - 1
+        quarantined = self._engine.quarantined_symbols()
         with self._lock:
             has_targets = bool(self._cs_neutral_targets)
             last_hour = self._last_cs_neutral_closed_hour
-        if has_targets and last_hour >= expected_closed_hour:
+            stale_quarantined = bool(quarantined & set(self._cs_neutral_targets.keys()))
+        if has_targets and last_hour >= expected_closed_hour and not stale_quarantined:
             return
         now = time.monotonic()
         if self._cs_neutral_fetching or (
@@ -2432,26 +2529,43 @@ class DashboardState:
                 except Exception:  # noqa: BLE001
                     ex = None
 
-                # 1. Single batch /fapi/v1/premiumIndex request updates mark prices for all 50 coins
+                # 1. Single batch /fapi/v1/premiumIndex updates mark prices & funding for 50 coins
                 if ex is not None and hasattr(ex, "fapiPublicGetPremiumIndex"):
                     try:
                         prem_rows = ex.fapiPublicGetPremiumIndex()
                         if isinstance(prem_rows, list):
                             wanted = {f"{c}USDT": f"{c}/USDT" for c in CS_NEUTRAL_50_COINS}
                             price_updates: dict[str, float] = {}
+                            funding_updates: dict[str, float] = {}
                             for row in prem_rows:
                                 if not isinstance(row, dict):
                                     continue
                                 sym_u = str(row.get("symbol", ""))
                                 key = wanted.get(sym_u)
+                                if not key:
+                                    continue
                                 mp = row.get("markPrice")
-                                if key and mp is not None:
-                                    val = float(mp)
-                                    if val > 0:
-                                        price_updates[key] = val
-                            if price_updates:
+                                if mp is not None:
+                                    try:
+                                        val = float(mp)
+                                        if math.isfinite(val) and val > 0:
+                                            price_updates[key] = val
+                                    except (TypeError, ValueError):
+                                        pass
+                                fr = row.get("lastFundingRate")
+                                if fr is not None:
+                                    try:
+                                        f_val = float(fr) * 100.0
+                                        if math.isfinite(f_val):
+                                            funding_updates[key] = round(f_val, 5)
+                                    except (TypeError, ValueError):
+                                        pass
+                            if price_updates or funding_updates:
                                 with self._lock:
-                                    self._prices.update(price_updates)
+                                    if price_updates:
+                                        self._prices.update(price_updates)
+                                    if funding_updates:
+                                        self._funding_rates_pct.update(funding_updates)
                     except Exception:  # noqa: BLE001
                         pass
 
@@ -2462,14 +2576,15 @@ class DashboardState:
                 prem_map: dict[str, pd.Series] = {}
                 fund_map: dict[str, pd.Series] = {}
 
-                for coin in CS_NEUTRAL_50_COINS:
+                tradable_coins, excluded_cnt = self._get_tradable_cs50_coins(ex)
+                for coin in tradable_coins:
                     df = self._cs50_ohlcv_cache.get(coin)
                     if df is None:
                         vpath = vision_dir / f"{coin}_1h_merged.parquet"
                         fpath = fut_dir / f"binance_{coin}_USDT_USDT_1h.parquet"
                         src = vpath if vpath.exists() else fpath
                         if src.exists():
-                            df = pd.read_parquet(src).sort_index().tail(600)
+                            df = pd.read_parquet(src).sort_index().tail(720)
                             df.index = pd.to_datetime(df.index, utc=True)
 
                     if df is not None and not df.empty:
@@ -2481,9 +2596,13 @@ class DashboardState:
                             )
                             + 4
                         )
-                        k_limit = min(480, max(24, gap_h)) if gap_h <= 480 else 360
+                        if gap_h > 480:
+                            df = None
+                            k_limit = 720
+                        else:
+                            k_limit = min(480, max(24, gap_h))
                     else:
-                        k_limit = 360
+                        k_limit = 720
 
                     if ex is not None:
                         try:
@@ -2506,10 +2625,10 @@ class DashboardState:
                                     df = (
                                         df[~df.index.duplicated(keep="last")]
                                         .sort_index()
-                                        .tail(600)
+                                        .tail(720)
                                     )
                                 else:
-                                    df = fresh
+                                    df = fresh.tail(720)
                         except Exception:  # noqa: BLE001
                             pass
 
@@ -2528,7 +2647,7 @@ class DashboardState:
                     p_pairs: list[tuple[int, float]] = []
                     if ex is not None and hasattr(ex, "fapiPublicGetPremiumIndexKlines"):
                         try:
-                            p_lim = 24 if (c_prem is not None and not c_prem.empty) else 168
+                            p_lim = 24 if (c_prem is not None and not c_prem.empty) else 480
                             rows = ex.fapiPublicGetPremiumIndexKlines(
                                 {"symbol": mkt_sym, "interval": "1h", "limit": p_lim}
                             )
@@ -2538,7 +2657,7 @@ class DashboardState:
                                         p_pairs.append((int(r[0]), float(r[4])))
                         except Exception:  # noqa: BLE001
                             pass
-                    m_prem = self._merge_utc_series(c_prem, p_pairs, 480)
+                    m_prem = self._merge_utc_series(c_prem, p_pairs, 720)
                     if m_prem is not None:
                         self._cs50_prem_cache[coin] = m_prem
                         prem_map[coin] = m_prem
@@ -2547,7 +2666,7 @@ class DashboardState:
                     f_pairs: list[tuple[int, float]] = []
                     if ex is not None and hasattr(ex, "fapiPublicGetFundingRate"):
                         try:
-                            f_lim = 15 if (c_fund is not None and not c_fund.empty) else 60
+                            f_lim = 15 if (c_fund is not None and not c_fund.empty) else 200
                             rows = ex.fapiPublicGetFundingRate({"symbol": mkt_sym, "limit": f_lim})
                             if isinstance(rows, list):
                                 for r in rows:
@@ -2582,6 +2701,8 @@ class DashboardState:
                                 funding_map=fund_map,
                                 symbol_suffix="/USDT",
                             )
+                            if excluded_cnt > 0:
+                                new_meta["excluded_coins"] = excluded_cnt
                             with self._lock:
                                 if new_targets:
                                     self._cs_neutral_targets = new_targets
@@ -4636,6 +4757,7 @@ class DashboardState:
                 self._refresh_live_trades_async(exchange)
                 self._refresh_futures_pro_targets_async()
                 self._refresh_cs_neutral_targets_async()
+                self._refresh_cs50_prices_async()
                 self._refresh_whale_from_micro()
                 self._refresh_whale_flow_async()
                 with self._lock:
@@ -4710,6 +4832,8 @@ class DashboardState:
                     self._changes_24h[sym] = round(chg, 2)
                     self._sparklines[sym].append(round(self._prices[sym], 4))
 
+            self._refresh_cs_neutral_targets_async()
+            self._refresh_cs50_prices_async()
             self._refresh_whale_from_micro()
             with self._lock:
                 funding_copy = dict(self._funding_rates_pct)

@@ -40,3 +40,5 @@
 - [ ] 持续积累轻量化 `micro_bars`（1m 级别 K 线与爆仓流）与 `signal_ledger` 样本，定期使用 `/api/realtime/calibration` 与 `scripts/audit_whale_radar.py` 评估主力雷达各评分段真实期望
 - [ ] 在模拟盘或极小资金实盘环境下按周统计 **理论信号价 vs 实际成交均价** 滑点偏差与 Maker 成率（结合 30 天归因表）
 - [ ] 跟踪 **FuturesPro V5 + 1h 快速减仓通道 (`fast_reduce_every=1`) + 超卖防地板空 (`4h RSI<35`) + 拥挤度只减仓 (`mkt_all_5m`)** 与 **跨币高费率资金费套利** 实盘净值回撤与换手表现，再审慎评估卫星策略（如高位反向均值回归 / `Fusion V1`）的资金放开条件
+- [ ] 新增「策略参数可视化配置面板」：支持在 Web 端查看与热更新各策略核心参数（如 FuturesPro V5 的 4h RSI / 拥挤阈值、CS-Neutral 50 的调仓周期 / 槽位数 / 因子权重与单币上限），配合参数校验、二次确认与变更审计日志
+- [ ] 跟踪 **CS-Neutral 50 币 Beta 中性多因子 (`cs-neutral-50`, 3槽72h等权)** 模拟盘/小资金实盘 Maker 挂单成交率与 72h 换手损耗，并实证评估 V5 + CS50 动态状态合成方案

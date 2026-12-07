@@ -381,21 +381,30 @@ def test_strategy_allocation_slider_and_amount() -> None:
     assert client.post("/api/strategies/futures-pro-v4/toggle").json()["status"] == "running"
     assert client.post("/api/strategies/whale-flow-pro/toggle").json()["status"] == "running"
 
-    # Running strategy (whale-flow-pro) can adjust allocation live up to 100% - other_running(50%)
-    r_live = client.post(
+    # Running strategy MUST require confirm_running=True (HTTP 409 without confirmation)
+    r_need_confirm = client.post(
         "/api/strategies/whale-flow-pro/allocation", json={"allocation_pct": 30.0}
+    )
+    assert r_need_confirm.status_code == 409
+
+    # With confirm_running=True, running whale-flow-pro adjusts live within remaining 50%
+    r_live = client.post(
+        "/api/strategies/whale-flow-pro/allocation",
+        json={"allocation_pct": 30.0, "confirm_running": True},
     )
     assert r_live.status_code == 200
     assert r_live.json()["allocation_pct"] == 30.0
 
     # Pushing running whale-flow-pro past 100% - other_running(50%) clamps cleanly to 50.0%
     r_live_clamp = client.post(
-        "/api/strategies/whale-flow-pro/allocation", json={"allocation_pct": 80.0}
+        "/api/strategies/whale-flow-pro/allocation",
+        json={"allocation_pct": 80.0, "confirm_running": True},
     )
     assert r_live_clamp.status_code == 200
     assert r_live_clamp.json()["allocation_pct"] == 50.0
     r_restore = client.post(
-        "/api/strategies/whale-flow-pro/allocation", json={"allocation_pct": 25.0}
+        "/api/strategies/whale-flow-pro/allocation",
+        json={"allocation_pct": 25.0, "confirm_running": True},
     )
     assert r_restore.status_code == 200
 

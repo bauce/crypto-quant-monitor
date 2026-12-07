@@ -205,3 +205,39 @@ def test_custom_factor_weights_and_zero_weight_drop() -> None:
 
     assert verify_zero_lookahead(_sig_fn, ohlcv_map, cutoff_ratio=0.65)
     assert verify_extension_invariance(_sig_fn, ohlcv_map, cut_fracs=(0.6, 0.8))
+
+
+def test_live_rolling_window_slide_invariance_and_betas_exposed() -> None:
+    ohlcv_map, funding_map = _make_synthetic_panel(n_coins=30, n_bars=780, seed=11)
+    cfg = CSNeutralConfig(stagger_slots=3, rebal_every=72, warmup=240, buffer=0.02)
+
+    sub_a = {c: df.iloc[10:730] for c, df in ohlcv_map.items()}
+    sub_b = {c: df.iloc[11:731] for c, df in ohlcv_map.items()}
+    targets_a, meta_a = compute_live_cs_neutral_targets(
+        sub_a, cfg, funding_map=funding_map, symbol_suffix="/USDT"
+    )
+    targets_b, meta_b = compute_live_cs_neutral_targets(
+        sub_b, cfg, funding_map=funding_map, symbol_suffix="/USDT"
+    )
+
+    assert isinstance(meta_a.get("betas"), dict)
+    assert len(meta_a["betas"]) == 30
+    assert all(np.isfinite(float(v)) for v in meta_a["betas"].values())
+
+    # Shifting window by 1h off a 24h slot boundary must not trigger false rebalance churn
+    max_diff = max(
+        abs(targets_a.get(k, 0.0) - targets_b.get(k, 0.0))
+        for k in (set(targets_a) | set(targets_b))
+    )
+    assert max_diff < 0.005
+
+    # Slot-anchored start in compute_live_cs_neutral_targets makes front-window trimming identical
+    sub_11_same_end = {c: df.iloc[11:730] for c, df in ohlcv_map.items()}
+    targets_same_end, _ = compute_live_cs_neutral_targets(
+        sub_11_same_end, cfg, funding_map=funding_map, symbol_suffix="/USDT"
+    )
+    anchor_diff = max(
+        abs(targets_a.get(k, 0.0) - targets_same_end.get(k, 0.0))
+        for k in (set(targets_a) | set(targets_same_end))
+    )
+    assert anchor_diff < 1e-4

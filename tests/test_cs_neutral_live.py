@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import pytest
+
 from quant.web.live_engine import LiveStrategyEngine
 from quant.web.reconciler import PositionReconciler
 from quant.web.state import DashboardState
@@ -238,8 +240,14 @@ def test_live_allocation_resize_rebalances_and_zero_exits_cleanly() -> None:
     assert init_btc_qty > 0
     assert set(cs.pro_legs.keys()) == {"SOL/USDT", "XRP/USDT"}
 
+    # Running allocation resize without confirm_running=True must fail cleanly
+    with pytest.raises(ValueError, match="二次确认"):
+        engine.set_allocation("futures-pro-v4", 10_000.0, allocation_pct=20.0)
+
     # Live-shrink running V5 from 50% ($5,000) to 20% ($2,000): must unlock immediate rebalance
-    engine.set_allocation("futures-pro-v4", 10_000.0, allocation_pct=20.0)
+    engine.set_allocation(
+        "futures-pro-v4", 10_000.0, allocation_pct=20.0, confirm_running=True
+    )
     assert v5.last_trade_mono == 0.0
     engine.on_market_tick(
         prices,
@@ -250,8 +258,10 @@ def test_live_allocation_resize_rebalances_and_zero_exits_cleanly() -> None:
     )
     assert v5.pro_legs["BTC/USDT"][0] < init_btc_qty * 0.55
 
-    # Dial running cs-neutral-50 down to 0%: must cleanly close all open legs
-    engine.set_allocation("cs-neutral-50", 10_000.0, allocation_pct=0.0)
+    # Dial running cs-neutral-50 down to 0%: must require confirm_running and cleanly close all legs
+    with pytest.raises(ValueError, match="二次确认"):
+        engine.set_allocation("cs-neutral-50", 10_000.0, allocation_pct=0.0)
+    engine.set_allocation("cs-neutral-50", 10_000.0, allocation_pct=0.0, confirm_running=True)
     assert cs.last_trade_mono == 0.0
     engine.on_market_tick(
         prices,
@@ -261,3 +271,192 @@ def test_live_allocation_resize_rebalances_and_zero_exits_cleanly() -> None:
         cs_neutral_meta={"valid_coins": 50, "net_beta": 0.0, "stagger_slots": 3, "rebal_every": 72},
     )
     assert cs.pro_legs == {}
+
+
+def test_non_trading_symbol_filtered_and_4140_quarantined_without_market_fallback() -> None:
+    prices = _base_prices()
+    prices["TON/USDT"] = 3.0
+    engine = LiveStrategyEngine(list(prices.keys()))
+    engine.testnet_order_enabled = True
+    engine.use_maker_orders = True
+    changes = {k: 0.0 for k in prices}
+
+    class _FilteredExchange:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str, str, float]] = []
+            self.markets: dict[str, dict[str, object]] = {
+                f"{sym}:USDT": {
+                    "active": True,
+                    "info": {"status": "TRADING"},
+                    "limits": {"amount": {"min": 0.001}, "cost": {"min": 5.0}},
+                }
+                for sym in (
+                    "BTC/USDT",
+                    "ETH/USDT",
+                    "SOL/USDT",
+                    "XRP/USDT",
+                    "ADA/USDT",
+                    "DOGE/USDT",
+                    "AVAX/USDT",
+                    "ALT00/USDT",
+                    "ALT01/USDT",
+                    "ALT02/USDT",
+                )
+            }
+            self.markets["TON/USDT:USDT"] = {
+                "active": False,
+                "info": {"status": "SETTLING"},
+                "limits": {"amount": {"min": 0.1}, "cost": {"min": 5.0}},
+            }
+
+        def fetch_order_book(self, sym: str, limit: int = 5) -> dict[str, list[list[float]]]:
+            p = prices.get(sym.replace(":USDT", ""), 10.0)
+            return {"bids": [[p * 0.999, 100.0]], "asks": [[p * 1.001, 100.0]]}
+
+        def create_order(self, sym, order_type, side, amount, price=None, params=None):  # type: ignore[no-untyped-def]
+            self.calls.append((str(sym), str(order_type), str(side), float(amount)))
+            return {
+                "id": f"ord-{len(self.calls)}",
+                "status": "closed",
+                "filled": float(amount),
+                "average": float(price or 10.0),
+            }
+
+        def fetch_open_orders(self, symbol=None):  # type: ignore[no-untyped-def]
+            return []
+
+    cs = next(s for s in engine.strategies if s.id == "cs-neutral-50")
+    cs.allocated_capital = 2_000.0
+    engine.toggle_strategy("cs-neutral-50", prices)
+
+    ex = _FilteredExchange()
+    engine.on_market_tick(
+        prices,
+        changes,
+        cs_neutral_targets={
+            "SOL/USDT": 0.05,
+            "ETH/USDT": 0.05,
+            "BTC/USDT": -0.05,
+            "TON/USDT": -0.05,
+        },
+        cs_neutral_meta={"valid_coins": 50, "net_beta": 0.0, "stagger_slots": 3, "rebal_every": 72},
+        exchange=ex,  # type: ignore[arg-type]
+    )
+    assert "TON/USDT" not in cs.pro_legs
+    assert all("TON" not in call[0] for call in ex.calls)
+    net_usd = sum(q * prices[sym] for sym, (q, _) in cs.pro_legs.items())
+    assert abs(net_usd) < 5.0
+
+    # Part 2: -4140 on GTX maker order must NOT fall back to market and must quarantine symbol
+    class _Err4140Exchange:
+        def __init__(self) -> None:
+            self.create_calls = 0
+
+        def fetch_order_book(self, sym: str, limit: int = 5) -> dict[str, list[list[float]]]:
+            return {"bids": [[2.99, 100.0]], "asks": [[3.01, 100.0]]}
+
+        def create_order(self, sym, order_type, side, amount, price=None, params=None):  # type: ignore[no-untyped-def]
+            self.create_calls += 1
+            msg = 'binance {"code":-4140,"msg":"Invalid symbol status for opening position."}'
+            raise RuntimeError(msg)
+
+    errs: list[tuple[str, str, str]] = []
+    err_ex = _Err4140Exchange()
+    st = LiveStrategyEngine._dispatch_testnet_order(
+        err_ex,  # type: ignore[arg-type]
+        True,
+        "TON/USDT",
+        "BUY",
+        20.0,
+        market_type="future",
+        leverage=3,
+        order_style="maker_post_only",
+        ref_price=3.0,
+        sync_exec=True,
+        on_order_error=lambda sym, side, reason: (
+            errs.append((sym, side, reason)),
+            engine._handle_order_error(sym, side, reason),
+        ),
+    )
+    assert st == "FAILED"
+    assert err_ex.create_calls == 1
+    assert len(errs) == 1
+    assert engine.is_symbol_quarantined("TON/USDT")
+    assert not engine._passes_live_entry_limits(err_ex, True, "TON/USDT", 20.0, 3.0)  # type: ignore[arg-type]
+
+
+def test_small_capital_cs50_preserves_beta_neutrality_with_meta_betas() -> None:
+    prices = _base_prices()
+    engine = LiveStrategyEngine(list(prices.keys()))
+    changes = {k: 0.0 for k in prices}
+
+    cs = next(s for s in engine.strategies if s.id == "cs-neutral-50")
+    cs.allocated_capital = 800.0
+    engine.toggle_strategy("cs-neutral-50", prices)
+
+    targets: dict[str, float] = {}
+    betas: dict[str, float] = {}
+    for i in range(20):
+        c_long = f"ALT{i:02d}"
+        c_short = f"ALT{20 + i:02d}"
+        w_mag = 0.060 - 0.002 * i
+        targets[f"{c_long}/USDT"] = w_mag
+        targets[f"{c_short}/USDT"] = -w_mag
+        betas[c_long] = 1.6 if i % 2 == 0 else 0.7
+        betas[c_short] = 0.6 if i % 2 == 0 else 1.5
+
+    engine.on_market_tick(
+        prices,
+        changes,
+        cs_neutral_targets=targets,
+        cs_neutral_meta={
+            "valid_coins": 40,
+            "net_beta": 0.0,
+            "stagger_slots": 3,
+            "rebal_every": 72,
+            "betas": betas,
+        },
+    )
+    assert cs.pro_legs
+    net_usd = sum(q * prices[sym] for sym, (q, _) in cs.pro_legs.items())
+    net_beta_usd = sum(
+        q * prices[sym] * betas[sym.split("/")[0]] for sym, (q, _) in cs.pro_legs.items()
+    )
+    assert abs(net_usd) < 5.0
+    assert abs(net_beta_usd / cs.allocated_capital) < 0.05
+
+
+def test_cs50_price_refresh_updates_all_50_coins_and_funding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    state = DashboardState(
+        enable_public_market_fetch=True,
+        auto_load_saved=False,
+        enable_background_worker=False,
+        enable_ws_feed=False,
+    )
+    cs = next(s for s in state._engine.strategies if s.id == "cs-neutral-50")
+    cs.allocated_capital = 1_000.0
+    cs.status = "running"
+
+    class _PubEx:
+        def fapiPublicGetPremiumIndex(self) -> list[dict[str, str]]:
+            return [
+                {"symbol": "TAOUSDT", "markPrice": "412.5", "lastFundingRate": "0.00025"},
+                {"symbol": "1000PEPEUSDT", "markPrice": "0.0123", "lastFundingRate": "-0.0001"},
+                {"symbol": "ENAUSDT", "markPrice": "0.88", "lastFundingRate": "0.00015"},
+            ]
+
+    monkeypatch.setattr(state, "_get_futures_public_exchange", lambda: _PubEx())
+    state._refresh_cs50_prices_async()
+    deadline = time.monotonic() + 2.0
+    while state._cs50_price_fetching and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+    assert state._prices["TAO/USDT"] == pytest.approx(412.5)
+    assert state._prices["1000PEPE/USDT"] == pytest.approx(0.0123)
+    assert state._prices["ENA/USDT"] == pytest.approx(0.88)
+    assert state._funding_rates_pct["TAO/USDT"] == pytest.approx(0.025)
+    assert state._funding_rates_pct["1000PEPE/USDT"] == pytest.approx(-0.01)

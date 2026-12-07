@@ -332,6 +332,7 @@ def _build_single_slot_weights(
     beta_df: pd.DataFrame | None,
     cfg: CSNeutralConfig,
     rebal_offset: int,
+    seed_at_start: bool = True,
 ) -> pd.DataFrame:
     """Build causal market-neutral weights for one UTC-hour rebalance slot."""
     idx = signal_df.index
@@ -350,7 +351,8 @@ def _build_single_slot_weights(
     start_bar = max(1, cfg.warmup)
 
     for t in range(start_bar, n_rows):
-        if (int(epoch_hours[t]) - rebal_offset) % cfg.rebal_every != 0 and t != start_bar:
+        is_boundary = (int(epoch_hours[t]) - rebal_offset) % cfg.rebal_every == 0
+        if not is_boundary and not (seed_at_start and t == start_bar):
             out[t] = cur
             continue
 
@@ -401,6 +403,7 @@ def generate_cs_neutral_weights(
     premium_map: dict[str, pd.Series] | None = None,
     funding_map: dict[str, pd.Series] | None = None,
     base_offset: int = 0,
+    seed_at_start: bool = True,
 ) -> pd.DataFrame:
     """Generate strictly causal target weights (`sum(|w|) <= gross_target`, dollar+beta neutral)."""
     cfg = config or CSNeutralConfig()
@@ -426,6 +429,7 @@ def generate_cs_neutral_weights(
             beta_df=betas_df,
             cfg=cfg,
             rebal_offset=off,
+            seed_at_start=seed_at_start,
         )
         for off in offsets
     ]
@@ -560,11 +564,30 @@ def compute_live_cs_neutral_targets(
             "rebal_every": cfg.rebal_every,
             "stagger_slots": cfg.stagger_slots,
             "active_factors": list(factors.keys()),
+            "betas": {},
             "reason": "insufficient_data",
         }
 
+    idx = composite.index
+    use_seed = len(idx) < (cfg.warmup + cfg.rebal_every)
+    work_ohlcv = ohlcv_map
+    if len(idx) >= cfg.warmup + 2 * cfg.rebal_every:
+        h0 = int(idx[0].timestamp()) // 3600
+        rem = h0 % cfg.rebal_every
+        anchor_h = h0 if rem == 0 else h0 + (cfg.rebal_every - rem)
+        anchor_ts = pd.Timestamp(anchor_h * 3600, unit="s", tz="UTC")
+        if int((idx >= anchor_ts).sum()) >= cfg.warmup + cfg.rebal_every:
+            work_ohlcv = {
+                c: df[pd.to_datetime(df.index, utc=True) >= anchor_ts]
+                for c, df in ohlcv_map.items()
+            }
+
     w_df = generate_cs_neutral_weights(
-        ohlcv_map, cfg, premium_map=premium_map, funding_map=funding_map
+        work_ohlcv,
+        cfg,
+        premium_map=premium_map,
+        funding_map=funding_map,
+        seed_at_start=use_seed,
     )
     last_ts = w_df.index[-1]
     raw_row = {str(c): float(w_df.iloc[-1][c]) for c in w_df.columns}
@@ -615,6 +638,7 @@ def compute_live_cs_neutral_targets(
         "stagger_slots": cfg.stagger_slots,
         "active_factors": list(factors.keys()),
         "active_weights": norm_aw,
+        "betas": {str(c): round(float(b), 4) for c, b in last_betas.items() if math.isfinite(b)},
         "reason": "ok" if gross > 1e-6 else "warmup_or_flat",
     }
     return targets, meta

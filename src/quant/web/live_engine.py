@@ -12,8 +12,9 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 import ccxt
+import numpy as np
 
-from quant.strategies.cs_neutral import adapt_weights_for_capital
+from quant.strategies.cs_neutral import adapt_weights_for_capital, neutralize_weights
 from quant.web.timeutil import format_hms, format_md_hms, now_epoch_ms
 
 # Trailing-grid risk controls: cap total inventory so a persistent downtrend cannot
@@ -337,6 +338,8 @@ class LiveStrategyEngine:
         # while allowing terminal fills to supersede partial chunks.
         self._applied_fill_state: dict[str, dict[str, float | bool]] = {}
         self._order_id_aliases: dict[str, str] = {}
+        self._symbol_open_quarantine: dict[str, float] = {}
+        self._leverage_synced: set[tuple[int, str, int]] = set()
         self._strategies: list[RuntimeStrategy] = self._build_default_strategies()
 
     def set_exchange_io_lock(self, lock: threading.Lock | None) -> None:
@@ -483,6 +486,9 @@ class LiveStrategyEngine:
 
     def _handle_order_error(self, symbol: str, side: str, reason: str) -> None:
         msg = f"{side} {symbol} 下单异常: {reason}"
+        if self._is_non_retryable_symbol_error(reason):
+            self.quarantine_symbol(symbol)
+            msg = f"{msg} (已隔离该币种 6h 避免重复报错)"
         with self._lock:
             self.last_order_error = msg
             for rec in self._logs:
@@ -727,6 +733,8 @@ class LiveStrategyEngine:
             self._carry_inflight = False
             self._applied_fill_state.clear()
             self._order_id_aliases.clear()
+            self._symbol_open_quarantine.clear()
+            self._leverage_synced.clear()
             self._last_stop_reconcile_ts = time.monotonic()
             self._strategies = self._build_default_strategies()
 
@@ -903,12 +911,18 @@ class LiveStrategyEngine:
         available_capital: float,
         allocation_pct: float | None = None,
         allocated_capital: float | None = None,
+        *,
+        confirm_running: bool = False,
     ) -> RuntimeStrategy | None:
-        """Allocate funds for a strategy (paused or running), reclaiming only from paused ones."""
+        """Allocate funds for a strategy (running edits require explicit confirmation)."""
         with self._lock:
             target = next((s for s in self._strategies if s.id == strategy_id), None)
             if target is None:
                 return None
+            if target.status == "running" and not confirm_running:
+                raise ValueError(
+                    "策略运行中调整资金配比需要二次确认（confirm_running=true），防止误操作"
+                )
 
             prev_cap = float(target.allocated_capital)
             base_avail = max(float(available_capital), 0.0)
@@ -1630,10 +1644,12 @@ class LiveStrategyEngine:
                 label="CS50中性",
                 entry_weight_thr=0.012,
                 exit_weight_thr=0.005,
-                rebal_weight_thr=0.015,
+                rebal_weight_thr=0.025,
                 display_weight_thr=0.01,
                 hard_stop_pct=0.35,
                 place_exchange_stop=False,
+                maker_timeout_sec=45.0,
+                maker_poll_sec=3.0,
             )
             return
 
@@ -1652,12 +1668,60 @@ class LiveStrategyEngine:
                 )
             return
 
-        eff_targets = dict(targets)
+        meta_betas: dict[str, float] | None = None
+        raw_betas = (meta_info or {}).get("betas")
+        if isinstance(raw_betas, dict):
+            meta_betas = {}
+            for k, v in raw_betas.items():
+                try:
+                    fv = float(v)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(fv):
+                    meta_betas[str(k).split("/")[0]] = fv
+
+        filtered_targets: dict[str, float] = {}
+        for sym, w in targets.items():
+            if self.is_symbol_quarantined(sym):
+                continue
+            if send_order and not self._is_exchange_symbol_tradable(
+                exchange, sym, self.market_type
+            ):
+                continue
+            filtered_targets[sym] = w
+        skipped_cnt = len(targets) - len(filtered_targets)
+        if not filtered_targets:
+            mode_tag = "PostOnly优先" if self.use_maker_orders else "市价Taker"
+            if s.pro_legs:
+                s.signal_summary = (
+                    f"CS50中性({mode_tag} · 持仓{len(s.pro_legs)}腿 · 无可交易目标)"
+                )
+            else:
+                s.signal_summary = f"Pure4_Core 3槽72h交错({mode_tag} · 目标币种暂不可交易)"
+            return
+
+        raw_coins = {k.split("/")[0]: float(v) for k, v in filtered_targets.items()}
+        if skipped_cnt > 0 and len(raw_coins) >= 2:
+            coin_order = sorted(raw_coins.keys())
+            raw_arr = np.array([raw_coins[c] for c in coin_order], dtype=float)
+            beta_arr = (
+                np.array([float(meta_betas.get(c, 1.0)) for c in coin_order], dtype=float)
+                if meta_betas
+                else None
+            )
+            w_arr = neutralize_weights(raw_arr, betas=beta_arr, gross_target=1.0, max_single=0.08)
+            raw_coins = {
+                c: float(w)
+                for c, w in zip(coin_order, w_arr, strict=True)
+                if abs(w) > 1e-6
+            }
+
+        eff_targets = {(c if "/" in c else f"{c}/USDT"): w for c, w in raw_coins.items()}
         if s.allocated_capital > 0:
-            raw_coins = {k.split("/")[0]: v for k, v in targets.items()}
             adapted = adapt_weights_for_capital(
                 raw_coins,
                 s.allocated_capital,
+                betas=meta_betas,
                 min_leg_notional=25.0,
                 gross_target=1.0,
                 max_single=0.08,
@@ -1674,6 +1738,8 @@ class LiveStrategyEngine:
             slots = int(meta_info.get("stagger_slots", 3) or 3)
             reb = int(meta_info.get("rebal_every", 72) or 72)
             meta_tag = f" · {vc}币 {slots}槽/{reb}h Δβ={nb:+.2f}"
+        if skipped_cnt > 0:
+            meta_tag += f" · 已过滤{skipped_cnt}非交易币"
 
         self._eval_futures_pro(
             s,
@@ -1684,11 +1750,13 @@ class LiveStrategyEngine:
             label="CS50中性",
             entry_weight_thr=0.012,
             exit_weight_thr=0.005,
-            rebal_weight_thr=0.015,
+            rebal_weight_thr=0.025,
             display_weight_thr=0.01,
             hard_stop_pct=0.35,
             place_exchange_stop=False,
             meta_tag=meta_tag,
+            maker_timeout_sec=45.0,
+            maker_poll_sec=3.0,
         )
 
     def _eval_futures_pro(
@@ -1709,6 +1777,8 @@ class LiveStrategyEngine:
         hard_stop_pct: float = HARD_STOP_PCT,
         place_exchange_stop: bool = True,
         meta_tag: str = "",
+        maker_timeout_sec: float = 20.0,
+        maker_poll_sec: float = 2.0,
     ) -> None:
         """Execute multi-coin target weights (FuturesPro V5 / Fusion V1 / CS-Neutral)."""
         if not targets:
@@ -2061,6 +2131,8 @@ class LiveStrategyEngine:
                 eff_lev,
                 order_style=order_style,
                 ref_price=cur_p,
+                maker_timeout_sec=maker_timeout_sec,
+                maker_poll_sec=maker_poll_sec,
                 stop_loss_pct=hard_sl,
                 cancel_stop_orders=is_flat_after,
                 order_qty_scale=self.order_qty_scale,
@@ -2069,6 +2141,7 @@ class LiveStrategyEngine:
                 stop_position_side=post_side,
                 stop_position_qty=post_qty,
                 exchange_lock=self._exchange_io_lock,
+                leverage_cache=self._leverage_synced,
                 on_order_error=self._handle_order_error,
                 on_notice=self._push_notice,
                 on_exec_fail=on_fail_cb,
@@ -4255,6 +4328,81 @@ class LiveStrategyEngine:
                     pass
         return base_floor
 
+    @staticmethod
+    def _is_non_retryable_symbol_error(exc_or_msg: object) -> bool:
+        msg = str(exc_or_msg).lower()
+        return any(
+            tok in msg
+            for tok in (
+                "-4140",
+                "-1121",
+                "-4131",
+                "invalid symbol status",
+                "invalid symbol",
+                "market is closed",
+                "not trading",
+                "symbol is closed",
+                "delist",
+            )
+        )
+
+    @staticmethod
+    def _is_exchange_symbol_tradable(
+        exchange: ccxt.Exchange | None,
+        symbol: str,
+        market_type: Literal["spot", "future"] = "future",
+    ) -> bool:
+        if exchange is None:
+            return True
+        markets = getattr(exchange, "markets", None)
+        if not isinstance(markets, dict) or not markets:
+            return True
+        order_sym = f"{symbol}:USDT" if market_type == "future" and ":" not in symbol else symbol
+        m = markets.get(order_sym) or markets.get(symbol)
+        if m is None:
+            return len(markets) < 10
+        if isinstance(m, dict):
+            if m.get("active") is False:
+                return False
+            info = m.get("info")
+            if isinstance(info, dict):
+                st = str(info.get("status") or "").strip().upper()
+                if st and st != "TRADING":
+                    return False
+        return True
+
+    def quarantine_symbol(self, symbol: str, ttl_sec: float = 21600.0) -> None:
+        exp = time.monotonic() + max(60.0, float(ttl_sec))
+        with self._lock:
+            self._symbol_open_quarantine[symbol] = exp
+
+    def is_symbol_quarantined(self, symbol: str, now: float | None = None) -> bool:
+        t_now = time.monotonic() if now is None else now
+        with self._lock:
+            exp = self._symbol_open_quarantine.get(symbol)
+            if exp is None:
+                return False
+            if t_now >= exp:
+                self._symbol_open_quarantine.pop(symbol, None)
+                return False
+            return True
+
+    def quarantined_symbols(self) -> set[str]:
+        t_now = time.monotonic()
+        with self._lock:
+            expired = [k for k, exp in self._symbol_open_quarantine.items() if t_now >= exp]
+            for k in expired:
+                self._symbol_open_quarantine.pop(k, None)
+            return set(self._symbol_open_quarantine.keys())
+
+    def clear_symbol_quarantine(self) -> None:
+        with self._lock:
+            self._symbol_open_quarantine.clear()
+
+    def clear_leverage_cache(self) -> None:
+        with self._lock:
+            self._leverage_synced.clear()
+
     def _passes_live_entry_limits(
         self,
         exchange: ccxt.Exchange | None,
@@ -4263,9 +4411,13 @@ class LiveStrategyEngine:
         qty: float,
         price: float,
     ) -> bool:
-        """Check scaled precision and per-symbol min notional before opening on exchange."""
+        """Check quarantine, exchange tradability, precision, and min notional before opening."""
+        if self.is_symbol_quarantined(symbol):
+            return False
         if not send_order or exchange is None or self.order_qty_scale <= 0.0:
             return True
+        if not self._is_exchange_symbol_tradable(exchange, symbol, self.market_type):
+            return False
         order_sym = (
             f"{symbol}:USDT" if self.market_type == "future" and ":" not in symbol else symbol
         )
@@ -4638,6 +4790,7 @@ class LiveStrategyEngine:
         on_complete: Callable[[], None] | None = None,
         should_abort_fallback: Callable[[], bool] | None = None,
         cancel_resting_before_close: bool = False,
+        leverage_cache: set[tuple[int, str, int]] | None = None,
     ) -> Literal["FILLED", "SIMULATED", "FAILED"]:
         """Execute Sandbox/Testnet order with Maker Post-Only, hard stop & fill backfill."""
         if not send_order or exchange is None:
@@ -4896,10 +5049,14 @@ class LiveStrategyEngine:
                     LiveStrategyEngine._cancel_open_non_stop_orders(
                         exchange, order_symbol, exchange_lock=exchange_lock
                     )
-                if market_type == "future" and hasattr(exchange, "set_leverage"):
+                lev_key = (id(exchange), order_symbol, int(leverage))
+                need_set_lev = leverage_cache is None or lev_key not in leverage_cache
+                if market_type == "future" and hasattr(exchange, "set_leverage") and need_set_lev:
                     try:
                         with _ex_lock():
                             exchange.set_leverage(leverage, order_symbol)
+                        if leverage_cache is not None:
+                            leverage_cache.add(lev_key)
                     except Exception as exc:  # noqa: BLE001
                         # Position may already be open at another leverage: the fill
                         # still executes, but the panel must show why sizing differs.
@@ -4923,26 +5080,6 @@ class LiveStrategyEngine:
                     fill_p = _emit_fill(mkt_resp, ref_price, capped_qty, is_maker=False)
                     _post_execution(fill_p if fill_p > 0.0 else ref_price)
                     return
-
-                limit_p = 0.0
-                quote_obs: dict[str, float] = {}
-                if hasattr(exchange, "fetch_order_book"):
-                    try:
-                        with _ex_lock():
-                            ob = exchange.fetch_order_book(order_symbol, limit=5)
-                        bids = ob.get("bids") or []
-                        asks = ob.get("asks") or []
-                        book_side = bids if side_lower == "buy" else asks
-                        if book_side:
-                            limit_p = float(book_side[0][0])
-                        if bids:
-                            quote_obs["best_bid"] = float(bids[0][0])
-                            quote_obs["bid_size"] = float(bids[0][1])
-                        if asks:
-                            quote_obs["best_ask"] = float(asks[0][0])
-                            quote_obs["ask_size"] = float(asks[0][1])
-                    except Exception:  # noqa: BLE001
-                        limit_p = 0.0
 
                 def _record_attempt(outcome: str, filled: float) -> None:
                     # Persist EVERY post-only attempt (unfilled included): the queue
@@ -4969,8 +5106,52 @@ class LiveStrategyEngine:
                     except Exception:  # noqa: BLE001
                         pass
 
-                if limit_p <= 0.0 and ref_price > 0.0:
-                    limit_p = ref_price * (0.9999 if side_lower == "buy" else 1.0001)
+                maker_params: dict[str, object] = (
+                    {"timeInForce": "GTX"} if market_type == "future" else {"postOnly": True}
+                )
+                if reduce_only and market_type == "future":
+                    maker_params["reduceOnly"] = True
+
+                if should_abort_fallback is not None and should_abort_fallback():
+                    return
+
+                limit_p = 0.0
+                quote_obs: dict[str, float] = {}
+                order: object = None
+                maker_exc: Exception | None = None
+                with _ex_lock():
+                    if hasattr(exchange, "fetch_order_book"):
+                        try:
+                            ob = exchange.fetch_order_book(order_symbol, limit=5)
+                            bids = ob.get("bids") or []
+                            asks = ob.get("asks") or []
+                            book_side = bids if side_lower == "buy" else asks
+                            if book_side:
+                                limit_p = float(book_side[0][0])
+                            if bids:
+                                quote_obs["best_bid"] = float(bids[0][0])
+                                quote_obs["bid_size"] = float(bids[0][1])
+                            if asks:
+                                quote_obs["best_ask"] = float(asks[0][0])
+                                quote_obs["ask_size"] = float(asks[0][1])
+                        except Exception:  # noqa: BLE001
+                            limit_p = 0.0
+
+                    if limit_p <= 0.0 and ref_price > 0.0:
+                        limit_p = ref_price * (0.9999 if side_lower == "buy" else 1.0001)
+
+                    if limit_p > 0.0:
+                        if hasattr(exchange, "price_to_precision"):
+                            try:
+                                limit_p = float(exchange.price_to_precision(order_symbol, limit_p))
+                            except Exception:  # noqa: BLE001
+                                pass
+                        try:
+                            order = exchange.create_order(
+                                order_symbol, "limit", side_lower, capped_qty, limit_p, maker_params
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            maker_exc = exc
 
                 if limit_p <= 0.0:
                     if should_abort_fallback is not None and should_abort_fallback():
@@ -4983,28 +5164,9 @@ class LiveStrategyEngine:
                     _post_execution(fill_p if fill_p > 0.0 else ref_price)
                     return
 
-                if hasattr(exchange, "price_to_precision"):
-                    try:
-                        limit_p = float(exchange.price_to_precision(order_symbol, limit_p))
-                    except Exception:  # noqa: BLE001
-                        pass
-
-                maker_params: dict[str, object] = (
-                    {"timeInForce": "GTX"} if market_type == "future" else {"postOnly": True}
-                )
-                if reduce_only and market_type == "future":
-                    maker_params["reduceOnly"] = True
-
-                if should_abort_fallback is not None and should_abort_fallback():
-                    return
-
-                try:
-                    with _ex_lock():
-                        order = exchange.create_order(
-                            order_symbol, "limit", side_lower, capped_qty, limit_p, maker_params
-                        )
-                    _notify_oid(order)
-                except Exception:  # noqa: BLE001
+                if maker_exc is not None:
+                    if LiveStrategyEngine._is_non_retryable_symbol_error(maker_exc):
+                        raise maker_exc
                     _record_attempt("rejected", 0.0)
                     if should_abort_fallback is not None and should_abort_fallback():
                         return
@@ -5016,6 +5178,8 @@ class LiveStrategyEngine:
                     fill_p = _emit_fill(mkt_resp, fb_p, capped_qty, is_maker=False)
                     _post_execution(fill_p if fill_p > 0.0 else fb_p)
                     return
+
+                _notify_oid(order)
 
                 order_id = str((order or {}).get("id") or "")
                 init_status = str((order or {}).get("status") or "").lower()

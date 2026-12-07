@@ -1177,16 +1177,48 @@ function onAllocSliderInput(strategyId, sliderEl) {
   }
 }
 
+function _confirmRunningAlloc(strategyId, newPct, newUsd) {
+  const cur = latestStrategies.find((x) => x.id === strategyId);
+  if (!cur || cur.status !== "running") return true;
+  const oldPct = Number(cur.allocation_pct || 0);
+  const oldUsd = Number(cur.allocated_capital || 0);
+  const name = cur.name || strategyId;
+  const exitWarn =
+    newPct <= 0.05 || newUsd <= 0.5
+      ? "\n\n⚠️ 注意：将配资调至 0% 会立刻触发该策略全平退出当前持仓！"
+      : "\n\n确认后将在下次行情心跳立刻按新配资比例自动再平衡。";
+  return confirm(
+    `策略「${name}」正在运行中，确认调整资金配比？\n\n` +
+      `原配资：${oldPct.toFixed(0)}% ($${fmtUsd(oldUsd)})\n` +
+      `新配资：${newPct.toFixed(0)}% ($${fmtUsd(newUsd)})${exitWarn}`
+  );
+}
+
 async function commitAllocPct(strategyId, sliderEl) {
   const maxPct = latestStrategyMaxPct[strategyId] ?? 100;
   const pct = Math.min(maxPct, Math.max(0, Number(sliderEl.value) || 0));
+  const cur = latestStrategies.find((x) => x.id === strategyId);
+  const curPct = Number(cur?.allocation_pct || 0);
+  if (cur && Math.abs(pct - curPct) < 0.5) {
+    sliderEl.value = String(curPct.toFixed(0));
+    endAllocEdit(`slider:${strategyId}`);
+    return;
+  }
+  const availCap = Number(latestAvailableCapital || 0);
+  const newUsd = Math.round(availCap * (pct / 100));
+  const isRunning = Boolean(cur && cur.status === "running");
+  if (isRunning && !_confirmRunningAlloc(strategyId, pct, newUsd)) {
+    endAllocEdit(`slider:${strategyId}`);
+    renderStrategyCards();
+    return;
+  }
   sliderEl.value = String(pct);
   startAllocEdit(`commit:${strategyId}`);
   try {
     const res = await fetch(`/api/strategies/${encodeURIComponent(strategyId)}/allocation`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ allocation_pct: pct }),
+      body: JSON.stringify({ allocation_pct: pct, confirm_running: isRunning }),
     });
     if (!res.ok) {
       _showBannerError(`资金分配失败: ${await _readErrorDetail(res)}`);
@@ -1199,12 +1231,30 @@ async function commitAllocPct(strategyId, sliderEl) {
 }
 
 async function commitAllocAmt(strategyId, amtVal) {
+  const cur = latestStrategies.find((x) => x.id === strategyId);
+  const availCap = Number(latestAvailableCapital || 0);
+  const maxPct = latestStrategyMaxPct[strategyId] ?? 100;
+  const maxUsd = availCap > 0 ? availCap * (maxPct / 100) : Math.max(0, Number(amtVal) || 0);
+  const newUsd = Math.min(maxUsd, Math.max(0, Number(amtVal) || 0));
+  const curUsd = Number(cur?.allocated_capital || 0);
+  if (cur && Math.abs(newUsd - curUsd) < 1.0) {
+    endAllocEdit(`amt:${strategyId}`);
+    renderStrategyCards();
+    return;
+  }
+  const newPct = availCap > 0 ? Math.min(maxPct, (newUsd / availCap) * 100) : 0;
+  const isRunning = Boolean(cur && cur.status === "running");
+  if (isRunning && !_confirmRunningAlloc(strategyId, newPct, newUsd)) {
+    endAllocEdit(`amt:${strategyId}`);
+    renderStrategyCards();
+    return;
+  }
   startAllocEdit(`amt:${strategyId}`);
   try {
     const res = await fetch(`/api/strategies/${encodeURIComponent(strategyId)}/allocation`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ allocated_capital: Math.max(0, Number(amtVal) || 0) }),
+      body: JSON.stringify({ allocated_capital: newUsd, confirm_running: isRunning }),
     });
     if (!res.ok) {
       _showBannerError(`资金分配失败: ${await _readErrorDetail(res)}`);
