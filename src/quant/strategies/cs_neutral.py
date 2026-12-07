@@ -90,6 +90,10 @@ class CSNeutralConfig(BaseModel):
     w_carry: float = Field(default=0.25, ge=0.0)
     w_prem: float = Field(default=0.25, ge=0.0)
     beta_win: int = Field(default=168, ge=24)
+    factor_beta_mode: Literal["ols", "kalman"] = "kalman"
+    kf_beta_q: float = Field(default=5e-4, gt=0.0, le=0.1)
+    kf_beta_huber_k: float = Field(default=3.0, ge=0.0, le=20.0)
+    kf_beta_shrink: float = Field(default=0.003, ge=0.0, le=0.1)
     vol_span: int = Field(default=48, ge=12)
     rebal_every: int = Field(default=72, ge=1)
     stagger_slots: int = Field(default=3, ge=1, le=6)
@@ -129,6 +133,93 @@ def compute_causal_beta_and_residuals(
         betas[col] = beta_i
         resid[col] = r_i - beta_i * r_m
     return betas, resid
+
+
+def compute_kalman_beta_and_residuals(
+    rets_df: pd.DataFrame,
+    *,
+    q_beta: float = 5e-4,
+    vol_span: int = 48,
+    huber_k: float = 3.0,
+    shrink_gamma: float = 0.003,
+    mkt_mode: Literal["ew", "btc"] = "ew",
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Strictly causal 1D volatility-adaptive Huber Kalman filter for dynamic beta.
+
+    Observation model: ``r_{i,t} = beta_{i,t} * r_{m,t} + eps_{i,t}`` with lagged EWMA
+    idiosyncratic variance ``R_{i,t}``. Optional Huber weighting inflates ``R_{i,t}`` on
+    heavy-tail outlier bars so single liquidation wicks do not corrupt estimated beta, and
+    optional Vasicek shrinkage gently pulls predicted beta toward ``1.0``.
+    """
+    if rets_df.empty or rets_df.shape[1] == 0:
+        empty = pd.DataFrame(index=rets_df.index, columns=rets_df.columns, dtype=float)
+        return empty, empty.copy()
+
+    mkt = (
+        rets_df["BTC"]
+        if (mkt_mode == "btc" and "BTC" in rets_df.columns)
+        else rets_df.mean(axis=1)
+    )
+    r_m = mkt.fillna(0.0).to_numpy(dtype=float)
+    r_raw = rets_df.to_numpy(dtype=float)
+    valid_mask = np.isfinite(r_raw)
+    r_mat = np.where(valid_mask, r_raw, 0.0)
+    n_rows, n_cols = r_mat.shape
+
+    betas_out = np.ones((n_rows, n_cols), dtype=float)
+    resid_out = np.zeros((n_rows, n_cols), dtype=float)
+
+    alpha_v = 2.0 / (float(max(2, vol_span)) + 1.0)
+    b = np.ones(n_cols, dtype=float)
+    p = np.full(n_cols, 0.25, dtype=float)
+    ewma_rvar = np.full(n_cols, 1e-4, dtype=float)
+    om_g = 1.0 - float(shrink_gamma)
+
+    for t in range(n_rows):
+        rm = float(r_m[t])
+        ri = r_mat[t]
+        obs_ok = valid_mask[t]
+
+        # Predict step (strictly causal, with mild Vasicek shrinkage toward 1.0)
+        b_pred = om_g * b + float(shrink_gamma) * 1.0
+        p_pred = (om_g * om_g) * p + float(q_beta)
+
+        # One-step innovation using strictly lagged idiosyncratic variance R_t
+        innov = ri - b_pred * rm
+        r_obs = np.maximum(ewma_rvar, 1e-8)
+        rm2 = rm * rm
+        s_t = p_pred * rm2 + r_obs
+
+        if huber_k > 0.0:
+            z_abs = np.abs(innov) / np.sqrt(np.maximum(s_t, 1e-18))
+            mult = np.where(z_abs > huber_k, (z_abs / huber_k) ** 2, 1.0)
+            r_eff = r_obs * mult
+            s_eff = p_pred * rm2 + r_eff
+        else:
+            r_eff = r_obs
+            s_eff = s_t
+
+        gain = (p_pred * rm) / np.maximum(s_eff, 1e-18)
+        b_upd = np.clip(b_pred + gain * innov, 0.1, 3.0)
+        om = 1.0 - gain * rm
+        p_upd = np.maximum(om * om * p_pred + gain * gain * r_eff, 1e-9)
+
+        # Skip measurement update on missing-bar NaNs so gaps do not pull beta toward zero
+        b = np.where(obs_ok, b_upd, b_pred)
+        p = np.where(obs_ok, p_upd, p_pred)
+
+        betas_out[t] = b
+        resid_out[t] = np.where(obs_ok, ri - b * rm, 0.0)
+
+        sig_prev = np.sqrt(r_obs)
+        innov_w = np.clip(innov, -4.0 * sig_prev, 4.0 * sig_prev)
+        ewma_upd = (1.0 - alpha_v) * ewma_rvar + alpha_v * (innov_w * innov_w)
+        ewma_rvar = np.where(obs_ok, ewma_upd, ewma_rvar)
+
+    return (
+        pd.DataFrame(betas_out, index=rets_df.index, columns=rets_df.columns),
+        pd.DataFrame(resid_out, index=rets_df.index, columns=rets_df.columns),
+    )
 
 
 def cs_zscore(df: pd.DataFrame, clip: float = 3.0) -> pd.DataFrame:
@@ -255,9 +346,20 @@ def compute_pure4_composite(
         * math.sqrt(24.0)
     ).clip(lower=1e-4)
 
+    # Keep portfolio hedge betas on smooth rolling OLS to avoid hourly re-projection churn;
+    # optionally use Huber-robust adaptive Kalman beta strictly for F1_ResidMom purification.
     betas_df, resid_df = compute_causal_beta_and_residuals(
         rets, beta_win=cfg.beta_win, mkt_mode="ew"
     )
+    if cfg.factor_beta_mode == "kalman" and float(cfg.w_resid_mom) > 0.0:
+        _, resid_df = compute_kalman_beta_and_residuals(
+            rets,
+            q_beta=cfg.kf_beta_q,
+            vol_span=cfg.vol_span,
+            huber_k=cfg.kf_beta_huber_k,
+            shrink_gamma=cfg.kf_beta_shrink,
+            mkt_mode="ew",
+        )
 
     factors: dict[str, pd.DataFrame] = {}
 
@@ -564,6 +666,7 @@ def compute_live_cs_neutral_targets(
             "rebal_every": cfg.rebal_every,
             "stagger_slots": cfg.stagger_slots,
             "active_factors": list(factors.keys()),
+            "factor_beta_mode": cfg.factor_beta_mode,
             "betas": {},
             "reason": "insufficient_data",
         }
@@ -638,6 +741,7 @@ def compute_live_cs_neutral_targets(
         "stagger_slots": cfg.stagger_slots,
         "active_factors": list(factors.keys()),
         "active_weights": norm_aw,
+        "factor_beta_mode": cfg.factor_beta_mode,
         "betas": {str(c): round(float(b), 4) for c, b in last_betas.items() if math.isfinite(b)},
         "reason": "ok" if gross > 1e-6 else "warmup_or_flat",
     }

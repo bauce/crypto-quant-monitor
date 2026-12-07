@@ -10,6 +10,7 @@ from quant.strategies.cs_neutral import (
     CSNeutralConfig,
     adapt_weights_for_capital,
     compute_causal_beta_and_residuals,
+    compute_kalman_beta_and_residuals,
     compute_live_cs_neutral_targets,
     generate_cs_neutral_weights,
 )
@@ -241,3 +242,38 @@ def test_live_rolling_window_slide_invariance_and_betas_exposed() -> None:
         for k in (set(targets_a) | set(targets_same_end))
     )
     assert anchor_diff < 1e-4
+
+
+def test_kalman_factor_beta_causality_huber_robustness_and_ols_parity() -> None:
+    ohlcv_map, funding_map = _make_synthetic_panel(n_coins=30, n_bars=600, seed=19)
+    closes = pd.DataFrame({c: df["close"] for c, df in ohlcv_map.items()})
+    rets = closes.pct_change()
+
+    # 1. Huber outlier resistance: a freak 30% single-bar wick on COIN00 must move beta much less
+    rets_wick = rets.copy()
+    rets_wick.iloc[300, 0] = 0.30
+    rets_wick.iloc[300, 1:] = 0.02
+    b_no_huber, _ = compute_kalman_beta_and_residuals(rets_wick, q_beta=5e-4, huber_k=0.0)
+    b_huber, _ = compute_kalman_beta_and_residuals(rets_wick, q_beta=5e-4, huber_k=3.0)
+    jump_no_huber = abs(float(b_no_huber.iloc[300, 0] - b_no_huber.iloc[299, 0]))
+    jump_huber = abs(float(b_huber.iloc[300, 0] - b_huber.iloc[299, 0]))
+    assert jump_huber < jump_no_huber * 0.35
+
+    # 2. Kalman & OLS factor modes both pass causality and keep hedge betas identical
+    cfg_kf = CSNeutralConfig(factor_beta_mode="kalman", warmup=120)
+    cfg_ols = CSNeutralConfig(factor_beta_mode="ols", warmup=120)
+    assert CSNeutralConfig().factor_beta_mode == "kalman"
+
+    for cfg in (cfg_kf, cfg_ols):
+        def _sig_fn(sub: dict[str, pd.DataFrame], *, _c: CSNeutralConfig = cfg) -> pd.DataFrame:
+            return generate_cs_neutral_weights(sub, _c, funding_map=funding_map)
+
+        assert verify_zero_lookahead(_sig_fn, ohlcv_map, cutoff_ratio=0.65)
+        assert verify_extension_invariance(_sig_fn, ohlcv_map, cut_fracs=(0.6, 0.8))
+
+    t_kf, m_kf = compute_live_cs_neutral_targets(ohlcv_map, cfg_kf, funding_map=funding_map)
+    t_ols, m_ols = compute_live_cs_neutral_targets(ohlcv_map, cfg_ols, funding_map=funding_map)
+    assert m_kf["factor_beta_mode"] == "kalman"
+    assert m_ols["factor_beta_mode"] == "ols"
+    assert m_kf["betas"] == m_ols["betas"]
+    assert t_kf != t_ols
