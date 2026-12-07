@@ -577,6 +577,20 @@ class LiveStrategyEngine:
                 ),
             ),
             RuntimeStrategy(
+                id="macro-trend-majors",
+                name="🌊 MacroTrend 四大主流非对称趋势",
+                strategy_type="MacroTrend Majors",
+                tier="aggressive",
+                symbol="BTC/ETH/SOL/BNB 慢周期永续",
+                status="paused",
+                allocated_capital=0.0,
+                allocation_pct=0.0,
+                signal_summary=(
+                    "14/30/45d慢TSMOM+7/30d EMA(默认暂停·0%资金 · 多1.0x/熊空0.4x · "
+                    "3年全正收益) · 待同步4币1h矩阵..."
+                ),
+            ),
+            RuntimeStrategy(
                 id="whale-flow-pro",
                 name="🐳 主力资金跟庄策略",
                 strategy_type="Smart Money Flow",
@@ -1362,7 +1376,7 @@ class LiveStrategyEngine:
             for s in self._strategies:
                 if s.status != "running" or s.allocated_capital <= 0:
                     continue
-                if s.id not in ("futures-pro-v4", "fusion-pro"):
+                if s.id not in ("futures-pro-v4", "fusion-pro", "macro-trend-majors"):
                     continue
                 legs = getattr(s, "pro_legs", None) or {}
                 if not legs:
@@ -1449,6 +1463,8 @@ class LiveStrategyEngine:
         futures_pro_crowding: dict[str, object] | None = None,
         futures_pro_stops: dict[str, dict[str, float]] | None = None,
         fusion_targets: dict[str, float] | None = None,
+        macro_trend_targets: dict[str, float] | None = None,
+        macro_trend_meta: dict[str, object] | None = None,
         cs_neutral_targets: dict[str, float] | None = None,
         cs_neutral_meta: dict[str, object] | None = None,
         whale_signals: dict[str, WhaleSignal] | None = None,
@@ -1509,6 +1525,16 @@ class LiveStrategyEngine:
                         exchange,
                         can_send_testnet_order,
                         label="Fusion V1",
+                        execution_gate=execution_gate,
+                    )
+                elif s.id == "macro-trend-majors":
+                    self._eval_macro_trend(
+                        s,
+                        prices,
+                        macro_trend_targets or {},
+                        exchange,
+                        can_send_testnet_order,
+                        meta_info=macro_trend_meta,
                         execution_gate=execution_gate,
                     )
                 elif s.id == "cs-neutral-50":
@@ -1827,6 +1853,78 @@ class LiveStrategyEngine:
             execution_gate=execution_gate,
         )
 
+    def _eval_macro_trend(
+        self,
+        s: RuntimeStrategy,
+        prices: dict[str, float],
+        targets: dict[str, float],
+        exchange: ccxt.Exchange | None,
+        send_order: bool,
+        meta_info: dict[str, object] | None = None,
+        execution_gate: dict[str, object] | None = None,
+    ) -> None:
+        """Execute 4-major slow asymmetric macro trend weights (BTC/ETH/SOL/BNB)."""
+        if s.status == "running" and s.allocated_capital <= 0 and s.pro_legs:
+            self._eval_futures_pro(
+                s,
+                prices,
+                {k: 0.0 for k in s.pro_legs},
+                exchange,
+                send_order,
+                label="MacroTrend",
+                entry_weight_thr=0.04,
+                exit_weight_thr=0.02,
+                rebal_weight_thr=0.05,
+                display_weight_thr=0.03,
+                hard_stop_pct=HARD_STOP_PCT,
+                place_exchange_stop=True,
+                execution_gate=execution_gate,
+            )
+            return
+
+        if not targets:
+            reason = str((meta_info or {}).get("reason", "pending"))
+            bars = int((meta_info or {}).get("bars", 0) or 0)
+            req = int((meta_info or {}).get("required_bars", 1081) or 1081)
+            mode_tag = "PostOnly优先" if self.use_maker_orders else "市价Taker"
+            if s.pro_legs:
+                s.signal_summary = (
+                    f"MacroTrend({mode_tag} · 降级持仓中 {len(s.pro_legs)}腿 · "
+                    f"矩阵={reason} {bars}/{req}h)"
+                )
+            else:
+                s.signal_summary = (
+                    f"MacroTrend 4主流非对称({mode_tag} · 待同步1h矩阵 {reason} {bars}/{req}h)"
+                )
+            return
+
+        meta_tag = ""
+        if meta_info:
+            vc = int(meta_info.get("valid_coins", 0) or 0)
+            reg = str(meta_info.get("btc_regime", "unknown"))
+            reg_cn = "多头" if reg == "bull" else "熊市防守" if reg == "bear" else "未知"
+            ss = float(meta_info.get("short_scale", 0.4) or 0.4)
+            meta_tag = f" · {vc}主流 BTC={reg_cn} 空系数={ss:.2f}"
+
+        self._eval_futures_pro(
+            s,
+            prices,
+            targets,
+            exchange,
+            send_order,
+            label="MacroTrend",
+            entry_weight_thr=0.04,
+            exit_weight_thr=0.02,
+            rebal_weight_thr=0.05,
+            display_weight_thr=0.03,
+            hard_stop_pct=HARD_STOP_PCT,
+            place_exchange_stop=True,
+            meta_tag=meta_tag,
+            maker_timeout_sec=30.0,
+            maker_poll_sec=2.0,
+            execution_gate=execution_gate,
+        )
+
     def _eval_futures_pro(
         self,
         s: RuntimeStrategy,
@@ -1904,8 +2002,9 @@ class LiveStrategyEngine:
 
         defer_rebal = bool((execution_gate or {}).get("defer_rebalance"))
         gate_reason = str((execution_gate or {}).get("reason") or "")
-        block_new_shorts = (
-            bool((execution_gate or {}).get("block_new_shorts")) and s.id == "futures-pro-v4"
+        block_new_shorts = bool((execution_gate or {}).get("block_new_shorts")) and s.id in (
+            "futures-pro-v4",
+            "macro-trend-majors",
         )
         gate_tag = ""
         if defer_rebal:

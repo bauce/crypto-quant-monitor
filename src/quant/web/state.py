@@ -39,6 +39,11 @@ from quant.strategies.futures_pro import (
     compute_live_chandelier_stops,
     generate_futures_pro_weights,
 )
+from quant.strategies.macro_trend import (
+    MACRO_TREND_MAJORS,
+    MacroTrendConfig,
+    compute_live_macro_trend_targets,
+)
 from quant.web.database import (
     Database,
     HistoryRange,
@@ -238,6 +243,30 @@ def _build_cs_neutral_cfg_from_env() -> CSNeutralConfig:
     except Exception as exc:  # noqa: BLE001
         logger.warning("Invalid CSNeutralConfig env overrides (%s); using defaults", exc)
         return CSNeutralConfig()
+
+
+def _build_macro_trend_cfg_from_env() -> MacroTrendConfig:
+    """Build MacroTrendConfig with optional environment overrides."""
+    kwargs: dict[str, object] = {}
+    specs: tuple[tuple[str, str, type[int] | type[float]], ...] = (
+        ("QUANT_MACRO_SHORT_SCALE", "short_scale", float),
+        ("QUANT_MACRO_TARGET_VOL", "target_daily_vol", float),
+        ("QUANT_MACRO_MAX_GROSS", "max_gross_leverage", float),
+        ("QUANT_MACRO_REBAL_EVERY", "rebalance_every", int),
+    )
+    for env_key, field_name, caster in specs:
+        raw_val = os.getenv(env_key, "").strip()
+        if not raw_val:
+            continue
+        try:
+            kwargs[field_name] = caster(raw_val)
+        except ValueError:
+            logger.warning("Ignoring invalid %s=%r", env_key, raw_val)
+    try:
+        return MacroTrendConfig(**kwargs)  # type: ignore[arg-type]
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Invalid MacroTrendConfig env overrides (%s); using defaults", exc)
+        return MacroTrendConfig()
 
 _BASE_PRICES: dict[str, float] = {
     "BTC/USDT": 60000.0,
@@ -595,6 +624,10 @@ class DashboardState:
         self._last_fusion_closed_hour: int = -1
         self._fusion_cfg = FusionConfig()
         self._futures_pro_cfg = _build_futures_pro_cfg_from_env()
+        self._macro_trend_cfg: MacroTrendConfig = _build_macro_trend_cfg_from_env()
+        self._macro_trend_targets: dict[str, float] = {}
+        self._macro_trend_meta: dict[str, object] = {}
+        self._last_macro_trend_closed_hour: int = -1
         self._cs_neutral_cfg: CSNeutralConfig = _build_cs_neutral_cfg_from_env()
         self._cs_neutral_targets: dict[str, float] = {}
         self._cs_neutral_meta: dict[str, object] = {}
@@ -2256,15 +2289,19 @@ class DashboardState:
             return
         expected_closed_hour = (int(time.time()) // 3600) - 1
         need_fusion = self._is_strategy_active("fusion-pro")
+        need_macro = self._is_strategy_active("macro-trend-majors")
         with self._lock:
             has_fpro = bool(self._futures_pro_targets)
             fpro_hour = self._last_futures_pro_closed_hour
             has_fusion = bool(self._fusion_targets)
             fusion_hour = self._last_fusion_closed_hour
+            has_macro = bool(self._macro_trend_targets)
+            macro_hour = self._last_macro_trend_closed_hour
         if (
             has_fpro
             and fpro_hour >= expected_closed_hour
             and (not need_fusion or (has_fusion and fusion_hour >= expected_closed_hour))
+            and (not need_macro or (has_macro and macro_hour >= expected_closed_hour))
         ):
             return
         now = time.monotonic()
@@ -2358,6 +2395,7 @@ class DashboardState:
                 if len(ohlcv_1h) >= 4 and min(len(v) for v in ohlcv_1h.values()) >= 520:
                     bar_hour = int(common_end.timestamp()) // 3600
                     need_fusion_now = self._is_strategy_active("fusion-pro")
+                    need_macro_now = self._is_strategy_active("macro-trend-majors")
                     with self._lock:
                         need_fpro = (
                             not self._futures_pro_targets
@@ -2366,6 +2404,12 @@ class DashboardState:
                         need_fusion_calc = need_fusion_now and (
                             not self._fusion_targets
                             or bar_hour != self._last_fusion_closed_hour
+                        )
+                        need_macro_calc = (
+                            need_macro_now or not self._macro_trend_meta
+                        ) and (
+                            not self._macro_trend_targets
+                            or bar_hour != self._last_macro_trend_closed_hour
                         )
                     targets: dict[str, float] | None = None
                     stops_new: dict[str, dict[str, float]] | None = None
@@ -2409,6 +2453,21 @@ class DashboardState:
                             }
                         except Exception:  # noqa: BLE001
                             fusion_targets = {}
+                    macro_targets_new: dict[str, float] | None = None
+                    macro_meta_new: dict[str, object] | None = None
+                    if need_macro_calc:
+                        try:
+                            majors_map = {
+                                c: ohlcv_1h[c] for c in MACRO_TREND_MAJORS if c in ohlcv_1h
+                            }
+                            macro_targets_new, macro_meta_new = compute_live_macro_trend_targets(
+                                majors_map,
+                                self._macro_trend_cfg,
+                                symbol_suffix="/USDT",
+                            )
+                        except Exception:  # noqa: BLE001
+                            macro_targets_new = {}
+                            macro_meta_new = {"reason": "compute_error"}
                     with self._lock:
                         if targets is not None:
                             self._futures_pro_targets = targets
@@ -2423,6 +2482,12 @@ class DashboardState:
                                 self._last_fusion_closed_hour = bar_hour
                         elif not need_fusion_now:
                             self._fusion_targets = {}
+                        if macro_targets_new is not None:
+                            if macro_targets_new:
+                                self._macro_trend_targets = macro_targets_new
+                                self._last_macro_trend_closed_hour = bar_hour
+                            if macro_meta_new is not None:
+                                self._macro_trend_meta = macro_meta_new
                     if crowding_info_new is not None:
                         self._check_crowding_health_alert(crowding_info_new)
                 self._last_futures_pro_ts = time.monotonic()
@@ -4921,6 +4986,8 @@ class DashboardState:
                     fpro_crowding_copy = dict(self._futures_pro_crowding_info)
                     fpro_stops_copy = {k: dict(v) for k, v in self._futures_pro_stops.items()}
                     fusion_copy = dict(self._fusion_targets)
+                    macro_copy = dict(self._macro_trend_targets)
+                    macro_meta_copy = dict(self._macro_trend_meta)
                     cs50_copy = dict(self._cs_neutral_targets)
                     cs50_meta_copy = dict(self._cs_neutral_meta)
                     whale_copy = dict(self._whale_signals)
@@ -4932,6 +4999,8 @@ class DashboardState:
                     futures_pro_crowding=fpro_crowding_copy,
                     futures_pro_stops=fpro_stops_copy,
                     fusion_targets=fusion_copy,
+                    macro_trend_targets=macro_copy,
+                    macro_trend_meta=macro_meta_copy,
                     cs_neutral_targets=cs50_copy,
                     cs_neutral_meta=cs50_meta_copy,
                     whale_signals=whale_copy,
@@ -4997,6 +5066,8 @@ class DashboardState:
                 fpro_crowding_copy = dict(self._futures_pro_crowding_info)
                 fpro_stops_copy = {k: dict(v) for k, v in self._futures_pro_stops.items()}
                 fusion_copy = dict(self._fusion_targets)
+                macro_copy = dict(self._macro_trend_targets)
+                macro_meta_copy = dict(self._macro_trend_meta)
                 cs50_copy = dict(self._cs_neutral_targets)
                 cs50_meta_copy = dict(self._cs_neutral_meta)
                 whale_copy = dict(self._whale_signals)
@@ -5008,6 +5079,8 @@ class DashboardState:
                 futures_pro_crowding=fpro_crowding_copy,
                 futures_pro_stops=fpro_stops_copy,
                 fusion_targets=fusion_copy,
+                macro_trend_targets=macro_copy,
+                macro_trend_meta=macro_meta_copy,
                 cs_neutral_targets=cs50_copy,
                 cs_neutral_meta=cs50_meta_copy,
                 whale_signals=whale_copy,
