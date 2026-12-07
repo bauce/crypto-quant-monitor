@@ -460,3 +460,133 @@ def test_cs50_price_refresh_updates_all_50_coins_and_funding(
     assert state._prices["ENA/USDT"] == pytest.approx(0.88)
     assert state._funding_rates_pct["TAO/USDT"] == pytest.approx(0.025)
     assert state._funding_rates_pct["1000PEPE/USDT"] == pytest.approx(-0.01)
+
+
+def test_v5_cs50_opposing_legs_netting_reduce_only_stops_and_reconciler(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prices = _base_prices()
+    engine = LiveStrategyEngine(list(prices.keys()))
+    engine.testnet_order_enabled = True
+    engine.use_maker_orders = False
+    changes = {k: 0.0 for k in prices}
+
+    v5 = next(s for s in engine.strategies if s.id == "futures-pro-v4")
+    cs = next(s for s in engine.strategies if s.id == "cs-neutral-50")
+    v5.allocated_capital = 2_000.0
+    cs.allocated_capital = 2_000.0
+    engine.toggle_strategy("futures-pro-v4", prices)
+    engine.toggle_strategy("cs-neutral-50", prices)
+
+    dispatched: list[dict[str, object]] = []
+
+    def _capture_dispatch(
+        exchange,
+        send_order,
+        sym,
+        side,
+        qty,
+        market_type,
+        leverage,
+        **kwargs,
+    ):  # type: ignore[no-untyped-def]
+        dispatched.append(
+            {
+                "sym": sym,
+                "side": side,
+                "qty": float(qty),
+                "reduce_only": bool(kwargs.get("reduce_only", False)),
+                "stop_loss_pct": float(kwargs.get("stop_loss_pct", 0.0)),
+                "cancel_stop_orders": bool(kwargs.get("cancel_stop_orders", False)),
+            }
+        )
+        return "FILLED"
+
+    monkeypatch.setattr(engine, "_dispatch_testnet_order", _capture_dispatch)
+    ex = _StubExchange(fill_price=100.0)
+
+    # Case 1: V5 LONG +1 SOL, CS50 SHORT -2 SOL (net -1). V5 closing +1 moves net -1 -> -2
+    # so reduce_only MUST be False to avoid Binance -2022 rejection.
+    v5.pro_legs["SOL/USDT"] = (1.0, 100.0)
+    cs.pro_legs["SOL/USDT"] = (-2.0, 100.0)
+    with engine._lock:
+        engine._close_single_pro_leg_locked(v5, "SOL/USDT", prices, ex, True)  # type: ignore[arg-type]
+    assert dispatched[-1]["side"] == "SELL"
+    assert dispatched[-1]["reduce_only"] is False
+
+    # Case 2: V5 LONG +2 SOL, CS50 SHORT -1 SOL (net +1). V5 closing +2 crosses zero (+1 -> -1)
+    # so reduce_only MUST be False.
+    v5.pro_legs["SOL/USDT"] = (2.0, 100.0)
+    cs.pro_legs["SOL/USDT"] = (-1.0, 100.0)
+    with engine._lock:
+        engine._close_single_pro_leg_locked(v5, "SOL/USDT", prices, ex, True)  # type: ignore[arg-type]
+    assert dispatched[-1]["reduce_only"] is False
+
+    # Case 3: V5 LONG +2 SOL, CS50 LONG +1 SOL (same side, net +3). V5 closing +2 shrinks +3 -> +1
+    # so reduce_only MUST stay True.
+    v5.pro_legs["SOL/USDT"] = (2.0, 100.0)
+    cs.pro_legs["SOL/USDT"] = (1.0, 100.0)
+    with engine._lock:
+        engine._close_single_pro_leg_locked(v5, "SOL/USDT", prices, ex, True)  # type: ignore[arg-type]
+    assert dispatched[-1]["reduce_only"] is True
+
+    # Case 4: V5 opens LONG SOL while CS50 holds SHORT SOL -> exchange stop suppressed & canceled
+    v5.pro_legs.clear()
+    cs.pro_legs = {"SOL/USDT": (-2.0, 100.0), "ETH/USDT": (0.1, 2000.0)}
+    v5.last_trade_mono = 0.0
+    dispatched.clear()
+    engine.on_market_tick(
+        prices,
+        changes,
+        futures_pro_targets={"SOL/USDT": 0.10},
+        cs_neutral_targets={"SOL/USDT": -0.10, "ETH/USDT": 0.10},
+        cs_neutral_meta={
+            "valid_coins": 50,
+            "net_beta": 0.0,
+            "stagger_slots": 3,
+            "rebal_every": 72,
+            "factor_beta_mode": "kalman",
+        },
+        exchange=ex,  # type: ignore[arg-type]
+    )
+    sol_orders = [d for d in dispatched if d["sym"] == "SOL/USDT"]
+    assert sol_orders and sol_orders[0]["stop_loss_pct"] == 0.0
+    assert sol_orders[0]["cancel_stop_orders"] is True
+    assert "残差β=kalman" in cs.signal_summary
+
+    # Case 5: Stop reconciler cancels stale V5 exchange stop when CS50 holds opposing leg
+    canceled: list[tuple[str, str]] = []
+    monkeypatch.setattr(engine, "_has_protective_stop", lambda _ex, _sym, _tag: True)
+    monkeypatch.setattr(
+        LiveStrategyEngine,
+        "_cancel_symbol_stop_orders",
+        staticmethod(
+            lambda _ex, sym, exchange_lock=None, client_id_prefix="": (
+                canceled.append((sym, client_id_prefix)) or 1
+            )
+        ),
+    )
+    v5.pro_legs = {"SOL/USDT": (2.0, 100.0)}
+    cs.pro_legs = {"SOL/USDT": (-2.0, 100.0)}
+    engine._reconcile_stop_orders_unlocked(ex, True, prices)  # type: ignore[arg-type]
+    assert canceled and canceled[0][0].startswith("SOL/USDT")
+
+    # Case 6: Exact-zero One-Way Mode netting (V5 +2, CS50 -2, exchange 0) reports OK (no DRIFT)
+    rep = PositionReconciler().reconcile(engine.strategies, [], prices)
+    assert rep.status == "OK"
+    assert rep.drifts == []
+    assert rep.gross_mismatches == 1
+    assert any("NETTED SOL/USDT" in note for note in rep.dust_symbols)
+
+
+def test_cs_neutral_env_factor_beta_mode_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    from quant.web.state import _build_cs_neutral_cfg_from_env
+
+    monkeypatch.delenv("QUANT_CS_FACTOR_BETA_MODE", raising=False)
+    assert _build_cs_neutral_cfg_from_env().factor_beta_mode == "kalman"
+
+    monkeypatch.setenv("QUANT_CS_FACTOR_BETA_MODE", "ols")
+    assert _build_cs_neutral_cfg_from_env().factor_beta_mode == "ols"
+
+    monkeypatch.setenv("QUANT_CS_FACTOR_BETA_MODE", "invalid_value")
+    assert _build_cs_neutral_cfg_from_env().factor_beta_mode == "kalman"

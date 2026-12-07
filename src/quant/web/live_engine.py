@@ -1303,6 +1303,44 @@ class LiveStrategyEngine:
         """Re-place missing protective hard-stops without holding self._lock across REST."""
         self._reconcile_stop_orders_unlocked(exchange, can_send, prices)
 
+    def _other_strategies_signed_qty_locked(self, exclude_strategy_id: str, symbol: str) -> float:
+        """Signed total quantity held on ``symbol`` by all OTHER strategies (One-Way netting)."""
+        total = 0.0
+        for other in self._strategies:
+            if other.id == exclude_strategy_id:
+                continue
+            if other.pro_legs:
+                leg = other.pro_legs.get(symbol)
+                if leg is not None and abs(leg[0]) > 1e-8:
+                    total += float(leg[0])
+            elif other.pos_symbol == symbol and other.pos_side != 0 and other.pos_qty > 1e-8:
+                total += float(other.pos_side) * float(other.pos_qty)
+        return total
+
+    def _is_account_reduce_only_locked(
+        self,
+        strategy_id: str,
+        symbol: str,
+        prev_strat_qty: float,
+        new_strat_qty: float,
+    ) -> bool:
+        """Return True iff changing this strategy's leg strictly shrinks account net exposure.
+
+        In Binance One-Way Mode, passing ``reduceOnly=True`` when another strategy holds an
+        opposing leg on the same symbol causes ``-2022 ReduceOnly Order is rejected`` or clips
+        the close order, silently desyncing the opposing strategy's position.
+        """
+        other_qty = self._other_strategies_signed_qty_locked(strategy_id, symbol)
+        net_before = float(prev_strat_qty) + other_qty
+        net_after = float(new_strat_qty) + other_qty
+        if abs(net_before) <= 1e-8:
+            return False
+        if abs(net_after) >= abs(net_before) - 1e-12:
+            return False
+        if abs(net_after) > 1e-8 and (net_before * net_after) < 0:
+            return False
+        return True
+
     def _reconcile_stop_orders_unlocked(
         self,
         exchange: ccxt.Exchange | None,
@@ -1319,6 +1357,7 @@ class LiveStrategyEngine:
         if not can_send or not self.hard_stop_enabled or exchange is None:
             return
         candidates: list[tuple[str, str, float, float, str]] = []
+        cancel_opposing: list[tuple[str, str]] = []
         with self._lock:
             for s in self._strategies:
                 if s.status != "running" or s.allocated_capital <= 0:
@@ -1332,7 +1371,21 @@ class LiveStrategyEngine:
                 for sym, (qty, entry_p) in legs.items():
                     if abs(qty) < 1e-8 or entry_p <= 0.0:
                         continue
+                    other_qty = self._other_strategies_signed_qty_locked(s.id, sym)
+                    if (other_qty * float(qty)) < -1e-12:
+                        cancel_opposing.append((sym, tag))
+                        continue
                     candidates.append((s.id, sym, float(qty), float(entry_p), tag))
+
+        for sym, tag in cancel_opposing:
+            fut_sym = f"{sym}:USDT" if self.market_type == "future" and ":" not in sym else sym
+            if self._has_protective_stop(exchange, fut_sym, tag):
+                self._cancel_symbol_stop_orders(
+                    exchange,
+                    fut_sym,
+                    exchange_lock=self._exchange_io_lock,
+                    client_id_prefix=tag,
+                )
 
         for sid, sym, qty, entry_p, tag in candidates:
             fut_sym = f"{sym}:USDT" if self.market_type == "future" and ":" not in sym else sym
@@ -1348,6 +1401,9 @@ class LiveStrategyEngine:
                 if cur_leg is None or abs(cur_leg[0]) < 1e-8 or cur_leg[1] <= 0.0:
                     continue
                 qty, entry_p = float(cur_leg[0]), float(cur_leg[1])
+                other_qty = self._other_strategies_signed_qty_locked(sid, sym)
+                if (other_qty * qty) < -1e-12:
+                    continue
 
             entry_side = "sell" if qty < 0 else "buy"
             close_side = "buy" if qty < 0 else "sell"
@@ -1746,7 +1802,9 @@ class LiveStrategyEngine:
             nb = float(meta_info.get("net_beta", 0.0) or 0.0)
             slots = int(meta_info.get("stagger_slots", 3) or 3)
             reb = int(meta_info.get("rebal_every", 72) or 72)
-            meta_tag = f" · {vc}币 {slots}槽/{reb}h Δβ={nb:+.2f}"
+            fbm = str(meta_info.get("factor_beta_mode") or "").strip()
+            fbm_tag = f" 残差β={fbm}" if fbm else ""
+            meta_tag = f" · {vc}币 {slots}槽/{reb}h Δβ={nb:+.2f}{fbm_tag}"
         if skipped_cnt > 0:
             meta_tag += f" · 已过滤{skipped_cnt}非交易币"
 
@@ -2149,9 +2207,23 @@ class LiveStrategyEngine:
 
             eff_lev = self.leverage if self.market_type == "future" else 1
             is_flat_after = is_exit or abs(new_qty) * exec_p < DUST_NOTIONAL_USD
+            other_qty = self._other_strategies_signed_qty_locked(s.id, sym)
+            has_opposing_leg = (not is_flat_after) and ((other_qty * new_qty) < -1e-12)
+            acct_reduce_only = is_reduce_only and self._is_account_reduce_only_locked(
+                s.id, sym, cur_qty, 0.0 if is_flat_after else new_qty
+            )
+            if has_opposing_leg and not place_exchange_stop:
+                # Non-stop strategy (e.g. CS50) opened an opposing leg: wake stop reconciler
+                # immediately so any conflicting exchange stop on V5/Fusion is canceled.
+                self._last_stop_reconcile_ts = 0.0
             hard_sl = (
                 hard_stop_pct
-                if (place_exchange_stop and self.hard_stop_enabled and not is_flat_after)
+                if (
+                    place_exchange_stop
+                    and self.hard_stop_enabled
+                    and not is_flat_after
+                    and not has_opposing_leg
+                )
                 else 0.0
             )
             post_side: Literal["BUY", "SELL"] = "BUY" if new_qty > 0 else "SELL"
@@ -2169,10 +2241,10 @@ class LiveStrategyEngine:
                 maker_timeout_sec=maker_timeout_sec,
                 maker_poll_sec=maker_poll_sec,
                 stop_loss_pct=hard_sl,
-                cancel_stop_orders=is_flat_after,
+                cancel_stop_orders=is_flat_after or (place_exchange_stop and has_opposing_leg),
                 order_qty_scale=self.order_qty_scale,
                 on_fill=on_fill_cb,
-                reduce_only=is_reduce_only,
+                reduce_only=acct_reduce_only,
                 stop_position_side=post_side,
                 stop_position_qty=post_qty,
                 exchange_lock=self._exchange_io_lock,
@@ -2294,6 +2366,7 @@ class LiveStrategyEngine:
         _on_oid = self._make_oid_tracker(log_box, oid_box)
 
         eff_lev = self.leverage if self.market_type == "future" else 1
+        acct_reduce_only = self._is_account_reduce_only_locked(s.id, sym, signed_qty, 0.0)
         status = self._dispatch_testnet_order(
             exchange,
             send_order,
@@ -2307,7 +2380,7 @@ class LiveStrategyEngine:
             cancel_resting_before_close=True,
             order_qty_scale=self.order_qty_scale,
             on_fill=on_fill_cb,
-            reduce_only=True,
+            reduce_only=acct_reduce_only,
             exchange_lock=self._exchange_io_lock,
             on_order_error=self._handle_order_error,
             on_notice=self._push_notice,
@@ -4081,6 +4154,8 @@ class LiveStrategyEngine:
         s.unrealized_pnl = 0.0
         s.fees_paid += fee
         s.trades_count += 1
+        prev_signed = float(s.pos_side) * float(qty_closed)
+        acct_reduce_only = self._is_account_reduce_only_locked(s.id, symbol, prev_signed, 0.0)
         s.pos_side = 0
         s.pos_qty = 0.0
         s.pos_symbol = None
@@ -4104,7 +4179,7 @@ class LiveStrategyEngine:
             cancel_resting_before_close=True,
             order_qty_scale=self.order_qty_scale,
             on_fill=_on_fill_wrap,
-            reduce_only=True,
+            reduce_only=acct_reduce_only,
             exchange_lock=self._exchange_io_lock,
             on_order_error=self._handle_order_error,
             on_notice=self._push_notice,

@@ -194,21 +194,14 @@ class PositionReconciler:
                         )
                     )
             elif abs(exp_q) <= 1e-6 and abs(act_q) <= 1e-6 and gross_q > 1e-6:
+                # One-Way Mode exact multi-strategy hedge: opposing legs net to 0 and
+                # exchange net position is also 0 -> consistent (record info, not DRIFT).
                 gross_mismatches += 1
                 gross_usd = gross_q * raw_p if has_price else 0.0
                 gross_note = f"~${gross_usd:,.0f}" if has_price else "价格未知"
-                drifts.append(
-                    PositionDrift(
-                        symbol=sym,
-                        drift_type="QTY_OR_SIDE_DRIFT",
-                        expected_qty=0.0,
-                        actual_qty=0.0,
-                        notional_diff_usd=round(gross_usd, 2),
-                        detail=(
-                            f"{sym} 多空策略对冲净额 0 但存在总名义敞口 {gross_q:.4f} 币 "
-                            f"({gross_note})"
-                        ),
-                    )
+                dust_notes.append(
+                    f"NETTED {sym}: 多空策略净额 0 一致 "
+                    f"(内部对冲总敞口 {gross_q:.4f} 币, {gross_note})"
                 )
             else:
                 same_sign = (exp_q * act_q) > 0

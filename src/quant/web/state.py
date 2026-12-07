@@ -213,6 +213,9 @@ def _build_cs_neutral_cfg_from_env() -> CSNeutralConfig:
         ("QUANT_CS_STAGGER_SLOTS", "stagger_slots", int),
         ("QUANT_CS_GROSS_TARGET", "gross_target", float),
         ("QUANT_CS_MAX_SINGLE", "max_single", float),
+        ("QUANT_CS_KF_BETA_Q", "kf_beta_q", float),
+        ("QUANT_CS_KF_HUBER_K", "kf_beta_huber_k", float),
+        ("QUANT_CS_KF_SHRINK", "kf_beta_shrink", float),
     )
     for env_key, field_name, caster in specs:
         raw_val = os.getenv(env_key, "").strip()
@@ -222,6 +225,11 @@ def _build_cs_neutral_cfg_from_env() -> CSNeutralConfig:
             kwargs[field_name] = caster(raw_val)
         except ValueError:
             logger.warning("Ignoring invalid %s=%r", env_key, raw_val)
+    raw_fbm = os.getenv("QUANT_CS_FACTOR_BETA_MODE", "").strip().lower()
+    if raw_fbm in {"kalman", "ols"}:
+        kwargs["factor_beta_mode"] = raw_fbm
+    elif raw_fbm:
+        logger.warning("Ignoring invalid QUANT_CS_FACTOR_BETA_MODE=%r", raw_fbm)
     raw_renorm = os.getenv("QUANT_CS_RENORM_STAGGER", "").strip().lower()
     if raw_renorm in {"1", "true", "yes", "on"}:
         kwargs["renormalize_stagger"] = True
