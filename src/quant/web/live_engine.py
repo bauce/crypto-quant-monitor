@@ -1400,6 +1400,7 @@ class LiveStrategyEngine:
         exchange: ccxt.Exchange | None = None,
         is_sandbox: bool = False,
         funding_bucket: int | None = None,
+        execution_gate: dict[str, object] | None = None,
     ) -> None:
         """Ingest latest 1s market prices, update all live signals, and execute active trades."""
         run_stop_reconcile = False
@@ -1442,11 +1443,17 @@ class LiveStrategyEngine:
                         label="V5稳健档",
                         crowding_info=futures_pro_crowding,
                         chandelier_stops=futures_pro_stops,
+                        execution_gate=execution_gate,
                     )
                 elif s.id == "fusion-pro":
                     self._eval_futures_pro(
-                        s, prices, fusion_targets or {}, exchange, can_send_testnet_order,
+                        s,
+                        prices,
+                        fusion_targets or {},
+                        exchange,
+                        can_send_testnet_order,
                         label="Fusion V1",
+                        execution_gate=execution_gate,
                     )
                 elif s.id == "cs-neutral-50":
                     self._eval_cs_neutral(
@@ -1456,6 +1463,7 @@ class LiveStrategyEngine:
                         exchange,
                         can_send_testnet_order,
                         meta_info=cs_neutral_meta,
+                        execution_gate=execution_gate,
                     )
                 elif s.id == "whale-flow-pro":
                     self._eval_whale_flow(
@@ -1632,6 +1640,7 @@ class LiveStrategyEngine:
         exchange: ccxt.Exchange | None,
         send_order: bool,
         meta_info: dict[str, object] | None = None,
+        execution_gate: dict[str, object] | None = None,
     ) -> None:
         """Execute 50-coin beta-neutral weights with capital-aware leg pruning."""
         if s.status == "running" and s.allocated_capital <= 0 and s.pro_legs:
@@ -1757,6 +1766,7 @@ class LiveStrategyEngine:
             meta_tag=meta_tag,
             maker_timeout_sec=45.0,
             maker_poll_sec=3.0,
+            execution_gate=execution_gate,
         )
 
     def _eval_futures_pro(
@@ -1779,6 +1789,7 @@ class LiveStrategyEngine:
         meta_tag: str = "",
         maker_timeout_sec: float = 20.0,
         maker_poll_sec: float = 2.0,
+        execution_gate: dict[str, object] | None = None,
     ) -> None:
         """Execute multi-coin target weights (FuturesPro V5 / Fusion V1 / CS-Neutral)."""
         if not targets:
@@ -1833,11 +1844,22 @@ class LiveStrategyEngine:
             if isinstance(raw_os_blk, (list, tuple, set)) and raw_os_blk:
                 crowd_tag += f" · 🧊防地板空({len(raw_os_blk)}币)"
 
+        defer_rebal = bool((execution_gate or {}).get("defer_rebalance"))
+        gate_reason = str((execution_gate or {}).get("reason") or "")
+        block_new_shorts = (
+            bool((execution_gate or {}).get("block_new_shorts")) and s.id == "futures-pro-v4"
+        )
+        gate_tag = ""
+        if defer_rebal:
+            gate_tag += f" · ⏸️流动性保护({gate_reason or '剧烈波动'})"
+        if block_new_shorts:
+            gate_tag += " · 🧊强平后禁追空"
+
         mode_tag = "PostOnly优先" if self.use_maker_orders else "市价Taker"
         halt_prefix = "[⛔风控熔断停开新仓] " if self.risk_halted else ""
         s.signal_summary = (
-            f"{halt_prefix}{label}({mode_tag} · 目标杠杆 {gross:.2f}x{crowd_tag}{meta_tag}) | "
-            f"多: {long_str} | 空: {short_str}"
+            f"{halt_prefix}{label}({mode_tag} · 目标杠杆 {gross:.2f}x"
+            f"{crowd_tag}{meta_tag}{gate_tag}) | 多: {long_str} | 空: {short_str}"
         )
 
         if s.status != "running":
@@ -1987,6 +2009,19 @@ class LiveStrategyEngine:
                 )
                 trade_qty = abs(delta_notional) / exec_p
                 is_reduce_only = False
+
+            # Real-time liquidity-vacuum & post-liquidation gates never block stops/exits/cuts.
+            can_defer = (
+                stop_reason is None
+                and not is_exit
+                and not is_reduce_only
+                and s.allocated_capital > 0
+            )
+            if can_defer:
+                if defer_rebal:
+                    continue
+                if block_new_shorts and side_str == "SELL" and target_w < 0:
+                    continue
 
             if trade_qty * exec_p < 5.0:
                 continue

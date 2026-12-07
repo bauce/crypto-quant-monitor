@@ -387,6 +387,21 @@ class Database:
         )
         Index("idx_ledger_ts", self._signal_ledger.c.ts_ms)
         Index("idx_ledger_unlabeled", self._signal_ledger.c.labeled, self._signal_ledger.c.ts_ms)
+        # Intraday 50-coin funding / basis / microstructure telemetry snapshots (5m cadence)
+        self._intraday_funding = Table(
+            "intraday_funding_snapshots",
+            meta,
+            Column("symbol", String(40), primary_key=True),
+            Column("ts_ms", BigInteger, primary_key=True),
+            Column("mark_price", Float, nullable=False),
+            Column("index_price", Float, nullable=False),
+            Column("basis_bps", Float, nullable=False),
+            Column("funding_rate_pct", Float, nullable=False),
+            Column("mins_to_funding", Float, nullable=False),
+            Column("liq_total_usd_300s", Float, nullable=False, default=0.0),
+            Column("max_spread_bps", Float, nullable=False, default=0.0),
+        )
+        Index("idx_intraday_funding_ts", self._intraday_funding.c.ts_ms)
         self._meta = meta
         meta.create_all(self._engine)
         self._evolve_schema()
@@ -633,6 +648,70 @@ class Database:
                     .limit(limit)
                 ).fetchall()
         return [dict(r._mapping) for r in rows]
+
+    # ----------------------------------------------------------- intraday funding telemetry
+
+    def record_intraday_funding_batch(self, rows: list[dict[str, Any]]) -> int:
+        """Persist 50-coin intraday funding/basis/liquidity snapshots idempotently."""
+        written = 0
+        cols = (
+            "mark_price",
+            "index_price",
+            "basis_bps",
+            "funding_rate_pct",
+            "mins_to_funding",
+            "liq_total_usd_300s",
+            "max_spread_bps",
+        )
+        with self._lock:
+            with self._engine.begin() as conn:
+                for row in rows:
+                    symbol = str(row.get("symbol", ""))
+                    ts_ms = _clean_int(row.get("ts_ms"))
+                    if not symbol or ts_ms <= 0:
+                        continue
+                    vals = {c: _clean_float(row.get(c)) for c in cols}
+                    self._upsert_row(
+                        conn,
+                        self._intraday_funding,
+                        ["symbol", "ts_ms"],
+                        {"symbol": symbol, "ts_ms": ts_ms, **vals},
+                        list(cols),
+                    )
+                    written += 1
+        return written
+
+    def get_intraday_funding_snapshots(
+        self, *, symbol: str | None = None, limit: int = 200
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            with self._engine.connect() as conn:
+                stmt = select(self._intraday_funding).order_by(
+                    self._intraday_funding.c.ts_ms.desc()
+                )
+                if symbol:
+                    stmt = stmt.where(self._intraday_funding.c.symbol == str(symbol))
+                rows = conn.execute(stmt.limit(limit)).fetchall()
+        return [dict(r._mapping) for r in rows]
+
+    def count_intraday_funding_snapshots(self) -> int:
+        with self._lock:
+            with self._engine.connect() as conn:
+                cnt = conn.execute(
+                    select(func.count()).select_from(self._intraday_funding)
+                ).scalar()
+        return int(cnt or 0)
+
+    def prune_intraday_funding_snapshots(self, keep_days: int = 90) -> int:
+        cutoff_ms = int((time.time() - max(1, keep_days) * 86_400) * 1000)
+        with self._lock:
+            with self._engine.begin() as conn:
+                res = conn.execute(
+                    delete(self._intraday_funding).where(
+                        self._intraday_funding.c.ts_ms < cutoff_ms
+                    )
+                )
+        return int(res.rowcount or 0)
 
     # ----------------------------------------------------------- microstructure
 
@@ -982,6 +1061,201 @@ class Database:
         result.sort(key=lambda r: (r.total_realized_pnl, r.trades_count), reverse=True)
         return result
 
+    def get_execution_diagnostics(
+        self,
+        *,
+        days: int = 30,
+        strategy_id: str | None = None,
+        high_friction_slip_bps: float = 8.0,
+        low_maker_rate_pct: float = 40.0,
+        min_trades: int = 3,
+    ) -> dict[str, Any]:
+        """Aggregate per-symbol and per-UTC-hour execution friction & Maker telemetry."""
+        cutoff_s = int(time.time()) - max(1, days) * 86_400
+        with self._lock:
+            with self._engine.connect() as conn:
+                t_stmt = select(
+                    self._trades.c.ts,
+                    self._trades.c.strategy_id,
+                    self._trades.c.symbol,
+                    self._trades.c.side,
+                    self._trades.c.price,
+                    self._trades.c.signal_price,
+                    self._trades.c.notional_usdt,
+                    self._trades.c.fee,
+                    self._trades.c.slippage_bps,
+                    self._trades.c.is_maker,
+                ).where(self._trades.c.ts >= cutoff_s)
+                if strategy_id:
+                    t_stmt = t_stmt.where(self._trades.c.strategy_id == str(strategy_id))
+                trade_rows = conn.execute(t_stmt).fetchall()
+                maker_rows = conn.execute(
+                    select(
+                        self._maker_attempts.c.ts,
+                        self._maker_attempts.c.symbol,
+                        self._maker_attempts.c.best_bid,
+                        self._maker_attempts.c.best_ask,
+                        self._maker_attempts.c.outcome,
+                    ).where(self._maker_attempts.c.ts >= cutoff_s)
+                ).fetchall()
+
+        sym_stats: dict[str, dict[str, float]] = {}
+        hour_stats: dict[int, dict[str, float]] = {}
+
+        def _empty_sym() -> dict[str, float]:
+            return {
+                "trades": 0.0,
+                "maker_trades": 0.0,
+                "notional": 0.0,
+                "fees": 0.0,
+                "slip_bps_sum": 0.0,
+                "maker_attempts": 0.0,
+                "maker_filled": 0.0,
+                "maker_rejected": 0.0,
+                "maker_timeout": 0.0,
+                "spread_bps_sum": 0.0,
+                "spread_n": 0.0,
+            }
+
+        for ts_s, _sid, sym_raw, side, price, sig_p, notional, fee, slip_b, is_m in trade_rows:
+            sym = str(sym_raw).replace(":USDT", "")
+            px = float(price or 0.0)
+            sp = float(sig_p or 0.0)
+            if sp > 0.0 and px > 0.0:
+                raw_adv = (
+                    ((px - sp) / sp) * 10_000.0
+                    if str(side).upper() == "BUY"
+                    else ((sp - px) / sp) * 10_000.0
+                )
+                adv_bps = max(-500.0, min(500.0, raw_adv))
+            else:
+                adv_bps = float(slip_b or 0.0)
+
+            s_acc = sym_stats.setdefault(sym, _empty_sym())
+            s_acc["trades"] += 1.0
+            s_acc["maker_trades"] += float(int(is_m or 0))
+            s_acc["notional"] += float(notional or 0.0)
+            s_acc["fees"] += float(fee or 0.0)
+            s_acc["slip_bps_sum"] += adv_bps
+
+            hr = int(datetime.fromtimestamp(int(ts_s), tz=UTC).hour)
+            h_acc = hour_stats.setdefault(
+                hr, {"trades": 0.0, "maker_trades": 0.0, "fees": 0.0, "slip_bps_sum": 0.0}
+            )
+            h_acc["trades"] += 1.0
+            h_acc["maker_trades"] += float(int(is_m or 0))
+            h_acc["fees"] += float(fee or 0.0)
+            h_acc["slip_bps_sum"] += adv_bps
+
+        for _ts_s, sym_raw, b_bid, b_ask, outcome_raw in maker_rows:
+            sym = str(sym_raw).replace(":USDT", "")
+            s_acc = sym_stats.setdefault(sym, _empty_sym())
+            s_acc["maker_attempts"] += 1.0
+            out_s = str(outcome_raw or "").lower()
+            if out_s == "filled":
+                s_acc["maker_filled"] += 1.0
+            elif out_s == "rejected":
+                s_acc["maker_rejected"] += 1.0
+            elif "timeout" in out_s:
+                s_acc["maker_timeout"] += 1.0
+            if b_bid is not None and b_ask is not None:
+                bid_f, ask_f = float(b_bid), float(b_ask)
+                mid = 0.5 * (bid_f + ask_f)
+                if mid > 0.0 and ask_f >= bid_f:
+                    s_acc["spread_bps_sum"] += ((ask_f - bid_f) / mid) * 10_000.0
+                    s_acc["spread_n"] += 1.0
+
+        by_symbol: list[dict[str, Any]] = []
+        high_friction_symbols: list[str] = []
+        tot_trades = 0
+        tot_maker_trades = 0
+        tot_notional = 0.0
+        tot_fees = 0.0
+        tot_slip_sum = 0.0
+        tot_attempts = 0
+        tot_attempt_filled = 0
+
+        for sym, acc in sym_stats.items():
+            tr = int(acc["trades"])
+            att = int(acc["maker_attempts"])
+            att_f = int(acc["maker_filled"])
+            avg_slip = (acc["slip_bps_sum"] / tr) if tr > 0 else 0.0
+            maker_tr_pct = (acc["maker_trades"] / tr) * 100.0 if tr > 0 else 0.0
+            maker_fill_pct = (att_f / att) * 100.0 if att > 0 else 0.0
+            maker_rej_pct = (acc["maker_rejected"] / att) * 100.0 if att > 0 else 0.0
+            avg_spr = (
+                acc["spread_bps_sum"] / acc["spread_n"] if acc["spread_n"] > 0 else 0.0
+            )
+            slip_cost_usd = acc["notional"] * max(0.0, avg_slip) / 10_000.0
+            est_friction_usd = acc["fees"] + slip_cost_usd
+            flagged = (
+                tr >= min_trades
+                and (avg_slip >= high_friction_slip_bps or maker_tr_pct < low_maker_rate_pct)
+            ) or (att >= min_trades and maker_fill_pct < low_maker_rate_pct)
+            if flagged:
+                high_friction_symbols.append(sym)
+            by_symbol.append(
+                {
+                    "symbol": sym,
+                    "trades": tr,
+                    "notional_usdt": round(acc["notional"], 2),
+                    "total_fee_usdt": round(acc["fees"], 4),
+                    "avg_slip_bps": round(avg_slip, 2),
+                    "maker_trade_ratio_pct": round(maker_tr_pct, 1),
+                    "maker_attempts": att,
+                    "maker_fill_rate_pct": round(maker_fill_pct, 1),
+                    "maker_reject_rate_pct": round(maker_rej_pct, 1),
+                    "avg_spread_bps": round(avg_spr, 2),
+                    "est_friction_usd": round(est_friction_usd, 4),
+                    "status": "HIGH_FRICTION" if flagged else "OK",
+                }
+            )
+            tot_trades += tr
+            tot_maker_trades += int(acc["maker_trades"])
+            tot_notional += acc["notional"]
+            tot_fees += acc["fees"]
+            tot_slip_sum += acc["slip_bps_sum"]
+            tot_attempts += att
+            tot_attempt_filled += att_f
+
+        by_symbol.sort(key=lambda x: (x["est_friction_usd"], x["trades"]), reverse=True)
+        high_friction_symbols.sort()
+
+        by_utc_hour = [
+            {
+                "utc_hour": hr,
+                "trades": int(h["trades"]),
+                "avg_slip_bps": round(h["slip_bps_sum"] / h["trades"], 2),
+                "maker_trade_ratio_pct": round((h["maker_trades"] / h["trades"]) * 100.0, 1),
+                "total_fee_usdt": round(h["fees"], 4),
+            }
+            for hr, h in sorted(hour_stats.items())
+            if h["trades"] > 0
+        ]
+
+        return {
+            "ok": True,
+            "days": int(days),
+            "strategy_id": strategy_id,
+            "summary": {
+                "trades": tot_trades,
+                "notional_usdt": round(tot_notional, 2),
+                "total_fee_usdt": round(tot_fees, 4),
+                "avg_slip_bps": round(tot_slip_sum / tot_trades, 2) if tot_trades > 0 else 0.0,
+                "maker_trade_ratio_pct": round((tot_maker_trades / tot_trades) * 100.0, 1)
+                if tot_trades > 0
+                else 0.0,
+                "maker_attempts": tot_attempts,
+                "maker_fill_rate_pct": round((tot_attempt_filled / tot_attempts) * 100.0, 1)
+                if tot_attempts > 0
+                else 0.0,
+                "high_friction_count": len(high_friction_symbols),
+            },
+            "high_friction_symbols": high_friction_symbols,
+            "by_symbol": by_symbol,
+            "by_utc_hour": by_utc_hour,
+        }
+
     def export_all(self) -> dict[str, list[dict[str, Any]]]:
         """Dump every persisted row into a JSON-serializable dict (for cross-DB migration)."""
         with self._lock:
@@ -1312,6 +1586,7 @@ class Database:
                 conn.execute(delete(self._maker_attempts))
                 conn.execute(delete(self._micro_bars))
                 conn.execute(delete(self._signal_ledger))
+                conn.execute(delete(self._intraday_funding))
             self._last_eq_ts.clear()
 
     def close(self) -> None:

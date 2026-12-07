@@ -238,6 +238,14 @@ def create_app(state: DashboardState | None = None) -> FastAPI:
     def get_strategy_analytics(days: int = 30) -> list[StrategyAttribution]:
         return dashboard_state.get_strategy_analytics(days=days)
 
+    @app.get("/api/analytics/execution")
+    def get_execution_diagnostics(
+        days: int = 30, strategy_id: str | None = None
+    ) -> dict[str, object]:
+        return dashboard_state.get_execution_diagnostics(
+            days=max(1, min(int(days), 365)), strategy_id=strategy_id
+        )
+
     @app.post("/api/connect", response_model=ConnectionStatus)
     def connect_api(req: ConnectRequest) -> ConnectionStatus:
         return dashboard_state.connect(req)
@@ -314,6 +322,14 @@ def create_app(state: DashboardState | None = None) -> FastAPI:
     @app.get("/api/realtime/calibration")
     def realtime_calibration() -> dict[str, object]:
         return dashboard_state.get_calibration()
+
+    @app.get("/api/realtime/intraday-funding")
+    def realtime_intraday_funding(
+        symbol: str | None = None, limit: int = 200
+    ) -> dict[str, object]:
+        return dashboard_state.get_intraday_funding_snapshots(
+            symbol=symbol, limit=max(1, min(int(limit), 2000))
+        )
 
     @app.post("/api/strategies/{strategy_id}/toggle", response_model=StrategyItem)
     def toggle_strategy(strategy_id: str) -> StrategyItem:

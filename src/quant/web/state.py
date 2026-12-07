@@ -595,6 +595,16 @@ class DashboardState:
         self._cs_neutral_fetching: bool = False
         self._last_cs50_price_ts: float = 0.0
         self._cs50_price_fetching: bool = False
+        self._last_intraday_persist_ts: float = 0.0
+        self._last_intraday_prune_ts: float = 0.0
+        self._liq_gate_usd: float = float(os.getenv("QUANT_LIQ_GATE_USD", "5000000"))
+        self._spread_gate_bps: float = float(os.getenv("QUANT_SPREAD_GATE_BPS", "12.0"))
+        self._liq_short_block_usd: float = float(
+            os.getenv("QUANT_LIQ_SHORT_BLOCK_USD", "3000000")
+        )
+        self._liq_gate_until_mono: float = 0.0
+        self._liq_gate_reason: str = ""
+        self._liq_short_block_until_mono: float = 0.0
         self._cs50_ohlcv_cache: dict[str, pd.DataFrame] = {}
         self._cs50_prem_cache: dict[str, pd.Series] = {}
         self._cs50_fund_cache: dict[str, pd.Series] = {}
@@ -2441,21 +2451,73 @@ class DashboardState:
             tradable.append(coin)
         return tradable, len(CS_NEUTRAL_50_COINS) - len(tradable)
 
+    def _compute_micro_execution_gate(self) -> dict[str, object]:
+        """Compute & latch liquidity-vacuum and post-liquidation short-block gates."""
+        now = time.monotonic()
+        liq_buy = 0.0
+        liq_sell = 0.0
+        max_spread = 0.0
+        if self._micro_feed is not None:
+            try:
+                snaps = self._micro_feed.snapshot(max_age_sec=15.0)
+            except Exception:  # noqa: BLE001
+                snaps = {}
+            for snap in snaps.values():
+                liq_buy += max(0.0, float(getattr(snap, "liq_buy_usd_300s", 0.0) or 0.0))
+                liq_sell += max(0.0, float(getattr(snap, "liq_sell_usd_300s", 0.0) or 0.0))
+                spr = float(getattr(snap, "spread_bps", 0.0) or 0.0)
+                if math.isfinite(spr) and spr > max_spread:
+                    max_spread = spr
+        liq_total = liq_buy + liq_sell
+
+        reasons: list[str] = []
+        if liq_total >= self._liq_gate_usd and self._liq_gate_usd > 0.0:
+            reasons.append(f"强平${liq_total / 1e6:.1f}M")
+        if max_spread >= self._spread_gate_bps and self._spread_gate_bps > 0.0:
+            reasons.append(f"点差{max_spread:.1f}bps")
+        if reasons:
+            self._liq_gate_until_mono = max(self._liq_gate_until_mono, now + 900.0)
+            self._liq_gate_reason = "/".join(reasons)
+        elif now >= self._liq_gate_until_mono:
+            self._liq_gate_reason = ""
+
+        if liq_sell >= self._liq_short_block_usd and self._liq_short_block_usd > 0.0:
+            self._liq_short_block_until_mono = max(self._liq_short_block_until_mono, now + 1800.0)
+
+        defer_rem = max(0.0, self._liq_gate_until_mono - now)
+        short_rem = max(0.0, self._liq_short_block_until_mono - now)
+        return {
+            "defer_rebalance": defer_rem > 0.0,
+            "block_new_shorts": short_rem > 0.0,
+            "reason": self._liq_gate_reason if defer_rem > 0.0 else "",
+            "liq_total_usd_300s": round(liq_total, 2),
+            "liq_sell_usd_300s": round(liq_sell, 2),
+            "liq_buy_usd_300s": round(liq_buy, 2),
+            "max_spread_bps": round(max_spread, 2),
+            "defer_remaining_sec": round(defer_rem, 1),
+            "short_block_remaining_sec": round(short_rem, 1),
+        }
+
     def _refresh_cs50_prices_async(self) -> None:
-        """Keep mark prices and funding rates fresh (~8s) for all 50 CS-Neutral coins."""
+        """Keep 50-coin mark/funding fresh (~8s) & persist 5m intraday basis/funding telemetry."""
         if not self._enable_public_market_fetch:
             return
         cs50_active = self._is_strategy_active("cs-neutral-50") or any(
             s.id == "cs-neutral-50" and bool(s.pro_legs) for s in self._engine.strategies
         )
-        if not cs50_active:
-            return
         now = time.monotonic()
+        need_persist = (self._last_intraday_persist_ts <= 0.0) or (
+            (now - self._last_intraday_persist_ts) >= 300.0
+        )
+        if not cs50_active and not need_persist:
+            return
+        min_gap = 8.0 if cs50_active else 300.0
         if self._cs50_price_fetching or (
-            self._last_cs50_price_ts > 0 and (now - self._last_cs50_price_ts) < 8.0
+            self._last_cs50_price_ts > 0 and (now - self._last_cs50_price_ts) < min_gap
         ):
             return
         self._cs50_price_fetching = True
+        gate_snap = self._compute_micro_execution_gate() if need_persist else {}
 
         def _worker() -> None:
             try:
@@ -2466,34 +2528,96 @@ class DashboardState:
                         wanted = {f"{c}USDT": f"{c}/USDT" for c in CS_NEUTRAL_50_COINS}
                         price_updates: dict[str, float] = {}
                         funding_updates: dict[str, float] = {}
+                        intraday_rows: list[dict[str, object]] = []
+                        ts_ms = int(time.time() * 1000)
+                        liq_300 = float(gate_snap.get("liq_total_usd_300s", 0.0) or 0.0)
+                        spr_max = float(gate_snap.get("max_spread_bps", 0.0) or 0.0)
+
                         for row in prem_rows:
                             if not isinstance(row, dict):
                                 continue
                             key = wanted.get(str(row.get("symbol", "")))
                             if not key:
                                 continue
+                            mark_val = 0.0
                             mp = row.get("markPrice")
                             if mp is not None:
                                 try:
                                     val = float(mp)
                                     if math.isfinite(val) and val > 0.0:
+                                        mark_val = val
                                         price_updates[key] = val
                                 except (TypeError, ValueError):
                                     pass
+                            fr_pct = 0.0
+                            has_fr = False
                             fr = row.get("lastFundingRate")
                             if fr is not None:
                                 try:
                                     f_val = float(fr) * 100.0
                                     if math.isfinite(f_val):
-                                        funding_updates[key] = round(f_val, 5)
+                                        fr_pct = round(f_val, 5)
+                                        funding_updates[key] = fr_pct
+                                        has_fr = True
                                 except (TypeError, ValueError):
                                     pass
+
+                            if need_persist and mark_val > 0.0:
+                                idx_val = mark_val
+                                ip = row.get("indexPrice")
+                                if ip is not None:
+                                    try:
+                                        ip_f = float(ip)
+                                        if math.isfinite(ip_f) and ip_f > 0.0:
+                                            idx_val = ip_f
+                                    except (TypeError, ValueError):
+                                        pass
+                                basis_bps = (
+                                    ((mark_val - idx_val) / idx_val) * 10_000.0
+                                    if idx_val > 0.0
+                                    else 0.0
+                                )
+                                mins_to = 0.0
+                                nft = row.get("nextFundingTime")
+                                if nft is not None:
+                                    try:
+                                        mins_to = max(0.0, (float(nft) - float(ts_ms)) / 60_000.0)
+                                    except (TypeError, ValueError):
+                                        pass
+                                intraday_rows.append(
+                                    {
+                                        "symbol": key,
+                                        "ts_ms": ts_ms,
+                                        "mark_price": mark_val,
+                                        "index_price": idx_val,
+                                        "basis_bps": round(basis_bps, 4),
+                                        "funding_rate_pct": fr_pct if has_fr else 0.0,
+                                        "mins_to_funding": round(mins_to, 2),
+                                        "liq_total_usd_300s": liq_300,
+                                        "max_spread_bps": spr_max,
+                                    }
+                                )
+
                         if price_updates or funding_updates:
                             with self._lock:
                                 if price_updates:
                                     self._prices.update(price_updates)
                                 if funding_updates:
                                     self._funding_rates_pct.update(funding_updates)
+
+                        if need_persist and intraday_rows:
+                            try:
+                                self._db.record_intraday_funding_batch(intraday_rows)
+                                now_p = time.monotonic()
+                                self._last_intraday_persist_ts = now_p
+                                if (
+                                    self._last_intraday_prune_ts <= 0.0
+                                    or (now_p - self._last_intraday_prune_ts) >= 86_400.0
+                                ):
+                                    self._db.prune_intraday_funding_snapshots(keep_days=90)
+                                    self._last_intraday_prune_ts = now_p
+                            except Exception:  # noqa: BLE001
+                                pass
             except Exception:  # noqa: BLE001
                 pass
             finally:
@@ -3346,6 +3470,7 @@ class DashboardState:
         with self._lock:
             crowding_copy = dict(self._futures_pro_crowding_info)
             stops_copy = {k: dict(v) for k, v in self._futures_pro_stops.items()}
+        gate_copy = self._compute_micro_execution_gate()
         if self._micro_feed is None:
             return {
                 "ok": False,
@@ -3353,6 +3478,7 @@ class DashboardState:
                 "symbols": [],
                 "crowding_throttle": crowding_copy,
                 "chandelier_stops": stops_copy,
+                "execution_gate": gate_copy,
             }
         try:
             snaps = self._micro_feed.snapshot(max_age_sec=10.0)
@@ -3367,6 +3493,7 @@ class DashboardState:
             "symbols": {s: dataclasses.asdict(v) for s, v in snaps.items()},
             "crowding_throttle": crowding_copy,
             "chandelier_stops": stops_copy,
+            "execution_gate": gate_copy,
         }
 
     def get_signal_ledger(
@@ -3474,6 +3601,26 @@ class DashboardState:
             },
             "buckets": buckets,
             "score_buckets": score_buckets,
+        }
+
+    def get_execution_diagnostics(
+        self, days: int = 30, strategy_id: str | None = None
+    ) -> dict[str, object]:
+        diag = self._db.get_execution_diagnostics(days=days, strategy_id=strategy_id)
+        diag["execution_gate"] = self._compute_micro_execution_gate()
+        diag["intraday_snapshots_count"] = self._db.count_intraday_funding_snapshots()
+        return diag
+
+    def get_intraday_funding_snapshots(
+        self, symbol: str | None = None, limit: int = 200
+    ) -> dict[str, object]:
+        rows = self._db.get_intraday_funding_snapshots(symbol=symbol, limit=limit)
+        total = self._db.count_intraday_funding_snapshots()
+        return {
+            "ok": True,
+            "count": len(rows),
+            "total_stored": total,
+            "rows": rows,
         }
 
     def _fetch_public_markets(self) -> list[MarketTicker] | None:
@@ -4783,6 +4930,7 @@ class DashboardState:
                     micro_closes_1m=self._collect_micro_closes_1m(),
                     exchange=exchange,
                     is_sandbox=self._sandbox,
+                    execution_gate=self._compute_micro_execution_gate(),
                 )
                 if self._market_type == "future":
                     pos_upnl_total = round(sum(float(p.unrealized_pnl) for p in positions), 2)
@@ -4858,6 +5006,7 @@ class DashboardState:
                 micro_closes_1m=self._collect_micro_closes_1m(),
                 exchange=None,
                 is_sandbox=False,
+                execution_gate=self._compute_micro_execution_gate(),
             )
             cur_trades = sum(s.trades_count for s in self._engine.strategies)
             if self._state_dirty or (
