@@ -3022,23 +3022,27 @@ class DashboardState:
                                     df = df.tail(2000)
                                 else:
                                     df = fresh
-                            # MacroTrend needs >=1081 closed 1h bars; ccxt/exchange often caps
-                            # single fetch_ohlcv at 1000 bars -> one paginated backfill page
-                            # gets ~1450 bars immediately without needing local parquet files.
+                            # MacroTrend warm-up is 1080 bars, but its 2-slot hysteresis state
+                            # only converges against the full history at >=2000 bars (measured
+                            # 0.016/leg weight drift at 1450). ccxt caps fetch_ohlcv at 1000
+                            # bars, so page backwards until the window is full.
                             if (
                                 coin in MACRO_TREND_MAJORS
                                 and df is not None
-                                and 0 < len(df) < 1200
+                                and 0 < len(df) < 2000
                             ):
-                                first_ms = int(df.index[0].timestamp() * 1000)
-                                older_since = first_ms - 500 * 3_600_000
-                                older_bars = ex.fetch_ohlcv(
-                                    f"{sym}:USDT",
-                                    timeframe="1h",
-                                    since=older_since,
-                                    limit=500,
-                                )
-                                if older_bars:
+                                for _ in range(3):
+                                    if len(df) >= 2000:
+                                        break
+                                    first_ms = int(df.index[0].timestamp() * 1000)
+                                    older_bars = ex.fetch_ohlcv(
+                                        f"{sym}:USDT",
+                                        timeframe="1h",
+                                        since=first_ms - 1000 * 3_600_000,
+                                        limit=1000,
+                                    )
+                                    if not older_bars:
+                                        break
                                     older_df = pd.DataFrame(
                                         older_bars,
                                         columns=[

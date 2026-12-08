@@ -706,12 +706,24 @@ def adapt_weights_for_capital(
             }
         k_side -= 1
 
-    # Fallback symmetric top-2 vs bottom-2
+    # Last resort: top-2 vs bottom-2 at minimum diversification. Prefer a beta-aware solve so
+    # the fallback is not silently beta-exposed; equal weights only if that cannot hold.
     sel_pos = [c for c, _ in pos[:2]]
     sel_neg = [c for c, _ in neg[:2]]
     n_p, n_n = len(sel_pos), len(sel_neg)
     if n_p == 0 or n_n == 0:
         return {}
+    sel_coins = sel_pos + sel_neg
+    fb_raw = np.array([clean[c] for c in sel_coins], dtype=float)
+    fb_beta = (
+        np.array([float(betas.get(c, 1.0)) for c in sel_coins], dtype=float) if betas else None
+    )
+    fb_max_single = max(float(max_single), gross_target / float(2 * min(n_p, n_n)))
+    w_arr = neutralize_weights(
+        fb_raw, betas=fb_beta, gross_target=gross_target, max_single=fb_max_single
+    )
+    if bool(np.all(np.abs(w_arr) > 1e-6)):
+        return {c: float(w) for c, w in zip(sel_coins, w_arr, strict=True)}
     w_p = (gross_target * 0.5) / float(n_p)
     w_n = -(gross_target * 0.5) / float(n_n)
     out = {c: w_p for c in sel_pos}

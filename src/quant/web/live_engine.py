@@ -1846,6 +1846,14 @@ class LiveStrategyEngine:
                 s.signal_summary = f"Pure4_Core 3槽72h交错({mode_tag} · 目标币种暂不可交易)"
             return
 
+        cfg_gross = float((meta_info or {}).get("gross_target") or 1.0)
+        cfg_max_single = float((meta_info or {}).get("max_single") or 0.08)
+        # The live row is the 3-slot staggered partial book the backtest actually runs
+        # (avg gross ~0.82). Re-solving it to cfg gross_target silently levers the book up
+        # to 1.0, so every re-neutralization below targets the row's own gross instead.
+        row_gross = float(sum(abs(float(v)) for v in targets.values()))
+        eff_gross = min(cfg_gross, row_gross) if row_gross > 1e-6 else cfg_gross
+
         raw_coins = {k.split("/")[0]: float(v) for k, v in filtered_targets.items()}
         if skipped_cnt > 0 and len(raw_coins) >= 2:
             coin_order = sorted(raw_coins.keys())
@@ -1855,15 +1863,18 @@ class LiveStrategyEngine:
                 if meta_betas
                 else None
             )
-            w_arr = neutralize_weights(raw_arr, betas=beta_arr, gross_target=1.0, max_single=0.08)
+            w_arr = neutralize_weights(
+                raw_arr,
+                betas=beta_arr,
+                gross_target=eff_gross,
+                max_single=cfg_max_single,
+            )
             raw_coins = {
                 c: float(w)
                 for c, w in zip(coin_order, w_arr, strict=True)
                 if abs(w) > 1e-6
             }
 
-        cfg_gross = float((meta_info or {}).get("gross_target") or 1.0)
-        cfg_max_single = float((meta_info or {}).get("max_single") or 0.08)
         min_leg = resolve_cs_min_leg_notional(s.allocated_capital)
 
         eff_targets = {(c if "/" in c else f"{c}/USDT"): w for c, w in raw_coins.items()}
@@ -1892,7 +1903,7 @@ class LiveStrategyEngine:
                 s.allocated_capital,
                 betas=meta_betas,
                 min_leg_notional=min_leg,
-                gross_target=cfg_gross,
+                gross_target=eff_gross,
                 max_single=cfg_max_single,
                 current_signs=cur_signs,
                 sticky_boost=1.35,
@@ -2010,6 +2021,36 @@ class LiveStrategyEngine:
             execution_gate=execution_gate,
         )
 
+    def _pending_derisk_syms(
+        self,
+        s: RuntimeStrategy,
+        eff_targets: dict[str, float],
+        prices: dict[str, float],
+        exit_weight_thr: float,
+    ) -> set[str]:
+        """Held legs whose target shrinks exposure (full exit or trim, never a flip).
+
+        Used to let de-risking bypass the 300s rebalance throttle: a risk cut that waits
+        5 minutes is a risk cut that may no longer be wanted.
+        """
+        out: set[str] = set()
+        for sym, (qty, entry_p) in s.pro_legs.items():
+            if abs(qty) <= 1e-8:
+                continue
+            tw = float(eff_targets.get(sym, 0.0))
+            if abs(tw) < exit_weight_thr:
+                out.add(sym)
+                continue
+            if tw * qty < 0:
+                continue
+            cur_p = float(prices.get(sym, 0.0) or entry_p or 0.0)
+            if cur_p <= 0:
+                continue
+            cur_notional = qty * cur_p
+            if cur_notional * (s.allocated_capital * tw - cur_notional) < 0:
+                out.add(sym)
+        return out
+
     def _eval_futures_pro(
         self,
         s: RuntimeStrategy,
@@ -2033,7 +2074,7 @@ class LiveStrategyEngine:
         execution_gate: dict[str, object] | None = None,
     ) -> None:
         """Execute multi-coin target weights (FuturesPro V5 / Fusion V1 / CS-Neutral)."""
-        if not targets:
+        if not targets and s.allocated_capital > 0:
             s.signal_summary = f"{label}(正在同步 1h/6h/8h 永续矩阵...)"
             return
 
@@ -2126,12 +2167,16 @@ class LiveStrategyEngine:
         # trading, so this keeps every leg hedged.
         stopped_dirs: dict[str, int] = {}
         stopped_reasons: dict[str, str] = {}
+        stale_px_syms: set[str] = set()
         if s.pro_legs:
             for sym, (qty, entry_p) in list(s.pro_legs.items()):
                 if abs(qty) <= 1e-8 or entry_p <= 0:
                     continue
-                cur_p = prices.get(sym, 0.0)
+                cur_p = float(prices.get(sym, 0.0) or 0.0)
                 if cur_p <= 0:
+                    # No live ticker: a stale price must never trigger a false stop. The leg
+                    # stays closable through the order loop below, which falls back to entry_p.
+                    stale_px_syms.add(sym)
                     continue
                 chand_lvl = 0.0
                 if chandelier_stops and sym in chandelier_stops:
@@ -2151,10 +2196,16 @@ class LiveStrategyEngine:
                     stopped_dirs[sym] = -1 if qty < 0 else 1
                     stopped_reasons[sym] = "chandelier" if chand_hit else "hard_stop"
 
+        derisk_syms = self._pending_derisk_syms(s, eff_targets, prices, exit_weight_thr)
         if s.pro_legs and (now - s.last_trade_mono) < 300.0:
-            if not stopped_dirs:
+            if not stopped_dirs and not derisk_syms:
                 return
             eval_items = [(sym, 0.0) for sym in stopped_dirs]
+            eval_items += [
+                (sym, w)
+                for sym, w in eff_targets.items()
+                if sym in derisk_syms and sym not in stopped_dirs
+            ]
         else:
             eval_items = list(eff_targets.items())
 
@@ -2162,9 +2213,19 @@ class LiveStrategyEngine:
         strat_gen = self._strategy_generations.get(s.id, 0)
 
         for sym, target_w in eval_items:
-            cur_p = prices.get(sym, 0.0)
+            cur_p = float(prices.get(sym, 0.0) or 0.0)
+            priced_from_entry = False
             if cur_p <= 0:
-                continue
+                # Without a live ticker only a full flatten may proceed, sized from the held
+                # qty with entry_p as the price estimate; never size an entry off a stale price.
+                if abs(target_w) >= exit_weight_thr:
+                    continue
+                held_qty, held_entry = s.pro_legs.get(sym, (0.0, 0.0))
+                if abs(held_qty) <= 1e-8 or held_entry <= 0:
+                    continue
+                cur_p = float(held_entry)
+                priced_from_entry = True
+                stale_px_syms.add(sym)
             stop_reason = stopped_reasons.get(sym)
             if stop_reason is not None:
                 # Protective stops must exit immediately via reduce-only market order.
@@ -2185,6 +2246,12 @@ class LiveStrategyEngine:
                 )
                 order_style = "maker_post_only" if self.use_maker_orders else "market"
                 order_type_lbl = "LIMIT (Post-Only)" if self.use_maker_orders else "MARKET"
+            if priced_from_entry:
+                # A post-only limit anchored to a stale entry price may never fill.
+                fee_rate = self._fee_rate
+                slip_bps = self._estimate_slip_bps(sym)
+                order_style = "market"
+                order_type_lbl = "MARKET (无行情平仓)"
             slip_ratio = slip_bps / 10_000.0
             target_notional = s.allocated_capital * target_w
             cur_qty, cur_entry = s.pro_legs.get(sym, (0.0, 0.0))
@@ -2196,12 +2263,10 @@ class LiveStrategyEngine:
             is_initial_entry = abs(cur_qty) <= 1e-8 and abs(target_w) >= entry_weight_thr
             is_exit = abs(target_w) < exit_weight_thr and abs(cur_qty) > 1e-8
             is_flip = (not is_exit) and (target_w * cur_qty) < 0
-            is_crowding_reduce = (
-                sym in throttled_syms
-                and abs(cur_qty) > 1e-8
-                and (cur_qty * delta_notional) < 0
-                and not is_flip
+            is_partial_reduce = (
+                abs(cur_qty) > 1e-8 and (cur_qty * delta_notional) < 0 and not is_flip
             )
+            is_crowding_reduce = sym in throttled_syms and is_partial_reduce
             min_rebal_notional = s.allocated_capital * (
                 min(0.03, rebal_weight_thr) if is_crowding_reduce else rebal_weight_thr
             )
@@ -2212,7 +2277,9 @@ class LiveStrategyEngine:
                 and abs(delta_notional) < min_rebal_notional
             ):
                 continue
-            if self.risk_halted and not is_exit:
+            # A tripped breaker must stop exposure growth, never trap risk: exits and trims
+            # still execute, only entries/increases/flips are blocked.
+            if self.risk_halted and not (is_exit or is_partial_reduce):
                 continue
 
             # Prevent instant re-entry right after exchange hard-stop / reconcile wipeout
@@ -2237,7 +2304,7 @@ class LiveStrategyEngine:
                 )
                 trade_qty = abs(cur_qty)
                 is_reduce_only = True
-            elif abs(cur_qty) > 1e-8 and (cur_qty * delta_notional) < 0 and not is_flip:
+            elif is_partial_reduce:
                 side_str = "SELL" if cur_qty > 0 else "BUY"
                 exec_p = (
                     cur_p * (1.0 + slip_ratio) if side_str == "BUY" else cur_p * (1.0 - slip_ratio)
@@ -2289,7 +2356,12 @@ class LiveStrategyEngine:
                 s.id, sym, cur_qty, 0.0 if prelim_flat_after else prelim_new_qty
             )
             if not acct_reduce_only and not self._passes_live_entry_limits(
-                exchange, send_order, sym, trade_qty, min(cur_p, exec_p)
+                exchange,
+                send_order,
+                sym,
+                trade_qty,
+                min(cur_p, exec_p),
+                is_risk_reducing=is_exit or is_reduce_only,
             ):
                 continue
             if not is_reduce_only and not self._check_hard_order_veto_locked(
@@ -2484,6 +2556,9 @@ class LiveStrategyEngine:
 
         if rebalanced:
             s.last_trade_mono = now
+
+        if stale_px_syms:
+            s.signal_summary += f" · ⚠️{len(stale_px_syms)}腿无行情(止损暂停/仅可平仓)"
 
         # Apply the software-stop cooldown AFTER the rebalance (the cooldown check
         # clears when the target is zero, so setting it before would be a no-op).
@@ -4744,13 +4819,22 @@ class LiveStrategyEngine:
         symbol: str,
         qty: float,
         price: float,
+        *,
+        is_risk_reducing: bool = False,
     ) -> bool:
-        """Check quarantine, exchange tradability, precision, and min notional before opening."""
-        if self.is_symbol_quarantined(symbol):
+        """Check quarantine, exchange tradability, precision, and min notional before opening.
+
+        Risk-reducing orders (protective stops, exits, trims) skip the quarantine and
+        tradability gates: a symbol that failed to open must still be closable. Precision and
+        min-notional checks still apply so we never submit dust the exchange rejects.
+        """
+        if not is_risk_reducing and self.is_symbol_quarantined(symbol):
             return False
         if not send_order or exchange is None or self.order_qty_scale <= 0.0:
             return True
-        if not self._is_exchange_symbol_tradable(exchange, symbol, self.market_type):
+        if not is_risk_reducing and not self._is_exchange_symbol_tradable(
+            exchange, symbol, self.market_type
+        ):
             return False
         order_sym = (
             f"{symbol}:USDT" if self.market_type == "future" and ":" not in symbol else symbol

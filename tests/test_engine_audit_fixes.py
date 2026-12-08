@@ -117,8 +117,9 @@ def test_p2_44_stale_ohlcv_leg_exit_and_per_symbol_stop_throttle() -> None:
     pro2.pro_legs["SOL/USDT"] = (10.0, 100.0)
     pro2.last_trade_mono = time.monotonic()  # inside 300s rebalance throttle
     ex2 = _OkEx()
-    # BTC triggers software HARD_STOP_PCT; SOL wants rebalance (+0.50); inside 300s throttle
-    # ONLY BTC should close, SOL must NOT bypass the 300s throttle!
+    # BTC triggers software HARD_STOP_PCT; ETH dropped out of targets (full exit);
+    # SOL wants to grow (+0.50). Inside the 300s throttle the two de-risking legs must
+    # execute immediately while the exposure increase must NOT bypass the throttle.
     engine2.on_market_tick(
         prices,
         {s: 0.0 for s in SYMS},
@@ -126,24 +127,24 @@ def test_p2_44_stale_ohlcv_leg_exit_and_per_symbol_stop_throttle() -> None:
         exchange=ex2,  # type: ignore[arg-type]
         is_sandbox=True,
     )
-    assert _wait_until(lambda: len(ex2.orders) >= 1)
+    assert _wait_until(lambda: len(ex2.orders) >= 2)
     time.sleep(0.05)
     assert "BTC/USDT" not in pro2.pro_legs
-    # SOL and ETH were NOT touched during the 300s throttle
+    assert "ETH/USDT" not in pro2.pro_legs
+    # SOL was NOT touched during the 300s throttle (only de-risking bypasses it)
     assert "SOL/USDT" in pro2.pro_legs
-    assert "ETH/USDT" in pro2.pro_legs
-    assert all(sym == "BTC/USDT:USDT" for sym, _ in ex2.orders)
+    assert {sym for sym, _ in ex2.orders} == {"BTC/USDT:USDT", "ETH/USDT:USDT"}
 
-    # Once throttle expires, missing ETH target exits the stranded ETH leg
+    # Once the throttle expires, the blocked SOL increase finally rebalances
     pro2.last_trade_mono = 0.0
     engine2.on_market_tick(
         prices,
         {s: 0.0 for s in SYMS},
-        futures_pro_targets={"SOL/USDT": 0.20},  # ETH omitted
+        futures_pro_targets={"SOL/USDT": 0.50},
         exchange=ex2,  # type: ignore[arg-type]
         is_sandbox=True,
     )
-    assert _wait_until(lambda: "ETH/USDT" not in pro2.pro_legs)
+    assert _wait_until(lambda: "SOL/USDT:USDT" in {sym for sym, _ in ex2.orders})
 
 
 # --------------------------------------------------------------------------- P0 #2 & #3
