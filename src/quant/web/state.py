@@ -436,6 +436,237 @@ class StrategyEnabledRequest(BaseModel):
     enabled: bool | None = None
 
 
+class StrategyParamsUpdateRequest(BaseModel):
+    params: dict[str, object]
+
+
+_STRATEGY_PARAM_SCHEMAS: tuple[dict[str, object], ...] = (
+    {
+        "id": "cs-neutral-50",
+        "title": "CS50 截面多因子中性",
+        "description": (
+            "Pure4_Core 50币贝塔中性策略。默认启用解耦 Huber-Kalman 残差动量去贝塔"
+            "（组合对冲恒定 OLS 168h）；修改后将在下次小时信号刷新生效。"
+        ),
+        "fields": [
+            {
+                "key": "factor_beta_mode",
+                "label": "残差动量去贝塔模式 (F1_ResidMom)",
+                "hint": "推荐 kalman（36m Sharpe +0.12 且零额外换手）；组合对冲始终使用 OLS 168h",
+                "kind": "enum",
+                "options": [
+                    {"value": "kalman", "label": "Kalman 动态 β（推荐）"},
+                    {"value": "ols", "label": "OLS 168h 滚动 β"},
+                ],
+            },
+            {
+                "key": "gross_target",
+                "label": "目标双边毛敞口倍数",
+                "hint": "范围 0.20 ~ 2.00（默认 1.00 = 多0.5x + 空0.5x）",
+                "kind": "float",
+                "min": 0.2,
+                "max": 2.0,
+                "step": 0.1,
+            },
+            {
+                "key": "max_single",
+                "label": "单币权重上限",
+                "hint": "范围 0.02 ~ 0.20（默认 0.08 = 单币最高 8%）",
+                "kind": "float",
+                "min": 0.02,
+                "max": 0.20,
+                "step": 0.01,
+            },
+            {
+                "key": "rebal_every",
+                "label": "再平衡周期 (小时)",
+                "hint": "范围 24 ~ 168（默认 72h）",
+                "kind": "int",
+                "min": 24,
+                "max": 168,
+                "step": 24,
+            },
+            {
+                "key": "stagger_slots",
+                "label": "交错再平衡槽位数",
+                "hint": "范围 1 ~ 6（默认 3 槽平滑 UTC 时钟偏移）",
+                "kind": "int",
+                "min": 1,
+                "max": 6,
+                "step": 1,
+            },
+            {
+                "key": "kf_beta_q",
+                "label": "Kalman 过程噪声 Q",
+                "hint": "范围 0.0001 ~ 0.01（默认 0.0005）",
+                "kind": "float",
+                "min": 0.0001,
+                "max": 0.01,
+                "step": 0.0001,
+            },
+            {
+                "key": "kf_beta_huber_k",
+                "label": "Huber 抗插针阈值 k",
+                "hint": "范围 1.0 ~ 10.0（默认 3.0，越小越抑制单根插针）",
+                "kind": "float",
+                "min": 1.0,
+                "max": 10.0,
+                "step": 0.5,
+            },
+        ],
+    },
+    {
+        "id": "macro-trend-majors",
+        "title": "MacroTrend 四大主流非对称趋势",
+        "description": (
+            "BTC/ETH/SOL/BNB 慢周期趋势（14/30/45d TSMOM + 7/30d EMA），"
+            "多头满仓、熊市仅在 BTC 同步转弱时轻仓做空。"
+        ),
+        "fields": [
+            {
+                "key": "short_scale",
+                "label": "熊市防守空头系数",
+                "hint": "范围 0.00 ~ 1.00（默认 0.40；设为 0 则熊市纯空仓）",
+                "kind": "float",
+                "min": 0.0,
+                "max": 1.0,
+                "step": 0.05,
+            },
+            {
+                "key": "target_daily_vol",
+                "label": "目标日波动率",
+                "hint": "范围 0.010 ~ 0.080（默认 0.025 = 2.5%/日）",
+                "kind": "float",
+                "min": 0.01,
+                "max": 0.08,
+                "step": 0.005,
+            },
+            {
+                "key": "max_gross_leverage",
+                "label": "总毛杠杆上限",
+                "hint": "范围 0.30 ~ 2.50（默认 1.25x）",
+                "kind": "float",
+                "min": 0.3,
+                "max": 2.5,
+                "step": 0.05,
+            },
+            {
+                "key": "rebalance_every",
+                "label": "UTC 再平衡周期 (小时)",
+                "hint": "范围 6 ~ 72（默认 24h）",
+                "kind": "int",
+                "min": 6,
+                "max": 72,
+                "step": 6,
+            },
+            {
+                "key": "turnover_buffer",
+                "label": "换手滞回缓冲带",
+                "hint": "范围 0.00 ~ 0.20（默认 0.05，过滤微小调仓摩擦）",
+                "kind": "float",
+                "min": 0.0,
+                "max": 0.20,
+                "step": 0.01,
+            },
+        ],
+    },
+    {
+        "id": "futures-pro-v4",
+        "title": "FuturesPro V5 多周期趋势组合",
+        "description": (
+            "18大主流永续 TSMOM + Chandelier + 6h/8h Supertrend 组合。"
+            "调整杠杆与缓冲带会直接影响实盘回撤与换手率。"
+        ),
+        "fields": [
+            {
+                "key": "crowding_scope",
+                "label": "拥挤度限速风控范围",
+                "hint": "默认 major（主流币拥挤度触发降杠杆保护）",
+                "kind": "enum",
+                "options": [
+                    {"value": "major", "label": "主流币 (major)"},
+                    {"value": "all", "label": "全币种 (all)"},
+                    {"value": "off", "label": "关闭 (off)"},
+                ],
+            },
+            {
+                "key": "max_gross_leverage",
+                "label": "总毛杠杆上限",
+                "hint": "范围 0.50 ~ 3.00（稳健档默认 1.75x）",
+                "kind": "float",
+                "min": 0.5,
+                "max": 3.0,
+                "step": 0.05,
+            },
+            {
+                "key": "target_daily_vol",
+                "label": "TSMOM/Chandelier 日波动率目标",
+                "hint": "范围 0.010 ~ 0.060（默认 0.022）",
+                "kind": "float",
+                "min": 0.01,
+                "max": 0.06,
+                "step": 0.002,
+            },
+            {
+                "key": "rebalance_every",
+                "label": "再平衡周期 (小时)",
+                "hint": "范围 6 ~ 72（默认 24h）",
+                "kind": "int",
+                "min": 6,
+                "max": 72,
+                "step": 6,
+            },
+            {
+                "key": "turnover_buffer",
+                "label": "换手滞回缓冲带",
+                "hint": "范围 0.00 ~ 0.20（默认 0.06）",
+                "kind": "float",
+                "min": 0.0,
+                "max": 0.20,
+                "step": 0.01,
+            },
+        ],
+    },
+    {
+        "id": "order-veto-gate",
+        "title": "订单唯一出口硬风控闸门",
+        "description": (
+            "账户级不可绕过的开仓/加仓硬熔断护栏（永不拦截平仓、止损或严格降敞口订单）。"
+            "保存后即时生效，无需等待信号周期。"
+        ),
+        "fields": [
+            {
+                "key": "max_order_notional_pct",
+                "label": "单笔最大名义占比（占账户权益）",
+                "hint": "范围 0.10 ~ 1.00（默认 0.60，下限 $500）",
+                "kind": "float",
+                "min": 0.10,
+                "max": 1.00,
+                "step": 0.05,
+            },
+            {
+                "key": "max_gross_leverage",
+                "label": "账户总毛杠杆硬上限",
+                "hint": "范围 0.50 ~ 5.00（默认 2.50x）",
+                "kind": "float",
+                "min": 0.50,
+                "max": 5.00,
+                "step": 0.10,
+            },
+            {
+                "key": "max_orders_per_min",
+                "label": "60秒下单风暴熔断上限 (笔/分)",
+                "hint": "范围 5 ~ 120（默认 30；CS50 自动放宽至 2x）",
+                "kind": "int",
+                "min": 5,
+                "max": 120,
+                "step": 5,
+            },
+        ],
+    },
+)
+
+
 class AllocationRequest(BaseModel):
     allocation_pct: float | None = Field(default=None, ge=0.0, le=100.0)
     allocated_capital: float | None = Field(default=None, ge=0.0)
@@ -792,6 +1023,7 @@ class DashboardState:
         if auto_load_saved:
             self._load_saved_credentials()
             self._load_runtime_state()
+            self._load_strategy_params()
 
     def _save_runtime_state(self, force: bool = False) -> None:
         """Persist enabled strategies, allocations, positions, and logs to the database.
@@ -1158,6 +1390,276 @@ class DashboardState:
             self._force_save_runtime_state()
             self._invalidate_snapshot_cache()
         return _to_strategy_item(updated) if updated else None
+
+    @staticmethod
+    def _param_schema_by_id(group_id: str) -> dict[str, object] | None:
+        for schema in _STRATEGY_PARAM_SCHEMAS:
+            if schema["id"] == group_id:
+                return schema
+        return None
+
+    @staticmethod
+    def _default_group_values(group_id: str) -> dict[str, object]:
+        if group_id == "cs-neutral-50":
+            cfg = _build_cs_neutral_cfg_from_env()
+            return {
+                "factor_beta_mode": cfg.factor_beta_mode,
+                "gross_target": cfg.gross_target,
+                "max_single": cfg.max_single,
+                "rebal_every": cfg.rebal_every,
+                "stagger_slots": cfg.stagger_slots,
+                "kf_beta_q": cfg.kf_beta_q,
+                "kf_beta_huber_k": cfg.kf_beta_huber_k,
+            }
+        if group_id == "macro-trend-majors":
+            cfg_m = _build_macro_trend_cfg_from_env()
+            return {
+                "short_scale": cfg_m.short_scale,
+                "target_daily_vol": cfg_m.target_daily_vol,
+                "max_gross_leverage": cfg_m.max_gross_leverage,
+                "rebalance_every": cfg_m.rebalance_every,
+                "turnover_buffer": cfg_m.turnover_buffer,
+            }
+        if group_id == "futures-pro-v4":
+            cfg_f = _build_futures_pro_cfg_from_env()
+            return {
+                "crowding_scope": cfg_f.crowding_scope,
+                "max_gross_leverage": cfg_f.max_gross_leverage,
+                "target_daily_vol": cfg_f.target_daily_vol,
+                "rebalance_every": cfg_f.rebalance_every,
+                "turnover_buffer": cfg_f.turnover_buffer,
+            }
+        if group_id == "order-veto-gate":
+            return {
+                "max_order_notional_pct": max(
+                    0.05,
+                    float(os.getenv("QUANT_VETO_MAX_ORDER_NOTIONAL_PCT", "0.60") or 0.60),
+                ),
+                "max_gross_leverage": max(
+                    0.25,
+                    float(os.getenv("QUANT_VETO_MAX_GROSS_LEV", "2.5") or 2.5),
+                ),
+                "max_orders_per_min": max(
+                    5,
+                    int(os.getenv("QUANT_VETO_MAX_ORDERS_PER_MIN", "30") or 30),
+                ),
+            }
+        return {}
+
+    def _current_group_values(self, group_id: str) -> dict[str, object]:
+        if group_id == "cs-neutral-50":
+            cfg = self._cs_neutral_cfg
+            return {
+                "factor_beta_mode": cfg.factor_beta_mode,
+                "gross_target": cfg.gross_target,
+                "max_single": cfg.max_single,
+                "rebal_every": cfg.rebal_every,
+                "stagger_slots": cfg.stagger_slots,
+                "kf_beta_q": cfg.kf_beta_q,
+                "kf_beta_huber_k": cfg.kf_beta_huber_k,
+            }
+        if group_id == "macro-trend-majors":
+            cfg_m = self._macro_trend_cfg
+            return {
+                "short_scale": cfg_m.short_scale,
+                "target_daily_vol": cfg_m.target_daily_vol,
+                "max_gross_leverage": cfg_m.max_gross_leverage,
+                "rebalance_every": cfg_m.rebalance_every,
+                "turnover_buffer": cfg_m.turnover_buffer,
+            }
+        if group_id == "futures-pro-v4":
+            cfg_f = self._futures_pro_cfg
+            return {
+                "crowding_scope": cfg_f.crowding_scope,
+                "max_gross_leverage": cfg_f.max_gross_leverage,
+                "target_daily_vol": cfg_f.target_daily_vol,
+                "rebalance_every": cfg_f.rebalance_every,
+                "turnover_buffer": cfg_f.turnover_buffer,
+            }
+        if group_id == "order-veto-gate":
+            with self._engine._lock:
+                return {
+                    "max_order_notional_pct": self._engine._veto_max_order_notional_pct,
+                    "max_gross_leverage": self._engine._veto_max_gross_leverage,
+                    "max_orders_per_min": self._engine._veto_max_orders_per_min,
+                }
+        return {}
+
+    def _validate_and_coerce_group_params(
+        self, schema: dict[str, object], raw_params: dict[str, object]
+    ) -> dict[str, object]:
+        fields = schema["fields"]
+        assert isinstance(fields, list)
+        by_key = {str(f["key"]): f for f in fields if isinstance(f, dict)}
+        unknown = sorted(k for k in raw_params if k not in by_key)
+        if unknown:
+            raise ValueError(f"包含未定义的参数项: {', '.join(unknown)}")
+        coerced: dict[str, object] = {}
+        for k, v in raw_params.items():
+            f = by_key[k]
+            kind = str(f["kind"])
+            label = str(f.get("label") or k)
+            if kind == "enum":
+                opts = f.get("options") or []
+                allowed = {str(o["value"]) for o in opts if isinstance(o, dict)}
+                sv = str(v).strip()
+                if sv not in allowed:
+                    raise ValueError(f"{label} 必须是 {sorted(allowed)} 之一")
+                coerced[k] = sv
+            elif kind == "int":
+                if isinstance(v, bool):
+                    raise ValueError(f"{label} 必须是整数")
+                try:
+                    fv = float(v)  # type: ignore[arg-type]
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"{label} 必须是有效整数") from exc
+                if not math.isfinite(fv) or not fv.is_integer():
+                    raise ValueError(f"{label} 必须是整数")
+                iv = int(fv)
+                lo = int(f["min"])  # type: ignore[arg-type]
+                hi = int(f["max"])  # type: ignore[arg-type]
+                if iv < lo or iv > hi:
+                    raise ValueError(f"{label} 超出允许范围 [{lo}, {hi}]")
+                coerced[k] = iv
+            elif kind == "float":
+                if isinstance(v, bool):
+                    raise ValueError(f"{label} 必须是数值")
+                try:
+                    fv = float(v)  # type: ignore[arg-type]
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"{label} 必须是有效数值") from exc
+                if not math.isfinite(fv):
+                    raise ValueError(f"{label} 必须是有限数值")
+                lo_f = float(f["min"])  # type: ignore[arg-type]
+                hi_f = float(f["max"])  # type: ignore[arg-type]
+                if fv < lo_f - 1e-12 or fv > hi_f + 1e-12:
+                    raise ValueError(f"{label} 超出允许范围 [{lo_f}, {hi_f}]")
+                coerced[k] = round(fv, 6)
+        return coerced
+
+    def _apply_group_params(self, group_id: str, updates: dict[str, object]) -> None:
+        if not updates:
+            return
+        if group_id == "cs-neutral-50":
+            merged = self._cs_neutral_cfg.model_dump()
+            merged.update(updates)
+            validated = CSNeutralConfig.model_validate(merged)
+            with self._lock:
+                self._cs_neutral_cfg = validated
+                self._last_cs_neutral_closed_hour = -1
+                self._last_cs_neutral_ts = 0.0
+        elif group_id == "macro-trend-majors":
+            merged = self._macro_trend_cfg.model_dump()
+            merged.update(updates)
+            validated_m = MacroTrendConfig.model_validate(merged)
+            with self._lock:
+                self._macro_trend_cfg = validated_m
+                self._last_macro_trend_closed_hour = -1
+                self._last_futures_pro_ts = 0.0
+        elif group_id == "futures-pro-v4":
+            merged = self._futures_pro_cfg.model_dump()
+            merged.update(updates)
+            validated_f = FuturesProConfig.model_validate(merged)
+            with self._lock:
+                self._futures_pro_cfg = validated_f
+                self._last_futures_pro_closed_hour = -1
+                self._last_futures_pro_ts = 0.0
+        elif group_id == "order-veto-gate":
+            with self._engine._lock:
+                if "max_order_notional_pct" in updates:
+                    self._engine._veto_max_order_notional_pct = float(
+                        updates["max_order_notional_pct"]  # type: ignore[arg-type]
+                    )
+                if "max_gross_leverage" in updates:
+                    self._engine._veto_max_gross_leverage = float(
+                        updates["max_gross_leverage"]  # type: ignore[arg-type]
+                    )
+                if "max_orders_per_min" in updates:
+                    self._engine._veto_max_orders_per_min = int(
+                        updates["max_orders_per_min"]  # type: ignore[arg-type]
+                    )
+
+    def _build_param_group_payload(self, schema: dict[str, object]) -> dict[str, object]:
+        gid = str(schema["id"])
+        cur = self._current_group_values(gid)
+        defaults = self._default_group_values(gid)
+        fields_out: list[dict[str, object]] = []
+        customized = False
+        raw_fields = schema["fields"]
+        assert isinstance(raw_fields, list)
+        for f in raw_fields:
+            if not isinstance(f, dict):
+                continue
+            k = str(f["key"])
+            val = cur.get(k)
+            dval = defaults.get(k)
+            if isinstance(val, float) and isinstance(dval, float):
+                if abs(val - dval) > 1e-9:
+                    customized = True
+            elif val != dval:
+                customized = True
+            item = dict(f)
+            item["value"] = val
+            item["default"] = dval
+            fields_out.append(item)
+        return {
+            "id": gid,
+            "title": schema["title"],
+            "description": schema["description"],
+            "customized": customized,
+            "fields": fields_out,
+        }
+
+    def _load_strategy_params(self) -> None:
+        try:
+            saved = self._db.get_setting("strategy_params")
+            if not isinstance(saved, dict):
+                return
+            for gid, raw_vals in saved.items():
+                schema = self._param_schema_by_id(str(gid))
+                if schema is None or not isinstance(raw_vals, dict):
+                    continue
+                try:
+                    coerced = self._validate_and_coerce_group_params(schema, raw_vals)
+                    self._apply_group_params(str(gid), coerced)
+                except ValueError as exc:
+                    logger.warning("Skipping invalid saved strategy_params[%s]: %s", gid, exc)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to load saved strategy_params: %s", exc)
+
+    def get_strategy_params(self) -> dict[str, object]:
+        return {
+            "groups": [self._build_param_group_payload(s) for s in _STRATEGY_PARAM_SCHEMAS],
+        }
+
+    def update_strategy_params(
+        self, strategy_id: str, params: dict[str, object]
+    ) -> dict[str, object] | None:
+        schema = self._param_schema_by_id(strategy_id)
+        if schema is None:
+            return None
+        coerced = self._validate_and_coerce_group_params(schema, params)
+        self._apply_group_params(strategy_id, coerced)
+        saved = self._db.get_setting("strategy_params")
+        store = dict(saved) if isinstance(saved, dict) else {}
+        store[strategy_id] = self._current_group_values(strategy_id)
+        self._db.set_setting("strategy_params", store)
+        self._invalidate_snapshot_cache()
+        return self._build_param_group_payload(schema)
+
+    def reset_strategy_params(self, strategy_id: str) -> dict[str, object] | None:
+        schema = self._param_schema_by_id(strategy_id)
+        if schema is None:
+            return None
+        defaults = self._default_group_values(strategy_id)
+        self._apply_group_params(strategy_id, defaults)
+        saved = self._db.get_setting("strategy_params")
+        if isinstance(saved, dict) and strategy_id in saved:
+            store = dict(saved)
+            store.pop(strategy_id, None)
+            self._db.set_setting("strategy_params", store)
+        self._invalidate_snapshot_cache()
+        return self._build_param_group_payload(schema)
 
     def set_strategy_enabled(
         self, strategy_id: str, enabled: bool | None = None

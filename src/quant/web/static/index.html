@@ -12,7 +12,7 @@
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="Quant Monitor" />
-  <link rel="stylesheet" href="/static/styles.css?v=14" />
+  <link rel="stylesheet" href="/static/styles.css?v=15" />
 </head>
 <body data-active-view="overview">
   <div class="app-shell">
@@ -46,6 +46,7 @@
         <button type="button" class="settings-tab" data-tab="risk">风控通知</button>
         <button type="button" class="settings-tab" data-tab="db">数据库</button>
         <button type="button" class="settings-tab" data-tab="strategies">策略管理</button>
+        <button type="button" class="settings-tab" data-tab="params">策略参数</button>
       </div>
 
       <div id="settings-tab-api" class="settings-tab-pane">
@@ -259,6 +260,31 @@
         </div>
         <div id="strategy-manage-list" class="strategy-manage-list"></div>
       </div>
+
+      <div id="settings-tab-params" class="settings-tab-pane hidden">
+        <div class="card-header">
+          <div>
+            <h2 id="strategy-params-heading">策略核心参数与风控闸门配置</h2>
+            <p class="hint">参数受服务端 Pydantic 严格边界校验并持久化至数据库 <code>app_settings</code>；策略参数将在下次小时信号刷新生效，硬风控闸门即时生效。</p>
+          </div>
+          <span id="params-custom-badge" class="tag">默认基线</span>
+        </div>
+        <div id="params-group-pills" class="params-group-pills" role="tablist" aria-label="选择参数分组"></div>
+        <form id="strategy-params-form" class="params-form" aria-labelledby="strategy-params-heading" method="POST" action="/api/strategies/params" novalidate>
+          <fieldset id="params-fieldset" class="params-fieldset">
+            <legend id="params-fieldset-legend">策略参数</legend>
+            <p id="params-group-desc" class="hint params-group-desc">加载中…</p>
+            <div id="params-fields-grid" class="params-grid"></div>
+          </fieldset>
+          <div class="params-actions">
+            <div class="btn-group">
+              <button type="submit" id="btn-save-params" class="btn btn-primary btn-sm" data-op>保存参数</button>
+              <button type="button" id="btn-reset-params" class="btn btn-ghost btn-sm" data-op>恢复默认</button>
+            </div>
+            <div id="params-feedback" class="meta-text" role="status" aria-live="polite"></div>
+          </div>
+        </form>
+      </div>
     </section>
 
     <!-- KPI Cards: Separated Account MTM vs Strategy Active PnL -->
@@ -282,6 +308,80 @@
         <span class="kpi-label">24h 领涨风向标 / 累计手续费</span>
         <div id="kpi-leader" class="kpi-value mono">--</div>
         <span id="kpi-fees" class="kpi-sub mono">手续费 --</span>
+      </div>
+    </section>
+
+    <!-- Portfolio Risk Exposure & Live Execution Drift Monitor -->
+    <section id="exposure-drift-section" class="two-col-grid exposure-drift-grid" data-mobile-view="overview">
+      <div class="card exposure-card">
+        <div class="card-header">
+          <div>
+            <h2>账户组合总风险敞口</h2>
+            <span id="exp-sub-meta" class="meta-text">跨策略实盘净轧差 · 自动排除影子模拟策略</span>
+          </div>
+          <div class="btn-group">
+            <span id="exp-lev-badge" class="tag">毛杠杆 0.00x</span>
+            <span id="exp-shadow-badge" class="tag tag-shadow hidden">👻 影子 0</span>
+          </div>
+        </div>
+        <div class="mini-stat-grid">
+          <div class="mini-stat-box">
+            <span class="mini-stat-label">策略毛敞口 / 净轧差</span>
+            <div id="exp-gross" class="mini-stat-val mono">$0</div>
+            <span id="exp-net-gross" class="mini-stat-sub mono">轧差 $0 (0.00x)</span>
+          </div>
+          <div class="mini-stat-box">
+            <span class="mini-stat-label">实盘多头 / 空头</span>
+            <div id="exp-long-short" class="mini-stat-val mono">$0 / $0</div>
+            <span id="exp-active-syms" class="mini-stat-sub mono">活跃币种 0</span>
+          </div>
+          <div class="mini-stat-box">
+            <span class="mini-stat-label">净美元敞口</span>
+            <div id="exp-net-dollar" class="mini-stat-val mono">$0</div>
+            <span id="exp-net-dollar-pct" class="mini-stat-sub mono">占权益 0.0%</span>
+          </div>
+          <div class="mini-stat-box">
+            <span class="mini-stat-label">净 Beta 敞口</span>
+            <div id="exp-net-beta" class="mini-stat-val mono">0.000β</div>
+            <span id="exp-net-beta-usd" class="mini-stat-sub mono">等效 $0</span>
+          </div>
+        </div>
+        <div class="exposure-footer">
+          <span id="exp-netted-meta" class="meta-text">对冲轧差币种：无</span>
+          <span id="exp-veto-meta" class="meta-text">硬风控闸门：0 次拦截</span>
+        </div>
+      </div>
+
+      <div class="card drift-card">
+        <div class="card-header">
+          <div>
+            <h2>实盘执行与回撤漂移监控</h2>
+            <span id="drift-checked-meta" class="meta-text">14日窗口 · 滑点 / Maker占比 / 回测回撤包络</span>
+          </div>
+          <div class="btn-group">
+            <span id="drift-status-badge" class="tag up">✅ 正常 (OK)</span>
+            <button type="button" id="btn-refresh-drift" class="btn btn-outline btn-sm view-only">立即检测</button>
+          </div>
+        </div>
+        <div class="mini-stat-grid mini-stat-grid-3">
+          <div class="mini-stat-box">
+            <span class="mini-stat-label">14日均值滑点</span>
+            <div id="drift-slip" class="mini-stat-val mono">0.0 bps</div>
+            <span id="drift-trades" class="mini-stat-sub mono">样本 0 笔 · 线 12/20</span>
+          </div>
+          <div class="mini-stat-box">
+            <span class="mini-stat-label">Maker 成交占比</span>
+            <div id="drift-maker" class="mini-stat-val mono">0.0%</div>
+            <span class="mini-stat-sub mono">预警 &lt;60% · 告警 &lt;40%</span>
+          </div>
+          <div class="mini-stat-box">
+            <span class="mini-stat-label">高摩擦币种</span>
+            <div id="drift-friction" class="mini-stat-val mono">0 个</div>
+            <span id="drift-friction-syms" class="mini-stat-sub mono">无异常摩擦币</span>
+          </div>
+        </div>
+        <div id="drift-dd-list" class="drift-dd-strip"></div>
+        <div id="drift-alerts-list" class="drift-alert-list"></div>
       </div>
     </section>
 
@@ -556,6 +656,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=35"></script>
+  <script src="/static/app.js?v=36"></script>
 </body>
 </html>

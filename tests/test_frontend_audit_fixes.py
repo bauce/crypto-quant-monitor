@@ -54,9 +54,9 @@ def test_asset_cache_busters_and_sw_version_aligned() -> None:
     html = INDEX_HTML.read_text(encoding="utf-8")
     sw = SW_JS.read_text(encoding="utf-8")
 
-    assert "/static/styles.css?v=14" in html
-    assert "/static/app.js?v=35" in html
-    assert 'CACHE_NAME = "quant-monitor-shell-v8"' in sw
+    assert "/static/styles.css?v=15" in html
+    assert "/static/app.js?v=36" in html
+    assert 'CACHE_NAME = "quant-monitor-shell-v9"' in sw
     assert 'cache: "reload"' in sw
     assert 'id="btn-flat-rest"' in html
     assert 'data-tab="strategies"' in html

@@ -1349,3 +1349,262 @@ input[type="checkbox"][switch]:focus-visible {
 .no-native-switch input[type="checkbox"][switch]:checked::after {
   transform: translateX(16px);
 }
+
+/* --- Portfolio Exposure & Drift Monitor Summary Cards -------------------- */
+.mini-stat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+  gap: 10px;
+}
+.mini-stat-grid-3 {
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+}
+.mini-stat-box {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-inline-size: 0;
+}
+.mini-stat-label {
+  font-size: 11px;
+  color: var(--muted);
+}
+.mini-stat-val {
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mini-stat-sub {
+  font-size: 11px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.exposure-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  margin-block-start: 10px;
+  padding-block-start: 10px;
+  border-top: 1px solid var(--border);
+}
+.tag-shadow {
+  background: rgba(168, 85, 247, 0.16);
+  color: #c084fc;
+  border: 1px solid rgba(168, 85, 247, 0.38);
+}
+.tag-warn {
+  background: rgba(245, 158, 11, 0.16);
+  color: #fbbf24;
+  border: 1px solid rgba(245, 158, 11, 0.4);
+}
+.tag-alert {
+  background: rgba(244, 63, 94, 0.16);
+  color: #fda4af;
+  border: 1px solid rgba(244, 63, 94, 0.42);
+}
+.drift-dd-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-block-start: 10px;
+}
+.drift-dd-pill {
+  font-size: 11px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--muted);
+}
+.drift-dd-pill.warn {
+  color: #fbbf24;
+  border-color: rgba(245, 158, 11, 0.45);
+}
+.drift-dd-pill.alert {
+  color: #fda4af;
+  border-color: rgba(244, 63, 94, 0.5);
+}
+.drift-alert-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-block-start: 8px;
+}
+.drift-alert-item {
+  font-size: 12px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(245, 158, 11, 0.32);
+  color: #fde68a;
+}
+.drift-alert-item.alert {
+  background: rgba(244, 63, 94, 0.12);
+  border-color: rgba(244, 63, 94, 0.38);
+  color: #fecdd3;
+}
+
+/* --- Strategy Parameter Configuration Panel ------------------------------ */
+.params-group-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-block-end: 12px;
+}
+.params-group-pill {
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+.params-group-pill:hover {
+  color: var(--text);
+  border-color: rgba(59, 130, 246, 0.45);
+}
+.params-group-pill.active {
+  background: rgba(59, 130, 246, 0.18);
+  border-color: var(--accent);
+  color: #93c5fd;
+  font-weight: 600;
+}
+.params-fieldset {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 14px 16px;
+  margin: 0;
+  background: rgba(15, 23, 42, 0.45);
+}
+.params-fieldset legend {
+  padding: 0 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+.params-group-desc {
+  margin-block: 0 12px;
+}
+.params-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+  gap: 14px 16px;
+}
+.param-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-inline-size: 0;
+}
+.param-field > label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+.param-hint {
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.4;
+}
+.param-input {
+  font: inherit;
+  font-size: max(0.95rem, 1em);
+  min-height: 38px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+}
+@media (pointer: coarse) {
+  .param-input {
+    font-size: max(1rem, 1em);
+    min-height: 48px;
+  }
+}
+.param-input:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 2px;
+}
+:is(.param-input:user-invalid, .param-input.user-invalid-fallback) {
+  border-color: var(--down);
+  background: rgba(244, 63, 94, 0.1);
+}
+.param-error-msg {
+  display: none;
+  font-size: 11px;
+  color: #fda4af;
+  margin-block-start: 2px;
+}
+:is(.param-input:user-invalid, .param-input.user-invalid-fallback) + .param-error-msg {
+  display: block;
+}
+.param-radio-fieldset {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.param-radio-fieldset legend {
+  padding: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  margin-block-end: 2px;
+}
+.param-radio-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.param-radio-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 12px;
+  color: var(--text);
+  cursor: pointer;
+}
+.param-radio-option input[type="radio"] {
+  accent-color: var(--accent);
+  margin: 0;
+}
+.params-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-block-start: 14px;
+}
+.visually-hidden:where(:not(:focus-within, :active)) {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
+}

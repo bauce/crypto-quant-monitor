@@ -508,6 +508,9 @@ function renderSnapshot(data) {
   leaderEl.className = `kpi-value mono ${String(pnl.market_leader || "").includes("-") ? "down" : "up"}`;
   document.getElementById("kpi-fees").textContent = `累计手续费 $${fmtUsd(pnl.total_fees)}`;
 
+  // Portfolio Exposure & Execution Drift Summary Cards
+  renderExposureAndDrift(data.portfolio_exposure || {}, data.drift_status || {});
+
   // Equity chart
   const nowMs = Date.now();
   if (equityRange === "live") {
@@ -849,6 +852,11 @@ function renderStrategyCards() {
       const shadowBadge = isShadow
         ? `<span class="tag" style="background:rgba(168,85,247,0.18);color:#c084fc;border:1px solid rgba(168,85,247,0.4);">👻 影子</span>`
         : "";
+      const hasParamsConfig =
+        s.id === "cs-neutral-50" || s.id === "macro-trend-majors" || s.id === "futures-pro-v4";
+      const paramsBtnHtml = hasParamsConfig
+        ? `<button type="button" class="btn btn-ghost btn-sm" data-op data-action="open-params" data-strategy-id="${safeId}" title="打开该策略的核心参数配置面板" ${opDisabledAttr}>⚙️ 参数</button>`
+        : "";
       const tierBadge =
         s.tier === "aggressive"
           ? `<span class="tag-aggressive">🔥 激进追击</span>`
@@ -868,6 +876,7 @@ function renderStrategyCards() {
             <button type="button" class="btn btn-outline btn-sm" data-op data-action="toggle-strategy" data-strategy-id="${safeId}" ${opDisabledAttr}>
               ${running ? "暂停平仓" : "启动追击"}
             </button>
+            ${paramsBtnHtml}
             <button
               type="button"
               class="btn btn-ghost btn-sm"
@@ -1449,6 +1458,335 @@ window.closeTooltip = closeTooltip;
 window.setMobileView = setMobileView;
 window.setStrategyFilter = setStrategyFilter;
 
+function renderExposureAndDrift(exp, drift) {
+  const grossEl = document.getElementById("exp-gross");
+  if (!grossEl) return;
+
+  const fmtSignedUsd = (v) => {
+    const n = Number(v || 0);
+    return `${n >= 0 ? "+" : "-"}$${fmtUsd(Math.abs(n))}`;
+  };
+
+  // --- Portfolio Exposure ---
+  const grossUsd = Number(exp.gross_notional_usd || 0);
+  const netExGross = Number(exp.net_exchange_gross_usd || 0);
+  const grossLev = Number(exp.gross_leverage || 0);
+  const netExLev = Number(exp.net_exchange_leverage || 0);
+  const longUsd = Number(exp.long_notional_usd || 0);
+  const shortUsd = Number(exp.short_notional_usd || 0);
+  const netDollar = Number(exp.net_dollar_usd || 0);
+  const netDollarPct = Number(exp.net_dollar_pct || 0);
+  const netBeta = Number(exp.net_beta || 0);
+  const netBetaUsd = Number(exp.net_beta_usd || 0);
+  const activeSyms = Number(exp.active_symbols_count || 0);
+  const nettedSyms = Array.isArray(exp.netted_symbols) ? exp.netted_symbols : [];
+  const shadowStrats = Array.isArray(exp.shadow_strategies) ? exp.shadow_strategies : [];
+  const shadowGross = Number(exp.shadow_gross_usd || 0);
+  const vetoCount = Number(exp.veto_count || 0);
+  const vetoLimits = exp.veto_limits || {};
+  const maxGrossLim = Number(vetoLimits.max_gross_leverage || 2.5);
+
+  const levBadge = document.getElementById("exp-lev-badge");
+  if (levBadge) {
+    levBadge.textContent = `毛杠杆 ${grossLev.toFixed(2)}x / ${maxGrossLim.toFixed(1)}x`;
+    levBadge.className = `tag ${
+      grossLev >= maxGrossLim * 0.85 ? "tag-alert" : grossLev >= maxGrossLim * 0.65 ? "tag-warn" : ""
+    }`.trim();
+  }
+  const shadowBadge = document.getElementById("exp-shadow-badge");
+  if (shadowBadge) {
+    if (shadowStrats.length > 0) {
+      shadowBadge.textContent = `👻 影子 ${shadowStrats.length} · $${fmtUsd(shadowGross)}`;
+      shadowBadge.classList.remove("hidden");
+    } else {
+      shadowBadge.classList.add("hidden");
+    }
+  }
+
+  grossEl.textContent = `$${fmtUsd(grossUsd)}`;
+  const netGrossEl = document.getElementById("exp-net-gross");
+  if (netGrossEl) netGrossEl.textContent = `轧差 $${fmtUsd(netExGross)} (${netExLev.toFixed(2)}x)`;
+
+  const lsEl = document.getElementById("exp-long-short");
+  if (lsEl) lsEl.textContent = `多 $${fmtUsd(longUsd)} / 空 $${fmtUsd(shortUsd)}`;
+  const activeSymsEl = document.getElementById("exp-active-syms");
+  if (activeSymsEl) activeSymsEl.textContent = `实盘活跃标的 ${activeSyms} 个`;
+
+  const netDollarEl = document.getElementById("exp-net-dollar");
+  if (netDollarEl) {
+    netDollarEl.textContent = fmtSignedUsd(netDollar);
+    netDollarEl.className = `mini-stat-val mono ${netDollar > 0.01 ? "up" : netDollar < -0.01 ? "down" : ""}`;
+  }
+  const netDollarPctEl = document.getElementById("exp-net-dollar-pct");
+  if (netDollarPctEl) netDollarPctEl.textContent = `占权益 ${fmtSigned(netDollarPct, "%")}`;
+
+  const netBetaEl = document.getElementById("exp-net-beta");
+  if (netBetaEl) netBetaEl.textContent = `${netBeta >= 0 ? "+" : ""}${netBeta.toFixed(3)}β`;
+  const netBetaUsdEl = document.getElementById("exp-net-beta-usd");
+  if (netBetaUsdEl) netBetaUsdEl.textContent = `等效 ${fmtSignedUsd(netBetaUsd)}`;
+
+  const nettedMeta = document.getElementById("exp-netted-meta");
+  if (nettedMeta) {
+    nettedMeta.textContent =
+      nettedSyms.length > 0
+        ? `跨策略对冲轧差：${nettedSyms.slice(0, 5).join(", ")}${nettedSyms.length > 5 ? ` +${nettedSyms.length - 5}` : ""}`
+        : "跨策略对冲轧差：无同币反向腿";
+  }
+  const vetoMeta = document.getElementById("exp-veto-meta");
+  if (vetoMeta) {
+    if (vetoCount > 0) {
+      const reason = exp.last_veto_reason ? ` · ${exp.last_veto_reason}` : "";
+      vetoMeta.textContent = `⚠️ 硬风控拦截 ${vetoCount} 次${reason}`;
+      vetoMeta.style.color = "#fda4af";
+    } else {
+      vetoMeta.textContent = "🛡️ 硬风控闸门：0 次拦截";
+      vetoMeta.style.color = "";
+    }
+  }
+
+  // --- Drift Monitor ---
+  const status = String(drift.status || "OK").toUpperCase();
+  const statusBadge = document.getElementById("drift-status-badge");
+  if (statusBadge) {
+    if (status === "ALERT") {
+      statusBadge.textContent = "🚨 告警 (ALERT)";
+      statusBadge.className = "tag tag-alert";
+    } else if (status === "WARN") {
+      statusBadge.textContent = "⚠️ 预警 (WARN)";
+      statusBadge.className = "tag tag-warn";
+    } else {
+      statusBadge.textContent = "✅ 正常 (OK)";
+      statusBadge.className = "tag up";
+    }
+  }
+  const checkedMeta = document.getElementById("drift-checked-meta");
+  if (checkedMeta) {
+    const days = Number(drift.days || 14);
+    const ts = drift.checked_at ? ` · 检测于 ${drift.checked_at}` : "";
+    checkedMeta.textContent = `${days}日窗口 · 滑点 / Maker占比 / 回测回撤包络${ts}`;
+  }
+
+  const trades = Number(drift.trades || 0);
+  const avgSlip = Number(drift.avg_slip_bps || 0);
+  const makerPct = Number(drift.maker_trade_ratio_pct || 0);
+  const hfCount = Number(drift.high_friction_count || 0);
+  const hfSyms = Array.isArray(drift.high_friction_symbols) ? drift.high_friction_symbols : [];
+
+  const slipEl = document.getElementById("drift-slip");
+  if (slipEl) {
+    slipEl.textContent = `${avgSlip.toFixed(1)} bps`;
+    slipEl.className = `mini-stat-val mono ${trades >= 10 && avgSlip > 20 ? "down" : trades >= 10 && avgSlip > 12 ? "warn" : ""}`;
+  }
+  const tradesEl = document.getElementById("drift-trades");
+  if (tradesEl) tradesEl.textContent = `样本 ${trades} 笔 · 线 12/20`;
+
+  const makerEl = document.getElementById("drift-maker");
+  if (makerEl) {
+    makerEl.textContent = `${makerPct.toFixed(1)}%`;
+    makerEl.className = `mini-stat-val mono ${trades >= 10 && makerPct < 40 ? "down" : trades >= 10 && makerPct < 60 ? "warn" : ""}`;
+  }
+
+  const fricEl = document.getElementById("drift-friction");
+  if (fricEl) fricEl.textContent = `${hfCount} 个`;
+  const fricSymsEl = document.getElementById("drift-friction-syms");
+  if (fricSymsEl) {
+    fricSymsEl.textContent =
+      hfSyms.length > 0
+        ? hfSyms.slice(0, 4).join(", ") + (hfSyms.length > 4 ? ` +${hfSyms.length - 4}` : "")
+        : "无高摩擦异常币";
+  }
+
+  const ddListEl = document.getElementById("drift-dd-list");
+  if (ddListEl) {
+    const dds = Array.isArray(drift.strategy_drawdowns) ? drift.strategy_drawdowns : [];
+    if (dds.length === 0) {
+      ddListEl.innerHTML = `<span class="meta-text">暂无运行中实盘策略回撤样本</span>`;
+    } else {
+      ddListEl.innerHTML = dds
+        .map((d) => {
+          const st = String(d.status || "OK").toLowerCase();
+          const cls = st === "alert" ? "alert" : st === "warn" ? "warn" : "";
+          const icon = st === "alert" ? "🚨" : st === "warn" ? "⚠️" : "✓";
+          return `<span class="drift-dd-pill mono ${cls}">${icon} ${escHtml(d.strategy_id)}: -${Number(d.drawdown_pct || 0).toFixed(1)}% / ${Number(d.alert_pct || 0).toFixed(0)}%</span>`;
+        })
+        .join("");
+    }
+  }
+
+  const alertsEl = document.getElementById("drift-alerts-list");
+  if (alertsEl) {
+    const alerts = Array.isArray(drift.alerts) ? drift.alerts : [];
+    if (alerts.length === 0) {
+      alertsEl.innerHTML = "";
+    } else {
+      alertsEl.innerHTML = alerts
+        .map((a) => {
+          const isAlert = String(a.severity || "").toUpperCase() === "ALERT";
+          const prefix = isAlert ? "🚨 告警" : "⚠️ 预警";
+          return `<div class="drift-alert-item ${isAlert ? "alert" : ""}"><strong>${prefix}：</strong>${escHtml(a.detail || a.code || "")}</div>`;
+        })
+        .join("");
+    }
+  }
+}
+
+async function refreshDriftMonitor() {
+  try {
+    const res = await fetch("/api/analytics/drift?days=14");
+    if (!res.ok) return;
+    const drift = await res.json();
+    const expRes = await fetch("/api/analytics/portfolio-exposure");
+    const exp = expRes.ok ? await expRes.json() : {};
+    renderExposureAndDrift(exp, drift);
+  } catch {
+    // Ignore transient poll errors
+  }
+}
+
+let latestParamGroups = [];
+let activeParamGroupId = "cs-neutral-50";
+const _supportsUserInvalid = typeof CSS !== "undefined" && CSS.supports && CSS.supports("selector(:user-invalid)");
+
+function _linkParamError(el, shown) {
+  const errId = el.dataset?.error;
+  if (!errId) return;
+  const ids = (el.getAttribute("aria-describedby") || "")
+    .split(/\s+/)
+    .filter((id) => id && id !== errId);
+  if (shown) ids.push(errId);
+  if (ids.length) el.setAttribute("aria-describedby", ids.join(" "));
+  else el.removeAttribute("aria-describedby");
+}
+
+function _syncParamFieldValidity(el, forceCheck = false) {
+  if (!el || !el.matches || !el.matches(".param-input")) return true;
+  const valid = el.validity.valid;
+  const isInvalid = forceCheck ? !valid : _supportsUserInvalid ? el.matches(":user-invalid") : !valid;
+  if (!_supportsUserInvalid || forceCheck) {
+    el.classList.toggle("user-invalid-fallback", isInvalid);
+  } else if (valid) {
+    el.classList.remove("user-invalid-fallback");
+  }
+  el.setAttribute("aria-invalid", isInvalid ? "true" : "false");
+  _linkParamError(el, isInvalid);
+  return valid;
+}
+
+function renderStrategyParamsForm(groupId) {
+  const group = latestParamGroups.find((g) => g.id === groupId) || latestParamGroups[0];
+  if (!group) return;
+  activeParamGroupId = group.id;
+
+  const pillsEl = document.getElementById("params-group-pills");
+  if (pillsEl) {
+    pillsEl.innerHTML = latestParamGroups
+      .map((g) => {
+        const active = g.id === activeParamGroupId;
+        const dot = g.customized ? " •" : "";
+        return `<button type="button" role="tab" aria-selected="${active ? "true" : "false"}" class="params-group-pill ${active ? "active" : ""}" data-param-group="${escHtml(g.id)}">${escHtml(g.title)}${dot}</button>`;
+      })
+      .join("");
+  }
+
+  const legendEl = document.getElementById("params-fieldset-legend");
+  if (legendEl) legendEl.textContent = group.title;
+  const descEl = document.getElementById("params-group-desc");
+  if (descEl) descEl.textContent = group.description || "";
+  const badgeEl = document.getElementById("params-custom-badge");
+  if (badgeEl) {
+    badgeEl.textContent = group.customized ? "已自定义覆写" : "默认基线";
+    badgeEl.className = `tag ${group.customized ? "tag-warn" : ""}`.trim();
+  }
+
+  const gridEl = document.getElementById("params-fields-grid");
+  if (!gridEl) return;
+  const opDisabledAttr = _isLocked() ? "disabled" : "";
+  const fields = Array.isArray(group.fields) ? group.fields : [];
+  gridEl.innerHTML = fields
+    .map((f) => {
+      const fid = `param-${escHtml(group.id)}-${escHtml(f.key)}`;
+      const hintId = `${fid}-hint`;
+      const errId = `${fid}-error`;
+      const safeName = escHtml(f.key);
+      if (f.kind === "enum") {
+        const opts = Array.isArray(f.options) ? f.options : [];
+        const radios = opts
+          .map((o, idx) => {
+            const rid = `${fid}-opt-${idx}`;
+            const checked = String(f.value) === String(o.value) ? "checked" : "";
+            return `<label class="param-radio-option" for="${rid}"><input type="radio" id="${rid}" name="${safeName}" value="${escHtml(o.value)}" ${checked} ${opDisabledAttr} /><span>${escHtml(o.label)}</span></label>`;
+          })
+          .join("");
+        return `
+        <div class="param-field">
+          <fieldset class="param-radio-fieldset" aria-describedby="${hintId}">
+            <legend>${escHtml(f.label)}</legend>
+            <span id="${hintId}" class="param-hint">${escHtml(f.hint || "")}（默认: ${escHtml(f.default)}）</span>
+            <div class="param-radio-group">${radios}</div>
+          </fieldset>
+        </div>`;
+      }
+      const minAttr = f.min !== undefined ? `min="${escHtml(f.min)}"` : "";
+      const maxAttr = f.max !== undefined ? `max="${escHtml(f.max)}"` : "";
+      const stepAttr = f.step !== undefined ? `step="${escHtml(f.step)}"` : "";
+      const inputMode = f.kind === "int" ? "numeric" : "decimal";
+      const rangeMsg = `请输入 ${f.min} 到 ${f.max} 之间的有效${f.kind === "int" ? "整数" : "数值"}。`;
+      return `
+      <div class="param-field">
+        <label for="${fid}">${escHtml(f.label)}</label>
+        <span id="${hintId}" class="param-hint">${escHtml(f.hint || "")}（默认: ${escHtml(f.default)}）</span>
+        <input
+          type="number"
+          id="${fid}"
+          name="${safeName}"
+          class="param-input mono"
+          value="${escHtml(f.value)}"
+          inputmode="${inputMode}"
+          ${minAttr}
+          ${maxAttr}
+          ${stepAttr}
+          required
+          aria-invalid="false"
+          aria-describedby="${hintId}"
+          data-error="${errId}"
+          data-kind="${escHtml(f.kind)}"
+          ${opDisabledAttr}
+        />
+        <div id="${errId}" class="param-error-msg">
+          <span role="img" aria-label="Error">❌</span> ${escHtml(rangeMsg)}
+        </div>
+      </div>`;
+    })
+    .join("");
+}
+
+async function loadStrategyParams(preferredGroupId) {
+  const feedbackEl = document.getElementById("params-feedback");
+  if (feedbackEl) feedbackEl.textContent = "";
+  try {
+    const res = await fetch("/api/strategies/params");
+    if (!res.ok) return;
+    const data = await res.json();
+    latestParamGroups = Array.isArray(data.groups) ? data.groups : [];
+    const targetId =
+      preferredGroupId && latestParamGroups.some((g) => g.id === preferredGroupId)
+        ? preferredGroupId
+        : activeParamGroupId;
+    renderStrategyParamsForm(targetId);
+  } catch {
+    if (feedbackEl) feedbackEl.textContent = "加载参数配置失败";
+  }
+}
+
+function openStrategyParams(strategyId) {
+  _showSettingsPanel();
+  switchSettingsTab("params");
+  loadStrategyParams(strategyId);
+}
+
+window.openStrategyParams = openStrategyParams;
+window.refreshDriftMonitor = refreshDriftMonitor;
+
 function switchSettingsTab(tab) {
   document.querySelectorAll(".settings-tab").forEach((t) => {
     t.classList.toggle("active", t.dataset.tab === tab);
@@ -1459,13 +1797,14 @@ function switchSettingsTab(tab) {
   if (tab === "risk") loadRiskStatus();
   if (tab === "db") loadDatabaseSettings();
   if (tab === "strategies") renderStrategyManager();
+  if (tab === "params") loadStrategyParams();
 }
 
 const _OP_BUTTON_IDS = [
   "btn-start-all", "btn-start-agg", "btn-stop-all", "btn-flat-rest", "btn-reset-all",
   "btn-connect", "btn-disconnect", "btn-reconcile", "btn-testnet-order",
   "btn-save-risk", "btn-reset-risk", "btn-sync-risk-baseline", "btn-test-webhook", "btn-restart-server",
-  "btn-save-db",
+  "btn-save-db", "btn-save-params", "btn-reset-params",
 ];
 
 function _showSettingsPanel() {
@@ -2246,6 +2585,11 @@ if (stratListEl) {
       toggleStrategy(toggleBtn.dataset.strategyId || "");
       return;
     }
+    const paramsBtn = e.target.closest("[data-action='open-params']");
+    if (paramsBtn && !paramsBtn.disabled) {
+      openStrategyParams(paramsBtn.dataset.strategyId || "");
+      return;
+    }
     const shadowBtn = e.target.closest("[data-action='toggle-shadow']");
     if (shadowBtn && !shadowBtn.disabled) {
       toggleStrategyShadow(shadowBtn.dataset.strategyId || "");
@@ -2315,6 +2659,125 @@ if (settingsTabsEl) {
   settingsTabsEl.addEventListener("click", (e) => {
     const tabBtn = e.target.closest(".settings-tab[data-tab]");
     if (tabBtn) switchSettingsTab(tabBtn.dataset.tab);
+  });
+}
+
+const refreshDriftBtn = document.getElementById("btn-refresh-drift");
+if (refreshDriftBtn) {
+  refreshDriftBtn.addEventListener("click", () => {
+    refreshDriftMonitor();
+  });
+}
+
+const paramsGroupPillsEl = document.getElementById("params-group-pills");
+if (paramsGroupPillsEl) {
+  paramsGroupPillsEl.addEventListener("click", (e) => {
+    const pill = e.target.closest("[data-param-group]");
+    if (pill) {
+      const fb = document.getElementById("params-feedback");
+      if (fb) fb.textContent = "";
+      renderStrategyParamsForm(pill.dataset.paramGroup || "");
+    }
+  });
+}
+
+const paramsFormEl = document.getElementById("strategy-params-form");
+if (paramsFormEl) {
+  paramsFormEl.addEventListener(
+    "blur",
+    (e) => {
+      if (e.target && e.target.matches && e.target.matches(".param-input")) {
+        _syncParamFieldValidity(e.target, true);
+      }
+    },
+    true
+  );
+  paramsFormEl.addEventListener("input", (e) => {
+    if (e.target && e.target.matches && e.target.matches(".param-input")) {
+      if (e.target.validity.valid) {
+        _syncParamFieldValidity(e.target, false);
+      }
+    }
+  });
+  paramsFormEl.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const feedbackEl = document.getElementById("params-feedback");
+    const saveBtn = document.getElementById("btn-save-params");
+    const inputs = [...paramsFormEl.querySelectorAll(".param-input")];
+    let firstInvalid = null;
+    for (const inp of inputs) {
+      const ok = _syncParamFieldValidity(inp, true);
+      if (!ok && !firstInvalid) firstInvalid = inp;
+    }
+    if (firstInvalid) {
+      firstInvalid.focus();
+      if (feedbackEl) feedbackEl.textContent = "请修正标红的越界参数后再保存。";
+      return;
+    }
+
+    const group = latestParamGroups.find((g) => g.id === activeParamGroupId);
+    if (!group) return;
+    const payload = {};
+    const fd = new FormData(paramsFormEl);
+    for (const f of group.fields || []) {
+      const raw = fd.get(f.key);
+      if (raw === null) continue;
+      if (f.kind === "int") payload[f.key] = parseInt(String(raw), 10);
+      else if (f.kind === "float") payload[f.key] = parseFloat(String(raw));
+      else payload[f.key] = String(raw);
+    }
+
+    if (saveBtn) saveBtn.disabled = true;
+    if (feedbackEl) feedbackEl.textContent = "正在校验并保存…";
+    try {
+      const res = await fetch(`/api/strategies/${encodeURIComponent(activeParamGroupId)}/params`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ params: payload }),
+      });
+      if (!res.ok) {
+        const msg = await _readErrorDetail(res);
+        if (feedbackEl) feedbackEl.textContent = `保存失败：${msg}`;
+        return;
+      }
+      const updated = await res.json();
+      latestParamGroups = latestParamGroups.map((g) => (g.id === updated.id ? updated : g));
+      renderStrategyParamsForm(updated.id);
+      if (feedbackEl) feedbackEl.textContent = "✅ 参数已保存并生效。";
+      await fetchSnapshot();
+    } catch {
+      if (feedbackEl) feedbackEl.textContent = "保存请求异常，请重试。";
+    } finally {
+      if (saveBtn) saveBtn.disabled = _isLocked();
+    }
+  });
+}
+
+const resetParamsBtn = document.getElementById("btn-reset-params");
+if (resetParamsBtn) {
+  resetParamsBtn.addEventListener("click", async () => {
+    const feedbackEl = document.getElementById("params-feedback");
+    resetParamsBtn.disabled = true;
+    if (feedbackEl) feedbackEl.textContent = "正在恢复默认基线…";
+    try {
+      const res = await fetch(
+        `/api/strategies/${encodeURIComponent(activeParamGroupId)}/params/reset`,
+        { method: "POST" }
+      );
+      if (!res.ok) {
+        if (feedbackEl) feedbackEl.textContent = `恢复失败：${await _readErrorDetail(res)}`;
+        return;
+      }
+      const updated = await res.json();
+      latestParamGroups = latestParamGroups.map((g) => (g.id === updated.id ? updated : g));
+      renderStrategyParamsForm(updated.id);
+      if (feedbackEl) feedbackEl.textContent = "↩️ 已恢复默认基线参数。";
+      await fetchSnapshot();
+    } catch {
+      if (feedbackEl) feedbackEl.textContent = "恢复请求异常，请重试。";
+    } finally {
+      resetParamsBtn.disabled = _isLocked();
+    }
   });
 }
 

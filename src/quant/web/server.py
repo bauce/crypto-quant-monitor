@@ -32,6 +32,7 @@ from quant.web.state import (
     OrphanCleanupRequest,
     StrategyEnabledRequest,
     StrategyItem,
+    StrategyParamsUpdateRequest,
 )
 from quant.web.storage import HistoryRange, StrategyAttribution
 
@@ -261,6 +262,29 @@ def create_app(state: DashboardState | None = None) -> FastAPI:
     @app.post("/api/disconnect", response_model=ConnectionStatus)
     def disconnect_api() -> ConnectionStatus:
         return dashboard_state.disconnect()
+
+    @app.get("/api/strategies/params")
+    def get_strategy_params() -> dict[str, object]:
+        return dashboard_state.get_strategy_params()
+
+    @app.post("/api/strategies/{strategy_id}/params")
+    def update_strategy_params(
+        strategy_id: str, req: StrategyParamsUpdateRequest
+    ) -> dict[str, object]:
+        try:
+            updated = dashboard_state.update_strategy_params(strategy_id, req.params)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if updated is None:
+            raise HTTPException(status_code=404, detail=f"Strategy group '{strategy_id}' not found")
+        return updated
+
+    @app.post("/api/strategies/{strategy_id}/params/reset")
+    def reset_strategy_params(strategy_id: str) -> dict[str, object]:
+        updated = dashboard_state.reset_strategy_params(strategy_id)
+        if updated is None:
+            raise HTTPException(status_code=404, detail=f"Strategy group '{strategy_id}' not found")
+        return updated
 
     @app.post("/api/strategies/all/start", response_model=list[StrategyItem])
     def start_all_strategies() -> list[StrategyItem]:

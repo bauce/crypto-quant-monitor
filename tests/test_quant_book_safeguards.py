@@ -338,3 +338,126 @@ def test_drift_monitor_and_api_endpoints() -> None:
     assert "SLIPPAGE_HIGH" in codes
     assert "MAKER_RATIO_LOW" in codes
     assert "STRATEGY_DD:cs-neutral-50" in codes
+
+
+# ---------------------------------------------------------------------------
+# Strategy Parameter Configuration API + Persistence + Dashboard Card Smoke
+# ---------------------------------------------------------------------------
+
+
+def test_strategy_params_api_validation_persistence_and_reset(tmp_path) -> None:
+    db_url = f"sqlite:///{tmp_path / 'params.db'}"
+    state = DashboardState(
+        seed=9,
+        enable_public_market_fetch=False,
+        database_url=db_url,
+        auto_load_saved=True,
+        enable_background_worker=False,
+    )
+    client = TestClient(create_app(state))
+
+    # Dashboard HTML exposes exposure/drift card & strategy params tab
+    html = client.get("/").text
+    assert 'id="exposure-drift-section"' in html
+    assert 'id="drift-status-badge"' in html
+    assert 'id="settings-tab-params"' in html
+    assert 'id="strategy-params-form"' in html
+    assert 'data-tab="params"' in html
+
+    # GET returns all 4 parameter groups at clean baseline
+    r_get = client.get("/api/strategies/params")
+    assert r_get.status_code == 200
+    groups = {g["id"]: g for g in r_get.json()["groups"]}
+    assert set(groups.keys()) == {
+        "cs-neutral-50",
+        "macro-trend-majors",
+        "futures-pro-v4",
+        "order-veto-gate",
+    }
+    assert groups["cs-neutral-50"]["customized"] is False
+
+    # Valid updates to CS50, MacroTrend, and Order Veto Gate
+    r_cs = client.post(
+        "/api/strategies/cs-neutral-50/params",
+        json={"params": {"factor_beta_mode": "ols", "rebal_every": 48, "gross_target": 1.2}},
+    )
+    assert r_cs.status_code == 200
+    assert r_cs.json()["customized"] is True
+    assert state._cs_neutral_cfg.factor_beta_mode == "ols"
+    assert state._cs_neutral_cfg.rebal_every == 48
+    assert state._cs_neutral_cfg.gross_target == 1.2
+
+    r_mt = client.post(
+        "/api/strategies/macro-trend-majors/params",
+        json={"params": {"short_scale": 0.0, "max_gross_leverage": 1.1}},
+    )
+    assert r_mt.status_code == 200
+    assert state._macro_trend_cfg.short_scale == 0.0
+    assert state._macro_trend_cfg.max_gross_leverage == 1.1
+
+    r_veto = client.post(
+        "/api/strategies/order-veto-gate/params",
+        json={"params": {"max_gross_leverage": 3.0, "max_orders_per_min": 45}},
+    )
+    assert r_veto.status_code == 200
+    exp = client.get("/api/analytics/portfolio-exposure").json()
+    assert exp["veto_limits"]["max_gross_leverage"] == 3.0
+    assert exp["veto_limits"]["max_orders_per_min"] == 45
+
+    # Invalid payloads rejected cleanly with 400 / 404
+    assert (
+        client.post(
+            "/api/strategies/cs-neutral-50/params",
+            json={"params": {"gross_target": 9.9}},
+        ).status_code
+        == 400
+    )
+    assert (
+        client.post(
+            "/api/strategies/cs-neutral-50/params",
+            json={"params": {"factor_beta_mode": "invalid"}},
+        ).status_code
+        == 400
+    )
+    assert (
+        client.post(
+            "/api/strategies/cs-neutral-50/params",
+            json={"params": {"rebal_every": 48.5}},
+        ).status_code
+        == 400
+    )
+    assert (
+        client.post(
+            "/api/strategies/cs-neutral-50/params",
+            json={"params": {"unknown_key": 1}},
+        ).status_code
+        == 400
+    )
+    assert (
+        client.post(
+            "/api/strategies/nonexistent-group/params",
+            json={"params": {}},
+        ).status_code
+        == 404
+    )
+
+    # Restart persistence: fresh DashboardState reloads saved overrides from SQLite
+    state2 = DashboardState(
+        seed=9,
+        enable_public_market_fetch=False,
+        database_url=db_url,
+        auto_load_saved=True,
+        enable_background_worker=False,
+    )
+    assert state2._cs_neutral_cfg.factor_beta_mode == "ols"
+    assert state2._cs_neutral_cfg.rebal_every == 48
+    assert state2._macro_trend_cfg.short_scale == 0.0
+    assert state2._engine._veto_max_gross_leverage == 3.0
+
+    # Reset restores baseline defaults and clears customized flag
+    client2 = TestClient(create_app(state2))
+    r_reset = client2.post("/api/strategies/cs-neutral-50/params/reset")
+    assert r_reset.status_code == 200
+    assert r_reset.json()["customized"] is False
+    assert state2._cs_neutral_cfg.factor_beta_mode == "kalman"
+    assert state2._cs_neutral_cfg.rebal_every == 72
