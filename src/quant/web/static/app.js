@@ -842,6 +842,13 @@ function renderStrategyCards() {
       const notifyTitle = s.notify_enabled
         ? "该策略成交会推送通知，点击关闭"
         : "该策略成交推送已关闭，点击开启";
+      const isShadow = !!s.shadow_only;
+      const shadowTitle = isShadow
+        ? "当前为影子模拟模式（实时跟盘但不发交易所真单、不参与对账），空仓时点击切回实盘"
+        : "当前为实盘下单模式，空仓时点击切为影子模式（用于新策略实盘前验证）";
+      const shadowBadge = isShadow
+        ? `<span class="tag" style="background:rgba(168,85,247,0.18);color:#c084fc;border:1px solid rgba(168,85,247,0.4);">👻 影子</span>`
+        : "";
       const tierBadge =
         s.tier === "aggressive"
           ? `<span class="tag-aggressive">🔥 激进追击</span>`
@@ -855,11 +862,21 @@ function renderStrategyCards() {
             <span class="status-pill ${running ? "status-running" : "status-paused"}">
               ${running ? "运行中" : "已暂停"}
             </span>
+            ${shadowBadge}
           </div>
           <div class="btn-group">
             <button type="button" class="btn btn-outline btn-sm" data-op data-action="toggle-strategy" data-strategy-id="${safeId}" ${opDisabledAttr}>
               ${running ? "暂停平仓" : "启动追击"}
             </button>
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm"
+              data-op
+              data-action="toggle-shadow"
+              data-strategy-id="${safeId}"
+              title="${escHtml(shadowTitle)}"
+              ${opDisabledAttr}
+            >${isShadow ? "👻 影子" : "⚡ 实盘"}</button>
             <button
               type="button"
               class="btn btn-ghost btn-sm"
@@ -1008,6 +1025,16 @@ async function toggleStrategyNotify(strategyId) {
   await fetchSnapshot();
 }
 
+async function toggleStrategyShadow(strategyId) {
+  const res = await fetch(`/api/strategies/${encodeURIComponent(strategyId)}/shadow`, {
+    method: "POST",
+  });
+  if (!res.ok) {
+    _showBannerError(`影子模式切换失败: ${await _readErrorDetail(res)}`);
+  }
+  await fetchSnapshot();
+}
+
 async function setStrategyEnabled(strategyId, enabled) {
   const res = await fetch(`/api/strategies/${encodeURIComponent(strategyId)}/enabled`, {
     method: "POST",
@@ -1065,6 +1092,7 @@ function renderStrategyManager() {
 }
 
 window.toggleStrategyNotify = toggleStrategyNotify;
+window.toggleStrategyShadow = toggleStrategyShadow;
 window.setStrategyEnabled = setStrategyEnabled;
 
 async function cancelOrder(orderId, symbol) {
@@ -2216,6 +2244,11 @@ if (stratListEl) {
     const toggleBtn = e.target.closest("[data-action='toggle-strategy']");
     if (toggleBtn && !toggleBtn.disabled) {
       toggleStrategy(toggleBtn.dataset.strategyId || "");
+      return;
+    }
+    const shadowBtn = e.target.closest("[data-action='toggle-shadow']");
+    if (shadowBtn && !shadowBtn.disabled) {
+      toggleStrategyShadow(shadowBtn.dataset.strategyId || "");
       return;
     }
     const notifyBtn = e.target.closest("[data-action='toggle-notify']");

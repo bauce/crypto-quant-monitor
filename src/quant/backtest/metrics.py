@@ -2,11 +2,28 @@
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pandas as pd
 from pydantic import BaseModel
+from scipy.stats import norm
 
 HOURS_PER_YEAR = 365 * 24
+_EULER_MASCHERONI = 0.5772156649015329
+
+
+class DeflatedSharpeResult(BaseModel):
+    """Bailey & López de Prado (2014) Deflated Sharpe Ratio (DSR) diagnostic."""
+
+    dsr_prob: float
+    observed_sharpe: float
+    expected_max_sharpe: float
+    skewness: float
+    kurtosis: float
+    n_obs: int
+    n_trials: int
+    passed_95: bool
 
 
 class PerformanceMetrics(BaseModel):
@@ -103,3 +120,86 @@ def format_metrics_table(results: dict[str, PerformanceMetrics]) -> str:
             f"{m.final_equity:>10.2f}"
         )
     return "\n".join(lines)
+
+
+def deflated_sharpe_ratio(
+    returns: pd.Series | np.ndarray,
+    *,
+    n_trials: int = 1,
+    periods_per_year: int = HOURS_PER_YEAR,
+    sr_trials_std: float | None = None,
+) -> DeflatedSharpeResult:
+    """Compute the Bailey & López de Prado (2014) Deflated Sharpe Ratio (DSR).
+
+    Corrects the observed Sharpe ratio for BOTH multiple-testing selection bias
+    (``n_trials`` strategy/parameter variants evaluated) AND non-normal return
+    moments (skewness and fat-tail kurtosis). When ``n_trials == 1`` this reduces
+    to the Probabilistic Sharpe Ratio (PSR) against benchmark SR = 0.
+    """
+    arr = np.asarray(returns, dtype=float)
+    arr = arr[np.isfinite(arr)]
+    n_obs = int(len(arr))
+    trials = max(1, int(n_trials))
+    if n_obs < 4:
+        return DeflatedSharpeResult(
+            dsr_prob=0.0,
+            observed_sharpe=0.0,
+            expected_max_sharpe=0.0,
+            skewness=0.0,
+            kurtosis=3.0,
+            n_obs=n_obs,
+            n_trials=trials,
+            passed_95=False,
+        )
+
+    mu = float(np.mean(arr))
+    sd = float(np.std(arr, ddof=1))
+    if sd <= 1e-12:
+        return DeflatedSharpeResult(
+            dsr_prob=0.0,
+            observed_sharpe=0.0,
+            expected_max_sharpe=0.0,
+            skewness=0.0,
+            kurtosis=3.0,
+            n_obs=n_obs,
+            n_trials=trials,
+            passed_95=False,
+        )
+
+    sr_hat = mu / sd  # per-period Sharpe
+    z = (arr - mu) / sd
+    skew = float(np.mean(z**3))
+    kurt = float(np.mean(z**4))  # raw kurtosis (Gaussian == 3.0)
+
+    if trials <= 1:
+        sr_bench = 0.0
+    else:
+        # Cross-trial std of per-period SR under null H0: SR=0 is 1/sqrt(T-1)
+        sigma_sr = (
+            float(sr_trials_std) / math.sqrt(float(periods_per_year))
+            if sr_trials_std is not None and sr_trials_std > 0.0
+            else 1.0 / math.sqrt(float(n_obs - 1))
+        )
+        p1 = min(1.0 - 1e-12, max(1e-12, 1.0 - 1.0 / float(trials)))
+        p2 = min(1.0 - 1e-12, max(1e-12, 1.0 - 1.0 / (float(trials) * math.e)))
+        sr_bench = sigma_sr * (
+            (1.0 - _EULER_MASCHERONI) * float(norm.ppf(p1))
+            + _EULER_MASCHERONI * float(norm.ppf(p2))
+        )
+
+    denom_sq = 1.0 - skew * sr_hat + ((kurt - 1.0) / 4.0) * (sr_hat * sr_hat)
+    denom = math.sqrt(max(denom_sq, 1e-9))
+    z_stat = (sr_hat - sr_bench) * math.sqrt(float(n_obs - 1)) / denom
+    dsr_prob = float(norm.cdf(z_stat))
+    ann = math.sqrt(float(periods_per_year))
+
+    return DeflatedSharpeResult(
+        dsr_prob=round(dsr_prob, 6),
+        observed_sharpe=round(sr_hat * ann, 4),
+        expected_max_sharpe=round(sr_bench * ann, 4),
+        skewness=round(skew, 4),
+        kurtosis=round(kurt, 4),
+        n_obs=n_obs,
+        n_trials=trials,
+        passed_95=dsr_prob >= 0.95,
+    )

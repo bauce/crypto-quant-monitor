@@ -66,6 +66,8 @@ class PositionReconciler:
         scale = max(0.0, float(order_scale))
         expected: dict[str, float] = {}
         for s in strategies:
+            if getattr(s, "shadow_only", False):
+                continue
             if s.pro_legs:
                 for sym, (signed_qty, _) in s.pro_legs.items():
                     if abs(signed_qty) > 1e-8:
@@ -87,6 +89,8 @@ class PositionReconciler:
         scale = max(0.0, float(order_scale))
         gross: dict[str, float] = {}
         for s in strategies:
+            if getattr(s, "shadow_only", False):
+                continue
             if s.pro_legs:
                 for sym, (signed_qty, _) in s.pro_legs.items():
                     if abs(signed_qty) > 1e-8:

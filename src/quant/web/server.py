@@ -246,6 +246,14 @@ def create_app(state: DashboardState | None = None) -> FastAPI:
             days=max(1, min(int(days), 365)), strategy_id=strategy_id
         )
 
+    @app.get("/api/analytics/portfolio-exposure")
+    def get_portfolio_exposure() -> dict[str, object]:
+        return dashboard_state.get_portfolio_exposure()
+
+    @app.get("/api/analytics/drift")
+    def get_drift_monitor(days: int = 14) -> dict[str, object]:
+        return dashboard_state.get_drift_monitor(days=max(1, min(int(days), 90)))
+
     @app.post("/api/connect", response_model=ConnectionStatus)
     def connect_api(req: ConnectRequest) -> ConnectionStatus:
         return dashboard_state.connect(req)
@@ -341,6 +349,16 @@ def create_app(state: DashboardState | None = None) -> FastAPI:
     @app.post("/api/strategies/{strategy_id}/notify", response_model=StrategyItem)
     def toggle_strategy_notify(strategy_id: str) -> StrategyItem:
         updated = dashboard_state.toggle_strategy_notify(strategy_id)
+        if updated is None:
+            raise HTTPException(status_code=404, detail=f"Strategy '{strategy_id}' not found")
+        return updated
+
+    @app.post("/api/strategies/{strategy_id}/shadow", response_model=StrategyItem)
+    def toggle_strategy_shadow(strategy_id: str) -> StrategyItem:
+        try:
+            updated = dashboard_state.toggle_strategy_shadow(strategy_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         if updated is None:
             raise HTTPException(status_code=404, detail=f"Strategy '{strategy_id}' not found")
         return updated

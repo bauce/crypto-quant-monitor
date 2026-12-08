@@ -429,6 +429,7 @@ class StrategyItem(BaseModel):
     last_updated: str
     notify_enabled: bool = True
     enabled: bool = True
+    shadow_only: bool = False
 
 
 class StrategyEnabledRequest(BaseModel):
@@ -530,6 +531,8 @@ class DashboardSnapshot(BaseModel):
     markets: list[MarketTicker]
     strategies: list[StrategyItem]
     logs: list[ExecutionLog]
+    portfolio_exposure: dict[str, object] = Field(default_factory=dict)
+    drift_status: dict[str, object] = Field(default_factory=dict)
 
 
 def _mask_key(key: str) -> str:
@@ -561,6 +564,7 @@ def _to_strategy_item(s: RuntimeStrategy) -> StrategyItem:
         last_updated=s.last_updated,
         notify_enabled=s.notify_enabled,
         enabled=s.enabled,
+        shadow_only=s.shadow_only,
     )
 
 
@@ -730,6 +734,9 @@ class DashboardState:
         self._last_reconcile_report: ReconcileReport | None = None
         self._reconcile_mismatch_streak: int = 0
         self._reconcile_alert_active: bool = False
+        self._last_drift_check_ts: float = 0.0
+        self._last_drift_alert_ts: float = 0.0
+        self._cached_drift_status: dict[str, object] = {}
         self._risk_guard = AccountRiskGuard()
         self._notifier = WebhookNotifier(proxy=self._proxy)
         self._user_ws: BinanceUserDataStream | None = None
@@ -1142,6 +1149,13 @@ class DashboardState:
         updated = self._engine.toggle_notify(strategy_id)
         if updated:
             self._save_runtime_state()
+            self._invalidate_snapshot_cache()
+        return _to_strategy_item(updated) if updated else None
+
+    def toggle_strategy_shadow(self, strategy_id: str) -> StrategyItem | None:
+        updated = self._engine.toggle_shadow(strategy_id)
+        if updated:
+            self._force_save_runtime_state()
             self._invalidate_snapshot_cache()
         return _to_strategy_item(updated) if updated else None
 
@@ -3684,6 +3698,198 @@ class DashboardState:
         diag["intraday_snapshots_count"] = self._db.count_intraday_funding_snapshots()
         return diag
 
+    def get_portfolio_exposure(self, account_equity: float | None = None) -> dict[str, object]:
+        """Compute account-wide live exposure (gross/net dollar, net beta, netting, vetoes)."""
+        with self._lock:
+            prices = dict(self._prices)
+            raw_betas = self._cs_neutral_meta.get("betas")
+            symbol_betas = dict(raw_betas) if isinstance(raw_betas, dict) else {}
+        eq = account_equity
+        if eq is None or eq <= 0.0:
+            eq = self.current_available_capital()
+        return self._engine.compute_portfolio_exposure(
+            prices,
+            symbol_betas=symbol_betas,
+            account_equity=eq if eq > 0.0 else None,
+        )
+
+    def get_drift_monitor(self, days: int = 14) -> dict[str, object]:
+        """Evaluate live execution & strategy drawdown drift against backtest envelopes."""
+        win_days = max(1, min(int(days), 90))
+        diag = self._db.get_execution_diagnostics(days=win_days)
+        summary = diag.get("summary") if isinstance(diag, dict) else {}
+        if not isinstance(summary, dict):
+            summary = {}
+
+        trades = int(summary.get("trades", 0) or 0)
+        avg_slip_bps = float(summary.get("avg_slip_bps", 0.0) or 0.0)
+        maker_ratio_pct = float(summary.get("maker_trade_ratio_pct", 0.0) or 0.0)
+        high_friction_count = int(summary.get("high_friction_count", 0) or 0)
+        high_friction_symbols = list(diag.get("high_friction_symbols") or [])
+
+        alerts: list[dict[str, object]] = []
+        if trades >= 10:
+            if avg_slip_bps > 20.0:
+                alerts.append(
+                    {
+                        "code": "SLIPPAGE_HIGH",
+                        "severity": "ALERT",
+                        "detail": (
+                            f"近{win_days}天均值滑点 {avg_slip_bps:.1f} bps "
+                            "超告警线 (20.0 bps)"
+                        ),
+                    }
+                )
+            elif avg_slip_bps > 12.0:
+                alerts.append(
+                    {
+                        "code": "SLIPPAGE_ELEVATED",
+                        "severity": "WARN",
+                        "detail": (
+                            f"近{win_days}天均值滑点 {avg_slip_bps:.1f} bps "
+                            "偏高 (预警线 12.0 bps)"
+                        ),
+                    }
+                )
+
+            if self._engine.use_maker_orders:
+                if maker_ratio_pct < 40.0:
+                    alerts.append(
+                        {
+                            "code": "MAKER_RATIO_LOW",
+                            "severity": "ALERT",
+                            "detail": f"Maker 成交占比跌至 {maker_ratio_pct:.1f}% (<40% 告警线)",
+                        }
+                    )
+                elif maker_ratio_pct < 60.0:
+                    alerts.append(
+                        {
+                            "code": "MAKER_RATIO_DEGRADED",
+                            "severity": "WARN",
+                            "detail": f"Maker 成交占比降至 {maker_ratio_pct:.1f}% (<60% 预警线)",
+                        }
+                    )
+
+        if high_friction_count >= 5:
+            alerts.append(
+                {
+                    "code": "HIGH_FRICTION_CLUSTER",
+                    "severity": "ALERT",
+                    "detail": f"{high_friction_count} 个币种触发高摩擦告警",
+                }
+            )
+        elif high_friction_count >= 3:
+            alerts.append(
+                {
+                    "code": "HIGH_FRICTION_COINS",
+                    "severity": "WARN",
+                    "detail": f"{high_friction_count} 个币种摩擦偏高",
+                }
+            )
+
+        envelopes: dict[str, tuple[float, float]] = {
+            "cs-neutral-50": (7.0, 10.0),
+            "macro-trend-majors": (25.0, 38.0),
+            "futures-pro-v4": (25.0, 38.0),
+        }
+        strategy_drawdowns: list[dict[str, object]] = []
+        for s in self._engine.strategies:
+            if s.status != "running" or s.allocated_capital <= 0.0 or s.shadow_only:
+                continue
+            dd_pct = round(max(0.0, -float(s.total_pnl_pct)), 2)
+            warn_dd, alert_dd = envelopes.get(s.id, (20.0, 35.0))
+            st_level = "OK"
+            if dd_pct > alert_dd:
+                st_level = "ALERT"
+                alerts.append(
+                    {
+                        "code": f"STRATEGY_DD:{s.id}",
+                        "severity": "ALERT",
+                        "detail": (
+                            f"{s.id} 实盘回撤 {dd_pct:.1f}% "
+                            f"超出回测包络告警线 ({alert_dd:.0f}%)"
+                        ),
+                    }
+                )
+            elif dd_pct > warn_dd:
+                st_level = "WARN"
+                alerts.append(
+                    {
+                        "code": f"STRATEGY_DD:{s.id}",
+                        "severity": "WARN",
+                        "detail": f"{s.id} 实盘回撤 {dd_pct:.1f}% 触及预警线 ({warn_dd:.0f}%)",
+                    }
+                )
+            strategy_drawdowns.append(
+                {
+                    "strategy_id": s.id,
+                    "drawdown_pct": dd_pct,
+                    "warn_pct": warn_dd,
+                    "alert_pct": alert_dd,
+                    "status": st_level,
+                }
+            )
+
+        if any(a["severity"] == "ALERT" for a in alerts):
+            overall = "ALERT"
+        elif any(a["severity"] == "WARN" for a in alerts):
+            overall = "WARN"
+        else:
+            overall = "OK"
+
+        result: dict[str, object] = {
+            "status": overall,
+            "days": win_days,
+            "checked_at": _now_iso(),
+            "trades": trades,
+            "avg_slip_bps": round(avg_slip_bps, 2),
+            "maker_trade_ratio_pct": round(maker_ratio_pct, 1),
+            "high_friction_count": high_friction_count,
+            "high_friction_symbols": high_friction_symbols,
+            "strategy_drawdowns": strategy_drawdowns,
+            "alerts": alerts,
+        }
+        self._cached_drift_status = result
+        self._last_drift_check_ts = time.monotonic()
+        return result
+
+    def _get_cached_drift_status(self) -> dict[str, object]:
+        now_m = time.monotonic()
+        if not self._cached_drift_status or (now_m - self._last_drift_check_ts) >= 60.0:
+            try:
+                return self.get_drift_monitor(days=14)
+            except Exception:  # noqa: BLE001
+                return self._cached_drift_status or {"status": "OK", "alerts": []}
+        return self._cached_drift_status
+
+    def _maybe_alert_drift(self, now_mono: float | None = None) -> None:
+        """Hourly drift check with 6h debounced webhook notification on WARN/ALERT."""
+        now_m = time.monotonic() if now_mono is None else float(now_mono)
+        if self._last_drift_alert_ts > 0.0 and (now_m - self._last_drift_alert_ts) < 3600.0:
+            return
+        self._last_drift_alert_ts = now_m
+        report = self.get_drift_monitor(days=14)
+        status = str(report.get("status") or "OK")
+        if status not in ("WARN", "ALERT"):
+            return
+        real_cfg = self._risk_guard.config
+        if not (real_cfg.notify_alerts and real_cfg.webhook_url.strip()):
+            return
+        alerts = report.get("alerts") or []
+        lines = [
+            f"- [{a.get('severity')}] {a.get('detail')}"
+            for a in alerts[:6]
+            if isinstance(a, dict)
+        ]
+        self._notifier.notify_async(
+            real_cfg,
+            event_key="drift:monitor",
+            title=f"实盘滑点/回撤漂移监控 ({status})",
+            message="\n".join(lines) if lines else f"检测到实盘执行/绩效漂移状态: {status}",
+            level="ALERT" if status == "ALERT" else "WARN",
+            min_interval_sec=21600.0,
+        )
+
     def get_intraday_funding_snapshots(
         self, symbol: str | None = None, limit: int = 200
     ) -> dict[str, object]:
@@ -4914,6 +5120,8 @@ class DashboardState:
             markets=markets,
             strategies=strat_items,
             logs=self._merged_logs(),
+            portfolio_exposure=self.get_portfolio_exposure(account_equity=total_eq),
+            drift_status=self._get_cached_drift_status(),
         )
 
     def _build_cached_live_snapshot(self) -> DashboardSnapshot:
@@ -5030,6 +5238,7 @@ class DashboardState:
                     self._save_runtime_state()
                 total_fees = round(self._live_account_fees + self._engine.total_strategy_fees, 2)
                 self._evaluate_risk_and_record(total_eq, total_fees)
+                self._maybe_alert_drift(now)
                 if self._tick_error is not None:
                     self._last_error = self._tick_error
                 elif self._notifier.last_error:
@@ -5198,6 +5407,8 @@ class DashboardState:
             markets=markets,
             strategies=strat_items,
             logs=self._merged_logs(),
+            portfolio_exposure=self.get_portfolio_exposure(account_equity=total_eq),
+            drift_status=self._get_cached_drift_status(),
         )
 
     @staticmethod

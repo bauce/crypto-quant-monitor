@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 import threading
 import time
 from collections import deque
@@ -275,6 +276,8 @@ class RuntimeStrategy:
     notify_enabled: bool = True
     # Whether the strategy is shown & active on the main dashboard
     enabled: bool = True
+    # Shadow mode: runs live signal & simulated PnL/logs without dispatching any exchange orders
+    shadow_only: bool = False
     # ema-cross-btc anti-churn state (semantics in _eval_ema_cross)
     ema_state: int = 0  # current confirmed streak: +1 bull, -1 bear, 0 none
     ema_since_mono: float = 0.0  # when the current streak began
@@ -340,6 +343,25 @@ class LiveStrategyEngine:
         self._order_id_aliases: dict[str, str] = {}
         self._symbol_open_quarantine: dict[str, float] = {}
         self._leverage_synced: set[tuple[int, str, int]] = set()
+        # Hard order-exit risk veto gate (non-bypassable account-level guardrails
+        # for non-reduce-only opening/adding orders; exits/stops are NEVER vetoed).
+        self._veto_max_order_notional_pct: float = max(
+            0.05,
+            float(os.getenv("QUANT_VETO_MAX_ORDER_NOTIONAL_PCT", "0.60") or 0.60),
+        )
+        self._veto_max_gross_leverage: float = max(
+            0.25,
+            float(os.getenv("QUANT_VETO_MAX_GROSS_LEV", "2.5") or 2.5),
+        )
+        self._veto_max_orders_per_min: int = max(
+            5,
+            int(os.getenv("QUANT_VETO_MAX_ORDERS_PER_MIN", "30") or 30),
+        )
+        self._veto_order_stamps: dict[str, deque[float]] = {}
+        self._veto_count: int = 0
+        self._last_veto_reason: str | None = None
+        self._last_veto_at: str | None = None
+        self._account_equity_ref: float = 0.0
         self._strategies: list[RuntimeStrategy] = self._build_default_strategies()
 
     def set_exchange_io_lock(self, lock: threading.Lock | None) -> None:
@@ -749,6 +771,10 @@ class LiveStrategyEngine:
             self._order_id_aliases.clear()
             self._symbol_open_quarantine.clear()
             self._leverage_synced.clear()
+            self._veto_order_stamps.clear()
+            self._veto_count = 0
+            self._last_veto_reason = None
+            self._last_veto_at = None
             self._last_stop_reconcile_ts = time.monotonic()
             self._strategies = self._build_default_strategies()
 
@@ -780,19 +806,20 @@ class LiveStrategyEngine:
     ) -> bool:
         """Close all positions for a strategy; returns True if anything was closed."""
         self._bump_generation_locked(s.id)
+        eff_send = can_send and not s.shadow_only
         if s.pro_legs:
             self._close_all_pro_legs_locked(
-                s, prices, exchange, can_send, sync_exec=sync_exec
+                s, prices, exchange, eff_send, sync_exec=sync_exec
             )
             return True
         if s.id == "funding-btc" and s.pos_side != 0:
             self._close_funding_carry_locked(
-                s, prices, exchange, can_send, sync_exec=sync_exec
+                s, prices, exchange, eff_send, sync_exec=sync_exec
             )
             return True
         if s.pos_side != 0 and s.pos_symbol and s.pos_symbol in prices:
             self._close_position_locked(
-                s, prices[s.pos_symbol], exchange, can_send, sync_exec=sync_exec
+                s, prices[s.pos_symbol], exchange, eff_send, sync_exec=sync_exec
             )
             return True
         return False
@@ -824,6 +851,22 @@ class LiveStrategyEngine:
             for s in self._strategies:
                 if s.id == strategy_id:
                     s.notify_enabled = not s.notify_enabled
+                    s.last_updated = _now_hms()
+                    return s
+        return None
+
+    def toggle_shadow(self, strategy_id: str) -> RuntimeStrategy | None:
+        """Toggle per-strategy shadow mode (paper PnL on live prices, zero exchange orders).
+
+        Forbidden while the strategy holds open positions to avoid stranding exchange legs.
+        """
+        with self._lock:
+            for s in self._strategies:
+                if s.id == strategy_id:
+                    has_open = bool(s.pro_legs) or (s.pos_side != 0 and s.pos_qty > 1e-8)
+                    if has_open:
+                        raise ValueError("持仓期间禁止切换实盘/影子模式，请先暂停平仓后再切换")
+                    s.shadow_only = not s.shadow_only
                     s.last_updated = _now_hms()
                     return s
         return None
@@ -914,6 +957,8 @@ class LiveStrategyEngine:
         """Sync paused or flat strategies with available funds; keep active positions frozen."""
         base_avail = max(0.0, float(available_capital))
         with self._lock:
+            if base_avail > 0.0:
+                self._account_equity_ref = base_avail
             for s in self._strategies:
                 has_open_pos = s.pos_side != 0 or bool(s.pro_legs)
                 if s.status == "paused" or not has_open_pos or s.allocated_capital <= 0:
@@ -1318,10 +1363,10 @@ class LiveStrategyEngine:
         self._reconcile_stop_orders_unlocked(exchange, can_send, prices)
 
     def _other_strategies_signed_qty_locked(self, exclude_strategy_id: str, symbol: str) -> float:
-        """Signed total quantity held on ``symbol`` by all OTHER strategies (One-Way netting)."""
+        """Signed qty held on ``symbol`` by all OTHER live strategies (One-Way netting)."""
         total = 0.0
         for other in self._strategies:
-            if other.id == exclude_strategy_id:
+            if other.id == exclude_strategy_id or other.shadow_only:
                 continue
             if other.pro_legs:
                 leg = other.pro_legs.get(symbol)
@@ -1374,7 +1419,7 @@ class LiveStrategyEngine:
         cancel_opposing: list[tuple[str, str]] = []
         with self._lock:
             for s in self._strategies:
-                if s.status != "running" or s.allocated_capital <= 0:
+                if s.status != "running" or s.allocated_capital <= 0 or s.shadow_only:
                     continue
                 if s.id not in ("futures-pro-v4", "fusion-pro", "macro-trend-majors"):
                     continue
@@ -1409,7 +1454,12 @@ class LiveStrategyEngine:
             # Re-verify leg still exists after REST check before placing stop
             with self._lock:
                 strat = next((x for x in self._strategies if x.id == sid), None)
-                if strat is None or strat.status != "running" or strat.allocated_capital <= 0:
+                if (
+                    strat is None
+                    or strat.status != "running"
+                    or strat.allocated_capital <= 0
+                    or strat.shadow_only
+                ):
                     continue
                 cur_leg = (getattr(strat, "pro_legs", None) or {}).get(sym)
                 if cur_leg is None or abs(cur_leg[0]) < 1e-8 or cur_leg[1] <= 0.0:
@@ -1486,7 +1536,7 @@ class LiveStrategyEngine:
             #    spot residue after funding-btc perp wipeout).
             if can_send_testnet_order:
                 for s in self._strategies:
-                    if s.pending_spot_closes:
+                    if s.pending_spot_closes and not s.shadow_only:
                         self._flush_pending_spot_closes_locked(
                             s, prices, exchange, can_send_testnet_order
                         )
@@ -1505,13 +1555,14 @@ class LiveStrategyEngine:
                 ):
                     continue
                 s.last_updated = _now_hms()
+                strat_send = can_send_testnet_order and not s.shadow_only
                 if s.id == "futures-pro-v4":
                     self._eval_futures_pro(
                         s,
                         prices,
                         futures_pro_targets or {},
                         exchange,
-                        can_send_testnet_order,
+                        strat_send,
                         label="V5稳健档",
                         crowding_info=futures_pro_crowding,
                         chandelier_stops=futures_pro_stops,
@@ -1523,7 +1574,7 @@ class LiveStrategyEngine:
                         prices,
                         fusion_targets or {},
                         exchange,
-                        can_send_testnet_order,
+                        strat_send,
                         label="Fusion V1",
                         execution_gate=execution_gate,
                     )
@@ -1533,7 +1584,7 @@ class LiveStrategyEngine:
                         prices,
                         macro_trend_targets or {},
                         exchange,
-                        can_send_testnet_order,
+                        strat_send,
                         meta_info=macro_trend_meta,
                         execution_gate=execution_gate,
                     )
@@ -1543,7 +1594,7 @@ class LiveStrategyEngine:
                         prices,
                         cs_neutral_targets or {},
                         exchange,
-                        can_send_testnet_order,
+                        strat_send,
                         meta_info=cs_neutral_meta,
                         execution_gate=execution_gate,
                     )
@@ -1554,11 +1605,11 @@ class LiveStrategyEngine:
                         whale_signals or {},
                         changes_24h,
                         exchange,
-                        can_send_testnet_order,
+                        strat_send,
                     )
                 elif s.id == "leader-rotation":
                     self._eval_leader_rotation(
-                        s, prices, changes_24h, exchange, can_send_testnet_order
+                        s, prices, changes_24h, exchange, strat_send
                     )
                 elif s.id == "ema-cross-btc":
                     self._eval_ema_cross(
@@ -1566,36 +1617,36 @@ class LiveStrategyEngine:
                         "BTC/USDT",
                         prices,
                         exchange,
-                        can_send_testnet_order,
+                        strat_send,
                         clock_closes=(micro_closes_1m or {}).get("BTC/USDT"),
                     )
                 elif s.id == "breakout-sol":
                     self._eval_breakout(
                         s, "SOL/USDT", prices, window=24, roc_min=0.0030, trail_pct=0.0055,
-                        exchange=exchange, send_order=can_send_testnet_order,
+                        exchange=exchange, send_order=strat_send,
                     )
                 elif s.id == "breakout-btc":
                     self._eval_breakout(
                         s, "BTC/USDT", prices, window=24, roc_min=0.0025, trail_pct=0.0045,
-                        exchange=exchange, send_order=can_send_testnet_order,
+                        exchange=exchange, send_order=strat_send,
                     )
                 elif s.id == "grid-eth":
                     self._eval_trailing_grid(
-                        s, "ETH/USDT", prices, exchange, can_send_testnet_order
+                        s, "ETH/USDT", prices, exchange, strat_send
                     )
                 elif s.id == "mr-sol":
                     self._eval_mean_reversion(
-                        s, "SOL/USDT", prices, exchange, can_send_testnet_order
+                        s, "SOL/USDT", prices, exchange, strat_send
                     )
                 elif s.id == "pairs-eth-btc":
-                    self._eval_pairs(s, prices, exchange, can_send_testnet_order)
+                    self._eval_pairs(s, prices, exchange, strat_send)
                 elif s.id == "funding-btc":
                     self._eval_funding_carry(
                         s,
                         prices,
                         funding_rates_pct or {},
                         exchange,
-                        can_send_testnet_order,
+                        strat_send,
                         funding_bucket=funding_bucket,
                     )
                 bucket = (
@@ -2203,6 +2254,16 @@ class LiveStrategyEngine:
                 exchange, send_order, sym, trade_qty, exec_p
             ):
                 continue
+            if not is_reduce_only and not self._check_hard_order_veto_locked(
+                s,
+                sym,
+                trade_qty,
+                exec_p,
+                prices,
+                is_reduce_only=False,
+                gross_delta_usd=max(0.0, abs(prelim_new_qty) - abs(cur_qty)) * exec_p,
+            ):
+                continue
 
             fee = (trade_qty * exec_p) * fee_rate
             slip_usd = (trade_qty * exec_p) * slip_ratio
@@ -2666,6 +2727,7 @@ class LiveStrategyEngine:
                         "pending_spot_closes": dict(s.pending_spot_closes),
                         "notify_enabled": s.notify_enabled,
                         "enabled": s.enabled,
+                        "shadow_only": s.shadow_only,
                         # Cooldown / anchor state (monotonic stamps persisted as
                         # wall-clock epoch ms so restarts cannot bypass them)
                         "last_trade_ms": _mono_to_epoch_ms(s.last_trade_mono),
@@ -2785,6 +2847,7 @@ class LiveStrategyEngine:
                                 pass
                     s.notify_enabled = bool(item.get("notify_enabled", True))
                     s.enabled = bool(item.get("enabled", True))
+                    s.shadow_only = bool(item.get("shadow_only", False))
                     # Restart-safe cooldowns: persisted epoch ms -> fresh monotonic axis
                     s.last_trade_mono = _epoch_ms_to_mono(item.get("last_trade_ms"))
                     s.entry_mono = _epoch_ms_to_mono(item.get("entry_ms"))
@@ -3525,6 +3588,10 @@ class LiveStrategyEngine:
         qty = notional / exec_p
         if not self._passes_live_entry_limits(exchange, send_order, symbol, qty, exec_p):
             return
+        if not self._check_hard_order_veto_locked(
+            s, symbol, qty, exec_p, {symbol: price}, is_reduce_only=False
+        ):
+            return
         spot_fee_rate = 0.0010  # VIP0 spot maker/taker 0.10%
         perp_fee_rate = self._maker_fee_rate  # VIP0 perp maker 0.02%
         spot_fee = notional * spot_fee_rate
@@ -4116,6 +4183,10 @@ class LiveStrategyEngine:
         qty = notional / exec_price
         if not self._passes_live_entry_limits(exchange, send_order, symbol, qty, exec_price):
             return
+        if not self._check_hard_order_veto_locked(
+            s, symbol, qty, exec_price, {symbol: price}, is_reduce_only=False
+        ):
+            return
         fee = notional * self._fee_rate
         slippage_usdt = notional * slip_ratio
         now = time.monotonic()
@@ -4340,6 +4411,10 @@ class LiveStrategyEngine:
 
         if side_str == "BUY":
             if not self._passes_live_entry_limits(exchange, send_order, symbol, qty, exec_p):
+                return False
+            if not self._check_hard_order_veto_locked(
+                s, symbol, qty, exec_p, {symbol: price}, is_reduce_only=False
+            ):
                 return False
             # Inventory cap: never commit more than a fixed multiple of allocated
             # capital so a persistent downtrend cannot over-leverage the pool.
@@ -4633,6 +4708,218 @@ class LiveStrategyEngine:
         fmt_scaled = self._format_order_qty(exchange, order_sym, qty * self.order_qty_scale)
         min_notional = self._exchange_min_notional(exchange, order_sym, default_min=5.5)
         return fmt_scaled > 1e-8 and (fmt_scaled * price) >= min_notional
+
+    def _record_veto_locked(self, strategy_id: str, reason: str) -> None:
+        self._veto_count += 1
+        self._last_veto_reason = f"[{strategy_id}] {reason}"
+        self._last_veto_at = _now_hms()
+        self.last_order_error = f"风控闸门拦截 [{strategy_id}]: {reason}"
+
+    def _compute_live_gross_usd_locked(self, prices: dict[str, float] | None = None) -> float:
+        px_map = prices or {}
+        gross = 0.0
+        for st in self._strategies:
+            if st.shadow_only:
+                continue
+            if st.pro_legs:
+                for leg_sym, (signed_qty, entry_p) in st.pro_legs.items():
+                    if abs(signed_qty) <= 1e-8:
+                        continue
+                    px = float(px_map.get(leg_sym) or entry_p or 0.0)
+                    gross += abs(float(signed_qty)) * px
+            elif st.pos_side != 0 and st.pos_symbol and st.pos_qty > 1e-8:
+                if st.id == "funding-btc" and st.pos_side > 0:
+                    continue
+                px = float(px_map.get(st.pos_symbol) or st.entry_price or 0.0)
+                gross += abs(float(st.pos_qty)) * px
+        return gross
+
+    def _check_hard_order_veto_locked(
+        self,
+        s: RuntimeStrategy,
+        symbol: str,
+        qty: float,
+        price: float,
+        prices: dict[str, float] | None = None,
+        *,
+        is_reduce_only: bool = False,
+        gross_delta_usd: float | None = None,
+    ) -> bool:
+        """Non-bypassable order-exit hard risk veto gate for entries/adds.
+
+        Exits, protective stops, and strictly account-reducing orders are NEVER vetoed.
+        """
+        if is_reduce_only:
+            return True
+        if not (math.isfinite(qty) and math.isfinite(price) and qty > 0.0 and price > 0.0):
+            self._record_veto_locked(s.id, f"{symbol} 非法下单参数 qty={qty} price={price}")
+            return False
+
+        order_notional = float(qty) * float(price)
+        if not s.shadow_only:
+            alloc_sum = sum(
+                float(st.allocated_capital)
+                for st in self._strategies
+                if not st.shadow_only and st.allocated_capital > 0.0
+            )
+            eff_equity = max(float(self._account_equity_ref), alloc_sum, 1000.0)
+
+            max_single = max(500.0, eff_equity * self._veto_max_order_notional_pct)
+            if order_notional > max_single + 1e-6:
+                self._record_veto_locked(
+                    s.id,
+                    f"{symbol} 单笔名义 ${order_notional:,.0f} 超硬上限 ${max_single:,.0f}",
+                )
+                return False
+
+            cur_gross = self._compute_live_gross_usd_locked(prices)
+            add_gross = (
+                order_notional
+                if gross_delta_usd is None
+                else max(0.0, float(gross_delta_usd))
+            )
+            max_gross = eff_equity * self._veto_max_gross_leverage
+            if (cur_gross + add_gross) > max_gross + 1e-6:
+                self._record_veto_locked(
+                    s.id,
+                    (
+                        f"{symbol} 下单后账户总毛敞口 ${cur_gross + add_gross:,.0f} "
+                        f"超 {self._veto_max_gross_leverage:.2f}x 上限 (${max_gross:,.0f})"
+                    ),
+                )
+                return False
+
+        now_mono = time.monotonic()
+        dq = self._veto_order_stamps.setdefault(s.id, deque())
+        while dq and (now_mono - dq[0]) > 60.0:
+            dq.popleft()
+        max_per_min = (
+            max(65, self._veto_max_orders_per_min * 2)
+            if s.id == "cs-neutral-50"
+            else self._veto_max_orders_per_min
+        )
+        if len(dq) >= max_per_min:
+            self._record_veto_locked(
+                s.id,
+                f"{symbol} 60秒下单频率触及熔断上限 ({len(dq)}/{max_per_min}笔)",
+            )
+            return False
+        dq.append(now_mono)
+        return True
+
+    def compute_portfolio_exposure(
+        self,
+        prices: dict[str, float],
+        *,
+        symbol_betas: dict[str, float] | None = None,
+        account_equity: float | None = None,
+    ) -> dict[str, object]:
+        """Compute account-wide live (non-shadow) gross/net dollar & net beta exposure."""
+        betas = symbol_betas or {}
+        with self._lock:
+            long_usd = 0.0
+            short_usd = 0.0
+            shadow_gross_usd = 0.0
+            shadow_strategies: list[str] = []
+            net_by_sym: dict[str, float] = {}
+            sym_sides: dict[str, set[int]] = {}
+            alloc_sum = 0.0
+
+            for st in self._strategies:
+                if st.shadow_only:
+                    shadow_strategies.append(st.id)
+                    if st.pro_legs:
+                        for sym, (sq, ep) in st.pro_legs.items():
+                            if abs(sq) > 1e-8:
+                                px = float(prices.get(sym) or ep or 0.0)
+                                shadow_gross_usd += abs(float(sq)) * px
+                    elif st.pos_side != 0 and st.pos_symbol and st.pos_qty > 1e-8:
+                        px = float(prices.get(st.pos_symbol) or st.entry_price or 0.0)
+                        shadow_gross_usd += abs(float(st.pos_qty)) * px
+                    continue
+
+                if st.allocated_capital > 0.0:
+                    alloc_sum += float(st.allocated_capital)
+
+                legs_iter: list[tuple[str, float, float]] = []
+                if st.pro_legs:
+                    for sym, (sq, ep) in st.pro_legs.items():
+                        if abs(sq) > 1e-8:
+                            legs_iter.append((sym, float(sq), float(ep)))
+                elif st.pos_side != 0 and st.pos_symbol and st.pos_qty > 1e-8:
+                    if not (st.id == "funding-btc" and st.pos_side > 0):
+                        legs_iter.append(
+                            (
+                                st.pos_symbol,
+                                float(st.pos_side) * float(st.pos_qty),
+                                float(st.entry_price),
+                            )
+                        )
+
+                for sym, sq, ep in legs_iter:
+                    px = float(prices.get(sym) or ep or 0.0)
+                    notional = sq * px
+                    if notional > 0.0:
+                        long_usd += notional
+                        sym_sides.setdefault(sym, set()).add(1)
+                    elif notional < 0.0:
+                        short_usd += abs(notional)
+                        sym_sides.setdefault(sym, set()).add(-1)
+                    net_by_sym[sym] = net_by_sym.get(sym, 0.0) + notional
+
+            gross_usd = long_usd + short_usd
+            net_exchange_gross_usd = sum(abs(v) for v in net_by_sym.values())
+            net_dollar_usd = long_usd - short_usd
+
+            if account_equity is not None and float(account_equity) > 0.0:
+                eq = float(account_equity)
+            else:
+                eq = max(float(self._account_equity_ref), alloc_sum)
+
+            net_beta_usd = 0.0
+            for sym, signed_val in net_by_sym.items():
+                base = sym.split("/")[0]
+                raw_b = betas.get(sym, betas.get(base, 1.0))
+                try:
+                    b_val = float(raw_b)
+                    if not math.isfinite(b_val):
+                        b_val = 1.0
+                except (TypeError, ValueError):
+                    b_val = 1.0
+                net_beta_usd += signed_val * b_val
+
+            netted_symbols = sorted(
+                sym for sym, sides in sym_sides.items() if 1 in sides and -1 in sides
+            )
+            active_symbols_count = sum(
+                1 for v in net_by_sym.values() if abs(v) > DUST_NOTIONAL_USD
+            )
+
+            return {
+                "equity_ref_usd": round(eq, 2),
+                "gross_notional_usd": round(gross_usd, 2),
+                "net_exchange_gross_usd": round(net_exchange_gross_usd, 2),
+                "gross_leverage": round(gross_usd / eq, 3) if eq > 0.0 else 0.0,
+                "net_exchange_leverage": round(net_exchange_gross_usd / eq, 3) if eq > 0.0 else 0.0,
+                "long_notional_usd": round(long_usd, 2),
+                "short_notional_usd": round(short_usd, 2),
+                "net_dollar_usd": round(net_dollar_usd, 2),
+                "net_dollar_pct": round((net_dollar_usd / eq) * 100.0, 2) if eq > 0.0 else 0.0,
+                "net_beta_usd": round(net_beta_usd, 2),
+                "net_beta": round(net_beta_usd / eq, 3) if eq > 0.0 else 0.0,
+                "active_symbols_count": active_symbols_count,
+                "netted_symbols": netted_symbols,
+                "shadow_strategies": shadow_strategies,
+                "shadow_gross_usd": round(shadow_gross_usd, 2),
+                "veto_count": self._veto_count,
+                "last_veto_reason": self._last_veto_reason,
+                "last_veto_at": self._last_veto_at,
+                "veto_limits": {
+                    "max_order_notional_pct": self._veto_max_order_notional_pct,
+                    "max_gross_leverage": self._veto_max_gross_leverage,
+                    "max_orders_per_min": self._veto_max_orders_per_min,
+                },
+            }
 
     @staticmethod
     def _is_reduce_only_rejected(exc: Exception) -> bool:
