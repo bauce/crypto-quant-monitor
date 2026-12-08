@@ -615,3 +615,243 @@ def test_macro_trend_backfills_past_1000_bar_exchange_cap(monkeypatch, tmp_path)
     assert len(state._ohlcv_1h_cache["BTC"]) >= 1400
     assert state._macro_trend_meta.get("reason") == "ok"
     assert len(state._macro_trend_targets) == 4
+
+
+# ---------------------------------------------------------------------------
+# Sub-Min-Notional (-4164) Hardening Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_partial_maker_fill_sub_5_remainder_commits_fill_without_4164() -> None:
+    """Partial Maker ($8.5/$12) + $3.5 remainder must commit Maker fill and skip market fallback."""
+
+    class _PartialMakerEx:
+        def __init__(self) -> None:
+            self.orders: list[tuple[str, str, float, float | None, dict]] = []
+            self.canceled = False
+            self.markets = {
+                "VET/USDT:USDT": {
+                    "active": True,
+                    "limits": {"amount": {"min": 1.0}, "cost": {"min": 5.0}},
+                }
+            }
+
+        def amount_to_precision(self, _sym: str, amt: float) -> str:
+            return f"{int(amt)}"
+
+        def price_to_precision(self, _sym: str, px: float) -> str:
+            return f"{px:.4f}"
+
+        def fetch_order_book(self, _sym: str, limit: int = 5) -> dict[str, object]:
+            return {"bids": [[0.0200, 50000.0]], "asks": [[0.0201, 50000.0]]}
+
+        def create_order(
+            self,
+            sym: str,
+            order_type: str,
+            side: str,
+            amount: float,
+            price: float | None = None,
+            params: dict | None = None,
+        ) -> dict[str, object]:
+            self.orders.append((order_type, side, float(amount), price, dict(params or {})))
+            if order_type == "market":
+                raise RuntimeError(
+                    'binance {"code":-4164,"msg":"Order notional must be no smaller than 5"}'
+                )
+            return {"id": "mk-1", "status": "open", "filled": 0.0, "remaining": amount}
+
+        def cancel_order(self, _oid: str, _sym: str) -> dict[str, object]:
+            self.canceled = True
+            return {"id": "mk-1", "status": "canceled"}
+
+        def fetch_order(self, _oid: str, _sym: str) -> dict[str, object]:
+            # Initial open -> canceled with 425 VET ($8.50) filled and 175 VET ($3.50) left
+            return {
+                "id": "mk-1",
+                "status": "canceled" if self.canceled else "open",
+                "filled": 425.0 if self.canceled else 0.0,
+                "remaining": 175.0 if self.canceled else 600.0,
+                "average": 0.0200,
+                "fee": {"cost": 0.0017},
+            }
+
+    ex = _PartialMakerEx()
+    fills: list[object] = []
+    errors: list[str] = []
+    rollbacks: list[int] = []
+    status = LiveStrategyEngine._dispatch_testnet_order(
+        ex,  # type: ignore[arg-type]
+        True,
+        "VET/USDT",
+        "BUY",
+        600.0,  # $12.00 initial order
+        "future",
+        leverage=3,
+        order_style="maker_post_only",
+        ref_price=0.0200,
+        maker_timeout_sec=0.0,
+        maker_poll_sec=0.0,
+        sync_exec=True,
+        on_fill=fills.append,
+        on_order_error=lambda *args: errors.append(":".join(map(str, args))),
+        on_exec_fail=lambda: rollbacks.append(1),
+    )
+    assert status == "FILLED"
+    assert len(ex.orders) == 1 and ex.orders[0][0] == "limit"
+    assert errors == []
+    assert rollbacks == []
+    assert len(fills) == 1
+    assert fills[0].filled_qty == 425.0  # type: ignore[attr-defined]
+    assert fills[0].is_maker is True  # type: ignore[attr-defined]
+
+
+def test_stale_price_vs_live_best_bid_drop_skips_cleanly_without_4164() -> None:
+    """When live best_bid drops order below min_notional, skip both limit and market orders."""
+
+    class _LowerBidEx:
+        def __init__(self) -> None:
+            self.orders_sent = 0
+            self.markets = {
+                "VET/USDT:USDT": {
+                    "active": True,
+                    "limits": {"amount": {"min": 1.0}, "cost": {"min": 5.0}},
+                }
+            }
+
+        def amount_to_precision(self, _sym: str, amt: float) -> str:
+            return f"{int(amt)}"
+
+        def price_to_precision(self, _sym: str, px: float) -> str:
+            return f"{px:.4f}"
+
+        def fetch_order_book(self, _sym: str, limit: int = 5) -> dict[str, object]:
+            # Stale ref was 0.025 (220 * 0.025 = $5.50), but live best_bid is 0.020 ($4.40)
+            return {"bids": [[0.0200, 50000.0]], "asks": [[0.0201, 50000.0]]}
+
+        def create_order(self, *args: object, **kwargs: object) -> dict[str, object]:
+            self.orders_sent += 1
+            return {}
+
+    ex = _LowerBidEx()
+    errors: list[str] = []
+    rollbacks: list[int] = []
+    status = LiveStrategyEngine._dispatch_testnet_order(
+        ex,  # type: ignore[arg-type]
+        True,
+        "VET/USDT",
+        "BUY",
+        220.0,
+        "future",
+        leverage=3,
+        order_style="maker_post_only",
+        ref_price=0.025,
+        sync_exec=True,
+        on_order_error=lambda *args: errors.append(":".join(map(str, args))),
+        on_exec_fail=lambda: rollbacks.append(1),
+    )
+    assert status == "FAILED"
+    assert ex.orders_sent == 0
+    assert rollbacks == [1]
+    assert errors == []
+
+
+def test_opposing_leg_trim_and_crashed_exit_min_notional_behavior() -> None:
+    """Opposing-leg trim (acct_reduce_only=False) skips <$6; true exit closes even <$5."""
+
+    class _MockMinEx:
+        def __init__(self) -> None:
+            self.orders: list[tuple[str, str, float, dict]] = []
+            self.markets = {
+                "VET/USDT:USDT": {
+                    "active": True,
+                    "limits": {"amount": {"min": 1.0}, "cost": {"min": 5.0}},
+                }
+            }
+
+        def amount_to_precision(self, _sym: str, amt: float) -> str:
+            return f"{int(amt)}"
+
+        def create_order(
+            self,
+            sym: str,
+            order_type: str,
+            side: str,
+            amount: float,
+            price: float | None = None,
+            params: dict | None = None,
+        ) -> dict[str, object]:
+            self.orders.append((sym, side, float(amount), dict(params or {})))
+            return {"id": "o1", "status": "closed", "average": 0.02, "filled": amount}
+
+    prices = {"VET/USDT": 0.0200}
+    ex = _MockMinEx()
+
+    # Check _exchange_min_notional includes limits["amount"]["min"] * price & default >= 6.0
+    ex.markets["BIGLOT/USDT:USDT"] = {
+        "active": True,
+        "limits": {"amount": {"min": 100.0}, "cost": {"min": 5.0}},
+    }
+    assert LiveStrategyEngine._exchange_min_notional(ex, "VET/USDT:USDT", price=0.02) >= 5.6
+    assert (
+        LiveStrategyEngine._exchange_min_notional(ex, "BIGLOT/USDT:USDT", price=0.15)
+        >= 15.75 - 1e-6
+    )
+
+    # Case A: V5 holds short -1200 VET; CS50 trims long 1000->730 VET (trim 270 VET = $5.40 < $6)
+    # Net exposure goes |-200| -> |-470| so acct_reduce_only is False -> trim MUST be skipped.
+    engine = LiveStrategyEngine(["VET/USDT"])
+    v5 = next(s for s in engine.strategies if s.id == "futures-pro-v4")
+    v5.status = "running"
+    v5.allocated_capital = 500.0
+    v5.pro_legs["VET/USDT"] = (-1200.0, 0.0200)
+
+    cs = next(s for s in engine.strategies if s.id == "cs-neutral-50")
+    cs.status = "running"
+    cs.allocated_capital = 200.0
+    cs.pro_legs["VET/USDT"] = (1000.0, 0.0200)  # current +$20 (10%)
+
+    with engine._lock:
+        engine._eval_futures_pro(
+            cs,
+            prices,
+            {"VET/USDT": 0.073},  # target $14.60 -> delta -$5.40 (rebal thr 0.025 met)
+            ex,  # type: ignore[arg-type]
+            True,
+            label="CS50",
+            entry_weight_thr=0.012,
+            exit_weight_thr=0.005,
+            rebal_weight_thr=0.025,
+            maker_timeout_sec=0.0,
+        )
+    assert ex.orders == []
+    assert abs(cs.pro_legs["VET/USDT"][0] - 1000.0) < 1e-6
+
+    # Case B: Crashed leg worth only $3.50 (175 VET) with target=0 (is_exit=True, acct_reduce=True)
+    # MUST still close via reduceOnly=True instead of being trapped!
+    ex.orders.clear()
+    v5.pro_legs.clear()
+    cs.pro_legs["VET/USDT"] = (175.0, 0.0400)  # worth $3.50 now
+    with engine._lock:
+        engine._eval_futures_pro(
+            cs,
+            prices,
+            {"VET/USDT": 0.0},
+            ex,  # type: ignore[arg-type]
+            True,
+            label="CS50",
+            entry_weight_thr=0.012,
+            exit_weight_thr=0.005,
+            rebal_weight_thr=0.025,
+            maker_timeout_sec=0.0,
+        )
+    import time
+
+    deadline = time.monotonic() + 3.0
+    while not ex.orders and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert len(ex.orders) == 1
+    assert ex.orders[0][1] == "sell"
+    assert ex.orders[0][2] == 175.0
+    assert ex.orders[0][3].get("reduceOnly") is True
+    assert "VET/USDT" not in cs.pro_legs

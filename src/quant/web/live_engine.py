@@ -1877,7 +1877,10 @@ class LiveStrategyEngine:
                     else sym_q
                 )
                 min_notional_map[coin] = self._exchange_min_notional(
-                    exchange, order_sym, default_min=5.5
+                    exchange,
+                    order_sym,
+                    default_min=6.0,
+                    price=float(prices.get(sym_q, 0.0) or 0.0),
                 )
             cur_signs = {
                 sym_l.split("/")[0]: (1 if qty_l > 0.0 else -1)
@@ -2260,7 +2263,7 @@ class LiveStrategyEngine:
                 if block_new_shorts and side_str == "SELL" and target_w < 0:
                     continue
 
-            if trade_qty * exec_p < 5.0:
+            if not is_exit and trade_qty * exec_p < 5.0:
                 continue
             prelim_signed = trade_qty if side_str == "BUY" else -trade_qty
             prelim_new_qty = 0.0 if is_exit else (cur_qty + prelim_signed)
@@ -2279,8 +2282,12 @@ class LiveStrategyEngine:
                     is_reduce_only = True
                 else:
                     continue
-            if not is_reduce_only and not self._passes_live_entry_limits(
-                exchange, send_order, sym, trade_qty, exec_p
+            prelim_flat_after = is_exit or abs(prelim_new_qty) * exec_p < DUST_NOTIONAL_USD
+            acct_reduce_only = is_reduce_only and self._is_account_reduce_only_locked(
+                s.id, sym, cur_qty, 0.0 if prelim_flat_after else prelim_new_qty
+            )
+            if not acct_reduce_only and not self._passes_live_entry_limits(
+                exchange, send_order, sym, trade_qty, min(cur_p, exec_p)
             ):
                 continue
             if not is_reduce_only and not self._check_hard_order_veto_locked(
@@ -2398,9 +2405,6 @@ class LiveStrategyEngine:
             is_flat_after = is_exit or abs(new_qty) * exec_p < DUST_NOTIONAL_USD
             other_qty = self._other_strategies_signed_qty_locked(s.id, sym)
             has_opposing_leg = (not is_flat_after) and ((other_qty * new_qty) < -1e-12)
-            acct_reduce_only = is_reduce_only and self._is_account_reduce_only_locked(
-                s.id, sym, cur_qty, 0.0 if is_flat_after else new_qty
-            )
             if has_opposing_leg and not place_exchange_stop:
                 # Non-stop strategy (e.g. CS50) opened an opposing leg: wake stop reconciler
                 # immediately so any conflicting exchange stop on V5/Fusion is canceled.
@@ -4618,7 +4622,10 @@ class LiveStrategyEngine:
 
     @staticmethod
     def _exchange_min_notional(
-        exchange: object, order_symbol: str, default_min: float = 5.5
+        exchange: object,
+        order_symbol: str,
+        default_min: float = 6.0,
+        price: float = 0.0,
     ) -> float:
         base_coin = order_symbol.split("/")[0].upper()
         if base_coin == "BTC":
@@ -4636,7 +4643,19 @@ class LiveStrategyEngine:
             min_cost = cost_limits.get("min") if isinstance(cost_limits, dict) else None
             if min_cost is not None:
                 try:
-                    return max(base_floor, float(min_cost) * 1.05)
+                    min_c = float(min_cost)
+                    if min_c > 0.0:
+                        mult = 1.12 if min_c <= 10.0 else 1.05
+                        base_floor = max(base_floor, min_c * mult)
+                except (TypeError, ValueError):
+                    pass
+            amt_limits = limits.get("amount") if isinstance(limits, dict) else None
+            min_amt = amt_limits.get("min") if isinstance(amt_limits, dict) else None
+            if min_amt is not None and price > 0.0:
+                try:
+                    min_a = float(min_amt)
+                    if min_a > 0.0:
+                        base_floor = max(base_floor, min_a * float(price) * 1.05)
                 except (TypeError, ValueError):
                     pass
         return base_floor
@@ -4735,7 +4754,9 @@ class LiveStrategyEngine:
             f"{symbol}:USDT" if self.market_type == "future" and ":" not in symbol else symbol
         )
         fmt_scaled = self._format_order_qty(exchange, order_sym, qty * self.order_qty_scale)
-        min_notional = self._exchange_min_notional(exchange, order_sym, default_min=5.5)
+        min_notional = self._exchange_min_notional(
+            exchange, order_sym, default_min=6.0, price=price
+        )
         return fmt_scaled > 1e-8 and (fmt_scaled * price) >= min_notional
 
     def _record_veto_locked(self, strategy_id: str, reason: str) -> None:
@@ -5644,6 +5665,7 @@ class LiveStrategyEngine:
                 quote_obs: dict[str, float] = {}
                 order: object = None
                 maker_exc: Exception | None = None
+                live_below_min_notional = False
                 with _ex_lock():
                     if hasattr(exchange, "fetch_order_book"):
                         try:
@@ -5671,12 +5693,34 @@ class LiveStrategyEngine:
                                 limit_p = float(exchange.price_to_precision(order_symbol, limit_p))
                             except Exception:  # noqa: BLE001
                                 pass
+                        live_min_notional = LiveStrategyEngine._exchange_min_notional(
+                            exchange, order_symbol, default_min=5.25, price=limit_p
+                        )
+                        if not reduce_only and (capped_qty * limit_p) < live_min_notional:
+                            live_below_min_notional = True
+                        else:
+                            try:
+                                order = exchange.create_order(
+                                    order_symbol,
+                                    "limit",
+                                    side_lower,
+                                    capped_qty,
+                                    limit_p,
+                                    maker_params,
+                                )
+                            except Exception as exc:  # noqa: BLE001
+                                maker_exc = exc
+
+                if live_below_min_notional:
+                    _record_attempt("rejected", 0.0)
+                    sync_failed = True
+                    if on_exec_fail is not None and not fail_handled["done"]:
+                        fail_handled["done"] = True
                         try:
-                            order = exchange.create_order(
-                                order_symbol, "limit", side_lower, capped_qty, limit_p, maker_params
-                            )
-                        except Exception as exc:  # noqa: BLE001
-                            maker_exc = exc
+                            on_exec_fail()
+                        except Exception:  # noqa: BLE001
+                            pass
+                    return
 
                 if limit_p <= 0.0:
                     if should_abort_fallback is not None and should_abort_fallback():
@@ -5690,7 +5734,12 @@ class LiveStrategyEngine:
                     return
 
                 if maker_exc is not None:
-                    if LiveStrategyEngine._is_non_retryable_symbol_error(maker_exc):
+                    maker_err_l = str(maker_exc).lower()
+                    if (
+                        LiveStrategyEngine._is_non_retryable_symbol_error(maker_exc)
+                        or "-4164" in maker_err_l
+                        or "notional must be no smaller" in maker_err_l
+                    ):
                         raise maker_exc
                     _record_attempt("rejected", 0.0)
                     if should_abort_fallback is not None and should_abort_fallback():
@@ -5846,6 +5895,24 @@ class LiveStrategyEngine:
                     else:
                         sync_failed = True
                         _report_err("限价单超时且剩余可补数量低于交易所精度要求")
+                    return
+
+                fb_p = limit_p if limit_p > 0 else ref_price
+                fb_min_notional = LiveStrategyEngine._exchange_min_notional(
+                    exchange, order_symbol, default_min=5.25, price=fb_p
+                )
+                if not reduce_only and fb_p > 0.0 and (fb_qty * fb_p) < fb_min_notional:
+                    if maker_filled > 1e-8:
+                        fill_p = _emit_maker_partial()
+                        _post_execution(fill_p if fill_p > 0.0 else limit_p)
+                    else:
+                        sync_failed = True
+                        if on_exec_fail is not None and not fail_handled["done"]:
+                            fail_handled["done"] = True
+                            try:
+                                on_exec_fail()
+                            except Exception:  # noqa: BLE001
+                                pass
                     return
 
                 mkt_resp = _place_market(fb_qty)
