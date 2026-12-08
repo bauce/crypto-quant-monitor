@@ -15,7 +15,11 @@ from typing import Literal
 import ccxt
 import numpy as np
 
-from quant.strategies.cs_neutral import adapt_weights_for_capital, neutralize_weights
+from quant.strategies.cs_neutral import (
+    adapt_weights_for_capital,
+    neutralize_weights,
+    resolve_cs_min_leg_notional,
+)
 from quant.web.timeutil import format_hms, format_md_hms, now_epoch_ms
 
 # Trailing-grid risk controls: cap total inventory so a persistent downtrend cannot
@@ -1858,15 +1862,38 @@ class LiveStrategyEngine:
                 if abs(w) > 1e-6
             }
 
+        cfg_gross = float((meta_info or {}).get("gross_target") or 1.0)
+        cfg_max_single = float((meta_info or {}).get("max_single") or 0.08)
+        min_leg = resolve_cs_min_leg_notional(s.allocated_capital)
+
         eff_targets = {(c if "/" in c else f"{c}/USDT"): w for c, w in raw_coins.items()}
         if s.allocated_capital > 0:
+            min_notional_map: dict[str, float] = {}
+            for coin in raw_coins:
+                sym_q = coin if "/" in coin else f"{coin}/USDT"
+                order_sym = (
+                    f"{sym_q}:USDT"
+                    if self.market_type == "future" and ":" not in sym_q
+                    else sym_q
+                )
+                min_notional_map[coin] = self._exchange_min_notional(
+                    exchange, order_sym, default_min=5.5
+                )
+            cur_signs = {
+                sym_l.split("/")[0]: (1 if qty_l > 0.0 else -1)
+                for sym_l, (qty_l, _) in s.pro_legs.items()
+                if abs(qty_l) > 1e-8
+            }
             adapted = adapt_weights_for_capital(
                 raw_coins,
                 s.allocated_capital,
                 betas=meta_betas,
-                min_leg_notional=25.0,
-                gross_target=1.0,
-                max_single=0.08,
+                min_leg_notional=min_leg,
+                gross_target=cfg_gross,
+                max_single=cfg_max_single,
+                current_signs=cur_signs,
+                sticky_boost=1.35,
+                min_notional_by_coin=min_notional_map,
             )
             if adapted:
                 eff_targets = {
@@ -1882,6 +1909,8 @@ class LiveStrategyEngine:
             fbm = str(meta_info.get("factor_beta_mode") or "").strip()
             fbm_tag = f" 残差β={fbm}" if fbm else ""
             meta_tag = f" · {vc}币 {slots}槽/{reb}h Δβ={nb:+.2f}{fbm_tag}"
+        if s.allocated_capital > 0 and min_leg < 25.0:
+            meta_tag += f" · 小资金适配(${min_leg:.0f}/腿)"
         if skipped_cnt > 0:
             meta_tag += f" · 已过滤{skipped_cnt}非交易币"
 

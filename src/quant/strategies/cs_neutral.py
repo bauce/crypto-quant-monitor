@@ -569,6 +569,20 @@ def generate_cs_neutral_weights(
     return pd.DataFrame(out_mat, index=w_df.index, columns=w_df.columns)
 
 
+def resolve_cs_min_leg_notional(allocated_capital: float) -> float:
+    """Adaptive per-leg USD floor so small accounts keep ~20-24 diversified legs.
+
+    Binance altcoin USDT-M perp MIN_NOTIONAL is ~$5; a $10 floor on <$1,200 accounts
+    preserves 2x exchange safety headroom while avoiding the 4-8 leg concentration trap.
+    """
+    cap = float(allocated_capital or 0.0)
+    if cap <= 0.0 or cap >= 2000.0:
+        return 25.0
+    if cap < 1200.0:
+        return 10.0
+    return 15.0
+
+
 def adapt_weights_for_capital(
     weights_row: dict[str, float],
     allocated_capital: float,
@@ -577,29 +591,96 @@ def adapt_weights_for_capital(
     min_leg_notional: float = 25.0,
     gross_target: float = 1.0,
     max_single: float = 0.08,
+    current_signs: dict[str, int] | None = None,
+    sticky_boost: float = 1.35,
+    min_notional_by_coin: dict[str, float] | None = None,
 ) -> dict[str, float]:
-    """Prune thin tails so every non-zero leg meets `min_leg_notional` while staying neutral."""
+    """Prune thin tails so every non-zero leg meets `min_leg_notional` while staying neutral.
+
+    Supports optional ``min_notional_by_coin`` pre-filtering (e.g. excluding BTC $105 / ETH $21
+    on small accounts before neutralization so live order submission never drops legs) and
+    optional ``current_signs`` incumbent-priority hysteresis (``sticky_boost``) to suppress
+    rank-boundary ping-pong turnover without altering raw factor signal weights.
+    """
     if allocated_capital <= 0.0 or not weights_row:
         return {}
 
+    min_leg = max(5.0, float(min_leg_notional))
     clean = {k: float(v) for k, v in weights_row.items() if math.isfinite(v) and abs(v) > 1e-6}
     if not clean:
         return {}
+    pre_filter_count = len(clean)
 
-    pos = sorted(((k, v) for k, v in clean.items() if v > 0.0), key=lambda x: x[1], reverse=True)
-    neg = sorted(((k, v) for k, v in clean.items() if v < 0.0), key=lambda x: x[1])
+    if min_notional_by_coin:
+        # Drop coins whose exchange min notional exceeds the single-leg cap, and in
+        # small-capital mode (<$25/leg) also exclude symbols whose exchange floor
+        # exceeds min_leg (e.g. BTC $105, ETH $21) so live order submission never drops legs.
+        max_leg_cap = max(min_leg, float(allocated_capital) * float(max_single))
+        eff_floor_cap = min_leg if min_leg < 25.0 else max_leg_cap
+        filtered = {
+            c: v
+            for c, v in clean.items()
+            if float(min_notional_by_coin.get(c, 5.5)) <= eff_floor_cap + 1e-6
+        }
+        if (
+            sum(1 for v in filtered.values() if v > 0.0) >= 2
+            and sum(1 for v in filtered.values() if v < 0.0) >= 2
+        ):
+            clean = filtered
+        else:
+            clean = {
+                c: v
+                for c, v in clean.items()
+                if float(min_notional_by_coin.get(c, 5.5)) <= max_leg_cap + 1e-6
+            }
+        if not clean:
+            return {}
+
+    # 15% headroom so weighted/neutralized allocations clear min_leg without immediate re-prune
+    k_cap = max(2, int((allocated_capital * gross_target * 0.5) // (min_leg * 1.15)))
+    raw_pos_cnt = sum(1 for v in clean.values() if v > 0.0)
+    raw_neg_cnt = sum(1 for v in clean.values() if v < 0.0)
+    need_prune = (
+        raw_pos_cnt > k_cap
+        or raw_neg_cnt > k_cap
+        or any(abs(v) * allocated_capital < min_leg for v in clean.values())
+    )
+
+    held = current_signs or {}
+    boost = max(1.0, float(sticky_boost))
+
+    def _rank_key(item: tuple[str, float]) -> float:
+        coin, val = item
+        mult = boost if (held.get(coin, 0) * val > 0.0) else 1.0
+        return abs(val) * mult
+
+    pos = sorted(((k, v) for k, v in clean.items() if v > 0.0), key=_rank_key, reverse=True)
+    neg = sorted(((k, v) for k, v in clean.items() if v < 0.0), key=_rank_key, reverse=True)
     if not pos or not neg:
         return {}
 
-    min_leg = max(5.0, min_leg_notional)
-    # 15% headroom so weighted/neutralized allocations clear min_leg without immediate re-prune
-    k_cap = max(2, int((allocated_capital * gross_target * 0.5) // (min_leg * 1.15)))
-    need_prune = (
-        len(pos) > k_cap
-        or len(neg) > k_cap
-        or any(abs(v) * allocated_capital < min_leg for _, v in clean.items())
-    )
     if not need_prune:
+        need_reneutralize = bool(min_notional_by_coin and len(clean) < pre_filter_count)
+        if not need_reneutralize and betas:
+            raw_net_b = abs(sum(v * float(betas.get(c, 1.0)) for c, v in clean.items()))
+            if raw_net_b > 0.03 * float(gross_target):
+                need_reneutralize = True
+        if need_reneutralize:
+            sel_coins = [c for c, _ in pos + neg]
+            raw_arr = np.array([clean[c] for c in sel_coins], dtype=float)
+            beta_arr = (
+                np.array([float(betas.get(c, 1.0)) for c in sel_coins], dtype=float)
+                if betas
+                else None
+            )
+            w_arr = neutralize_weights(
+                raw_arr, betas=beta_arr, gross_target=gross_target, max_single=max_single
+            )
+            return {
+                c: float(w)
+                for c, w in zip(sel_coins, w_arr, strict=True)
+                if abs(w) > 1e-6
+            }
         return clean
 
     k_side = min(k_cap, len(pos), len(neg))
@@ -739,6 +820,8 @@ def compute_live_cs_neutral_targets(
         "last_bar_utc": last_ts.isoformat(),
         "rebal_every": cfg.rebal_every,
         "stagger_slots": cfg.stagger_slots,
+        "gross_target": cfg.gross_target,
+        "max_single": cfg.max_single,
         "active_factors": list(factors.keys()),
         "active_weights": norm_aw,
         "factor_beta_mode": cfg.factor_beta_mode,

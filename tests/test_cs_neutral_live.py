@@ -104,10 +104,10 @@ def test_small_capital_live_adaptation_avoids_sub_min_notional() -> None:
     changes = {k: 0.0 for k in prices}
 
     cs = next(s for s in engine.strategies if s.id == "cs-neutral-50")
-    cs.allocated_capital = 600.0
+    cs.allocated_capital = 200.0
     engine.toggle_strategy("cs-neutral-50", prices)
 
-    # 40 thin legs of 2.5% -> $15 each if unpruned; small-cap adapter must prune to >= ~$25/leg
+    # 40 thin legs of 2.5% -> $5 each if unpruned; small-cap adapter ($10 floor) must prune
     thin_targets: dict[str, float] = {}
     for i in range(20):
         thin_targets[f"ALT{i:02d}/USDT"] = 0.025
@@ -122,7 +122,7 @@ def test_small_capital_live_adaptation_avoids_sub_min_notional() -> None:
     assert cs.pro_legs
     assert len(cs.pro_legs) < 40
     notionals = [abs(q) * prices[sym] for sym, (q, _) in cs.pro_legs.items()]
-    assert min(notionals) >= 20.0
+    assert min(notionals) >= 9.5
     net_usd = sum(q * prices[sym] for sym, (q, _) in cs.pro_legs.items())
     assert abs(net_usd) < 5.0
 

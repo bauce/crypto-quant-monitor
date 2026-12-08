@@ -14,6 +14,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 from quant.backtest.metrics import deflated_sharpe_ratio
+from quant.strategies.cs_neutral import (
+    adapt_weights_for_capital,
+    resolve_cs_min_leg_notional,
+)
 from quant.web.live_engine import LiveStrategyEngine
 from quant.web.reconciler import PositionReconciler
 from quant.web.server import create_app
@@ -461,3 +465,101 @@ def test_strategy_params_api_validation_persistence_and_reset(tmp_path) -> None:
     assert r_reset.json()["customized"] is False
     assert state2._cs_neutral_cfg.factor_beta_mode == "kalman"
     assert state2._cs_neutral_cfg.rebal_every == 72
+
+
+# ---------------------------------------------------------------------------
+# Small-Capital Adaptive CS50 ($512 min_leg=$10, BTC/ETH pre-filter, sticky)
+# ---------------------------------------------------------------------------
+
+
+def test_cs50_small_capital_adaptive_pruning_prefilter_and_sticky() -> None:
+    assert resolve_cs_min_leg_notional(512.0) == 10.0
+    assert resolve_cs_min_leg_notional(1500.0) == 15.0
+    assert resolve_cs_min_leg_notional(5000.0) == 25.0
+
+    # 30-coin raw cross-sectional signal including BTC & ETH at top ranks
+    longs = ["BTC", "ETH"] + [f"L{i}" for i in range(13)]
+    shorts = [f"S{i}" for i in range(15)]
+    raw = {c: 0.035 - 0.001 * i for i, c in enumerate(longs)}
+    raw.update({c: -(0.035 - 0.001 * i) for i, c in enumerate(shorts)})
+    betas = {c: 1.0 + 0.02 * (i % 5) for i, c in enumerate(longs + shorts)}
+    min_notional_map = {"BTC": 105.0, "ETH": 21.0}
+
+    # On $512 with min_leg=$10: BTC ($105) & ETH ($21) pre-filtered, ~20+ diversified legs kept
+    adapted = adapt_weights_for_capital(
+        raw,
+        512.0,
+        betas=betas,
+        min_leg_notional=10.0,
+        gross_target=1.0,
+        max_single=0.08,
+        min_notional_by_coin=min_notional_map,
+    )
+    assert "BTC" not in adapted
+    assert "ETH" not in adapted
+    assert len(adapted) >= 16
+    assert abs(sum(adapted.values())) < 1e-4
+    assert all(abs(w) * 512.0 >= 10.0 - 1e-6 for w in adapted.values())
+
+    # On $5,000 with min_leg=$25: BTC & ETH are retained (no small-cap exclusion)
+    adapted_large = adapt_weights_for_capital(
+        raw,
+        5000.0,
+        betas=betas,
+        min_leg_notional=25.0,
+        gross_target=1.0,
+        max_single=0.08,
+        min_notional_by_coin=min_notional_map,
+    )
+    assert "BTC" in adapted_large and "ETH" in adapted_large
+
+    # Sticky incumbent priority: borderline held coin stays in instead of churning out
+    borderline = {
+        "A": 0.050,
+        "B": 0.045,
+        "C": 0.041,
+        "D": 0.040,  # incumbent just slightly below C
+        "X": -0.050,
+        "Y": -0.045,
+        "Z": -0.041,
+        "W": -0.040,
+    }
+    # At capital=$75, min_leg=$10 -> k_cap = int(37.5 // 11.5) = 3 per side
+    no_sticky = adapt_weights_for_capital(
+        borderline, 75.0, min_leg_notional=10.0, sticky_boost=1.0
+    )
+    with_sticky = adapt_weights_for_capital(
+        borderline,
+        75.0,
+        min_leg_notional=10.0,
+        current_signs={"D": 1, "W": -1},
+        sticky_boost=1.35,
+    )
+    assert "C" in no_sticky and "D" not in no_sticky
+    assert "D" in with_sticky and "W" in with_sticky
+
+    # Live engine _eval_cs_neutral activates small-capital tag and excludes BTC/ETH at $512
+    syms = [f"{c}/USDT" for c in longs + shorts]
+    prices = {s: 10.0 for s in syms}
+    prices["BTC/USDT"] = 80_000.0
+    prices["ETH/USDT"] = 3_000.0
+    engine = LiveStrategyEngine(syms)
+    cs = next(s for s in engine.strategies if s.id == "cs-neutral-50")
+    cs.status = "running"
+    cs.allocated_capital = 512.0
+    targets_q = {f"{c}/USDT": w for c, w in raw.items()}
+    engine.on_market_tick(
+        prices,
+        {s: 0.0 for s in syms},
+        cs_neutral_targets=targets_q,
+        cs_neutral_meta={
+            "valid_coins": 30,
+            "betas": betas,
+            "gross_target": 1.0,
+            "max_single": 0.08,
+        },
+    )
+    assert "BTC/USDT" not in cs.pro_legs
+    assert "ETH/USDT" not in cs.pro_legs
+    assert len(cs.pro_legs) >= 16
+    assert "小资金适配($10/腿)" in cs.signal_summary
