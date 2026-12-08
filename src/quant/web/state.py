@@ -968,6 +968,21 @@ class DashboardState:
         self._last_drift_check_ts: float = 0.0
         self._last_drift_alert_ts: float = 0.0
         self._cached_drift_status: dict[str, object] = {}
+        self._liq_warn_dist_pct: float = max(
+            5.0, float(os.getenv("QUANT_LIQ_WARN_DIST_PCT", "20.0") or 20.0)
+        )
+        self._liq_alert_dist_pct: float = max(
+            2.0, float(os.getenv("QUANT_LIQ_ALERT_DIST_PCT", "12.0") or 12.0)
+        )
+        self._liq_proximity_halted: bool = False
+        self._liq_risk_summary: dict[str, object] = {
+            "status": "OK",
+            "min_liq_dist_pct": None,
+            "warn_dist_pct": self._liq_warn_dist_pct,
+            "alert_dist_pct": self._liq_alert_dist_pct,
+            "at_risk_positions": [],
+            "last_liq_event": None,
+        }
         self._risk_guard = AccountRiskGuard()
         self._notifier = WebhookNotifier(proxy=self._proxy)
         self._user_ws: BinanceUserDataStream | None = None
@@ -2053,10 +2068,46 @@ class DashboardState:
             proxy=self._proxy,
             on_account_event=_on_acc,
             on_order_fill=_on_fill,
+            on_liquidation_event=self._on_liquidation_event,
             exchange_lock=self._exchange_io_lock,
             asset_price_lookup=self._lookup_asset_usd_price,
         )
         self._user_ws.start()
+
+    def _on_liquidation_event(self, ev: dict[str, object]) -> None:
+        """Immediately halt new entries and lock reconcile buyback on liquidation/ADL/margin."""
+        ev_type = str(ev.get("event_type") or "liquidation").lower()
+        detail = str(ev.get("detail") or "检测到交易所强平/ADL事件")
+        sym = str(ev.get("symbol") or "")
+        self._liq_risk_summary["last_liq_event"] = {
+            "event_type": ev_type,
+            "symbol": sym,
+            "detail": detail,
+            "at": _now_iso(),
+        }
+        self._risk_guard.trip_external(detail, kind=ev_type)
+        self._engine.risk_halted = True
+        self._account_dirty = True
+        self._trades_dirty = True
+        self._open_orders_dirty = True
+        self._last_error = f"⚠️ {detail}"
+        self._cached_drift_status = {}
+        self._last_drift_check_ts = 0.0
+        self._force_save_runtime_state()
+        self._invalidate_snapshot_cache()
+        real_cfg = self._risk_guard.config
+        if real_cfg.notify_alerts and real_cfg.webhook_url.strip():
+            self._notifier.notify_async(
+                real_cfg,
+                event_key=f"risk:liq:{ev_type}:{sym}",
+                title=f"🚨 交易所 {ev_type.upper()} 强平/减仓熔断",
+                message=(
+                    f"{detail}\n"
+                    "已立即锁定新开仓/加仓并禁止对账反向补仓，请人工核查仓位后再解除熔断。"
+                ),
+                level="ALERT",
+                min_interval_sec=30.0,
+            )
 
     def _stop_user_ws(self) -> None:
         if self._user_ws is not None:
@@ -2191,13 +2242,15 @@ class DashboardState:
                 if self._live_zero_eq_streak < 2 or (
                     self._cached_live_total_eq <= 0.0 and risk_now.peak_equity <= 0.0
                 ):
-                    self._engine.risk_halted = risk_now.tripped
+                    self._engine.risk_halted = bool(
+                        risk_now.tripped or self._liq_proximity_halted
+                    )
                     return
             else:
                 self._live_zero_eq_streak = 0
 
         risk_st, newly_tripped = self._risk_guard.evaluate(total_equity)
-        self._engine.risk_halted = risk_st.tripped
+        self._engine.risk_halted = bool(risk_st.tripped or self._liq_proximity_halted)
         if newly_tripped:
             # risk_st.config 里的 webhook_url 已脱敏，动作与推送必须取真实配置
             real_cfg = self._risk_guard.config
@@ -2327,11 +2380,86 @@ class DashboardState:
     def reset_risk_breaker(self) -> RiskStatus:
         cur_eq = self._current_risk_equity()
         self._live_zero_eq_streak = 0
+        self._liq_proximity_halted = False
+        self._liq_risk_summary["last_liq_event"] = None
         st = self._risk_guard.reset_breaker(cur_eq)
         self._engine.risk_halted = False
+        self._cached_drift_status = {}
+        self._last_drift_check_ts = 0.0
         self._force_save_runtime_state()
         self._invalidate_snapshot_cache()
         return st
+
+    def _evaluate_liquidation_proximity(
+        self, positions: list[PositionItem]
+    ) -> dict[str, object]:
+        """Monitor distance-to-liquidation on open futures legs and auto-halt on ALERT."""
+        min_dist: float | None = None
+        at_risk: list[dict[str, object]] = []
+        for p in positions:
+            if p.contracts <= 0.0 or p.mark_price <= 0.0 or p.liquidation_price <= 0.0:
+                continue
+            if p.side == "LONG":
+                dist_pct = max(0.0, ((p.mark_price - p.liquidation_price) / p.mark_price) * 100.0)
+            else:
+                dist_pct = max(0.0, ((p.liquidation_price - p.mark_price) / p.mark_price) * 100.0)
+            if min_dist is None or dist_pct < min_dist:
+                min_dist = dist_pct
+            if dist_pct <= self._liq_warn_dist_pct:
+                sev = "ALERT" if dist_pct <= self._liq_alert_dist_pct else "WARN"
+                at_risk.append(
+                    {
+                        "symbol": p.symbol,
+                        "side": p.side,
+                        "mark_price": p.mark_price,
+                        "liquidation_price": p.liquidation_price,
+                        "dist_pct": round(dist_pct, 2),
+                        "severity": sev,
+                    }
+                )
+
+        at_risk.sort(key=lambda x: float(x["dist_pct"]))  # type: ignore[arg-type]
+        if any(item["severity"] == "ALERT" for item in at_risk):
+            status = "ALERT"
+        elif any(item["severity"] == "WARN" for item in at_risk):
+            status = "WARN"
+        else:
+            status = "OK"
+
+        self._liq_proximity_halted = status == "ALERT"
+        self._engine.risk_halted = bool(
+            self._risk_guard.status().tripped or self._liq_proximity_halted
+        )
+        prev_liq_ev = self._liq_risk_summary.get("last_liq_event")
+        self._liq_risk_summary = {
+            "status": status,
+            "min_liq_dist_pct": round(min_dist, 2) if min_dist is not None else None,
+            "warn_dist_pct": self._liq_warn_dist_pct,
+            "alert_dist_pct": self._liq_alert_dist_pct,
+            "at_risk_positions": at_risk,
+            "last_liq_event": prev_liq_ev,
+        }
+        if status in ("WARN", "ALERT"):
+            real_cfg = self._risk_guard.config
+            if real_cfg.notify_alerts and real_cfg.webhook_url.strip():
+                top = at_risk[0]
+                self._notifier.notify_async(
+                    real_cfg,
+                    event_key=f"risk:liq_prox:{status}",
+                    title=f"{'🚨' if status == 'ALERT' else '⚠️'} 强平距离风险预警 ({status})",
+                    message=(
+                        f"{top['symbol']} ({top['side']}) 距离强平价仅剩 {top['dist_pct']}% "
+                        f"(标记价 {top['mark_price']} / 强平价 {top['liquidation_price']})\n"
+                        + (
+                            "已触发强平近距停开新仓保护（禁止开/加仓）"
+                            if status == "ALERT"
+                            else "请关注账户保证金率并防范插针"
+                        )
+                    ),
+                    level="ALERT" if status == "ALERT" else "WARN",
+                    min_interval_sec=1800.0 if status == "ALERT" else 3600.0,
+                )
+        return self._liq_risk_summary
 
     def sync_risk_baseline(self) -> RiskStatus:
         cur_eq = self._current_risk_equity()
@@ -4244,11 +4372,14 @@ class DashboardState:
         eq = account_equity
         if eq is None or eq <= 0.0:
             eq = self.current_available_capital()
-        return self._engine.compute_portfolio_exposure(
+        out = self._engine.compute_portfolio_exposure(
             prices,
             symbol_betas=symbol_betas,
             account_equity=eq if eq > 0.0 else None,
         )
+        out["min_liq_dist_pct"] = self._liq_risk_summary.get("min_liq_dist_pct")
+        out["liq_risk_status"] = self._liq_risk_summary.get("status", "OK")
+        return out
 
     def get_drift_monitor(self, days: int = 14) -> dict[str, object]:
         """Evaluate live execution & strategy drawdown drift against backtest envelopes."""
@@ -4367,6 +4498,40 @@ class DashboardState:
                 }
             )
 
+        liq_summary = dict(self._liq_risk_summary)
+        liq_status = str(liq_summary.get("status") or "OK")
+        at_risk_pos = liq_summary.get("at_risk_positions")
+        if liq_status in ("WARN", "ALERT") and isinstance(at_risk_pos, list) and at_risk_pos:
+            top = at_risk_pos[0]
+            if isinstance(top, dict):
+                alerts.append(
+                    {
+                        "code": "LIQ_PROXIMITY",
+                        "severity": liq_status,
+                        "detail": (
+                            f"{top.get('symbol')} ({top.get('side')}) 距强平价仅 "
+                            f"{top.get('dist_pct')}% "
+                            f"(预警线 {self._liq_warn_dist_pct:.0f}% / "
+                            f"停开新仓线 {self._liq_alert_dist_pct:.0f}%)"
+                        ),
+                    }
+                )
+        risk_st_now = self._risk_guard.status()
+        last_liq_ev = liq_summary.get("last_liq_event")
+        if risk_st_now.tripped and risk_st_now.trip_kind in ("liquidation", "adl", "margin_call"):
+            ev_detail = (
+                str(last_liq_ev.get("detail"))
+                if isinstance(last_liq_ev, dict) and last_liq_ev.get("detail")
+                else risk_st_now.trip_reason
+            )
+            alerts.append(
+                {
+                    "code": f"LIQ_EVENT:{risk_st_now.trip_kind.upper()}",
+                    "severity": "ALERT",
+                    "detail": f"{ev_detail}（已锁定新开仓与对账补仓）",
+                }
+            )
+
         if any(a["severity"] == "ALERT" for a in alerts):
             overall = "ALERT"
         elif any(a["severity"] == "WARN" for a in alerts):
@@ -4384,6 +4549,7 @@ class DashboardState:
             "high_friction_count": high_friction_count,
             "high_friction_symbols": high_friction_symbols,
             "strategy_drawdowns": strategy_drawdowns,
+            "liquidation_risk": liq_summary,
             "alerts": alerts,
         }
         self._cached_drift_status = result
@@ -5413,6 +5579,12 @@ class DashboardState:
                 delta = round(drift.expected_qty - drift.actual_qty, 4)
                 if abs(delta) <= 1e-6:
                     continue
+                if self._risk_guard.status().tripped or self._liq_proximity_halted:
+                    repair_msgs.append(
+                        f"熔断/强平保护生效中，已禁止对账反向补仓 {drift.symbol} "
+                        f"(差额 {delta:+.4f})"
+                    )
+                    continue
                 side = "buy" if delta > 0 else "sell"
                 target_sym = f"{drift.symbol}:USDT"
                 try:
@@ -5775,6 +5947,8 @@ class DashboardState:
                     self._save_runtime_state()
                 total_fees = round(self._live_account_fees + self._engine.total_strategy_fees, 2)
                 self._evaluate_risk_and_record(total_eq, total_fees)
+                if self._market_type == "future":
+                    self._evaluate_liquidation_proximity(positions)
                 self._maybe_alert_drift(now)
                 if self._tick_error is not None:
                     self._last_error = self._tick_error

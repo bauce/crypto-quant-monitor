@@ -855,3 +855,208 @@ def test_opposing_leg_trim_and_crashed_exit_min_notional_behavior() -> None:
     assert ex.orders[0][2] == 175.0
     assert ex.orders[0][3].get("reduceOnly") is True
     assert "VET/USDT" not in cs.pro_legs
+
+
+# ---------------------------------------------------------------------------
+# Liquidation / ADL Circuit Breaker + Reconcile Buyback Lock + Liq Proximity
+# ---------------------------------------------------------------------------
+
+
+def test_user_ws_detects_liquidation_adl_and_margin_call_events() -> None:
+    from quant.web.ws_feed import BinanceUserDataStream
+
+    events: list[dict[str, object]] = []
+    ws = BinanceUserDataStream(
+        object(),
+        on_liquidation_event=events.append,
+    )
+
+    # 1. ORDER_TRADE_UPDATE with LIQUIDATION / autoclose-
+    ws.ingest_event(
+        {
+            "e": "ORDER_TRADE_UPDATE",
+            "o": {
+                "s": "BTCUSDT",
+                "S": "SELL",
+                "o": "LIQUIDATION",
+                "ot": "LIMIT",
+                "c": "autoclose-1733600",
+                "X": "FILLED",
+                "x": "TRADE",
+                "i": "9001",
+                "z": "0.05",
+                "ap": "91000",
+                "rp": "-120.5",
+                "n": "0",
+                "N": "USDT",
+            },
+        }
+    )
+    assert events[-1]["event_type"] == "liquidation"
+    assert events[-1]["symbol"] == "BTC/USDT"
+
+    # 2. ORDER_TRADE_UPDATE with adl_autoclose
+    ws.ingest_event(
+        {
+            "e": "ORDER_TRADE_UPDATE",
+            "o": {
+                "s": "SOLUSDT",
+                "S": "BUY",
+                "o": "LIMIT",
+                "ot": "LIMIT",
+                "c": "adl_autoclose",
+                "X": "FILLED",
+                "x": "TRADE",
+                "i": "9002",
+                "z": "2.0",
+                "ap": "180.0",
+                "rp": "15.0",
+                "n": "0",
+                "N": "USDT",
+            },
+        }
+    )
+    assert events[-1]["event_type"] == "adl"
+    assert events[-1]["symbol"] == "SOL/USDT"
+
+    # 3. ACCOUNT_UPDATE with reason a.m == LIQUIDATION
+    ws.ingest_event(
+        {
+            "e": "ACCOUNT_UPDATE",
+            "a": {"m": "LIQUIDATION", "P": [{"s": "ETHUSDT"}]},
+        }
+    )
+    assert events[-1]["event_type"] == "liquidation"
+    assert events[-1]["symbol"] == "ETH/USDT"
+
+    # 4. MARGIN_CALL event
+    ret = ws.ingest_event(
+        {
+            "e": "MARGIN_CALL",
+            "p": [{"s": "BTCUSDT"}],
+        }
+    )
+    assert ret == "MARGIN_CALL"
+    assert events[-1]["event_type"] == "margin_call"
+    assert events[-1]["symbol"] == "BTC/USDT"
+
+
+def test_liquidation_event_trips_guard_blocks_reconcile_buyback_and_resets() -> None:
+    from quant.web.state import PositionItem
+
+    class _RepairMockEx:
+        def __init__(self) -> None:
+            self.orders: list[tuple[str, str, float, dict]] = []
+
+        def create_order(
+            self,
+            sym: str,
+            order_type: str,
+            side: str,
+            amount: float,
+            price: float | None = None,
+            params: dict | None = None,
+        ) -> dict[str, object]:
+            self.orders.append((sym, side, float(amount), dict(params or {})))
+            return {"id": "rep-1", "status": "closed"}
+
+    state = _demo_state()
+    ex = _RepairMockEx()
+    state._mode = "live"
+    state._exchange = ex  # type: ignore[assignment]
+    state._engine.testnet_order_enabled = True
+
+    cs = next(s for s in state._engine.strategies if s.id == "cs-neutral-50")
+    cs.status = "running"
+    cs.allocated_capital = 500.0
+    cs.pro_legs["BTC/USDT"] = (0.010, 50_000.0)
+    state._prices["BTC/USDT"] = 50_000.0
+
+    # Trigger liquidation event
+    state._on_liquidation_event(
+        {
+            "event_type": "liquidation",
+            "symbol": "BTC/USDT",
+            "detail": "BTC/USDT 触发交易所 LIQUIDATION 强平",
+        }
+    )
+    assert state._risk_guard.status().tripped is True
+    assert state._risk_guard.status().trip_kind == "liquidation"
+    assert state._engine.risk_halted is True
+
+    drift = state.get_drift_monitor(days=14)
+    assert drift["status"] == "ALERT"
+    assert any(a["code"] == "LIQ_EVENT:LIQUIDATION" for a in drift["alerts"])
+
+    # Simulate partial liquidation leaving 0.004 BTC instead of 0.010 -> QTY_OR_SIDE_DRIFT
+    # Even with repair=True, reconcile MUST NOT send a market buyback order while tripped!
+    positions = [
+        PositionItem(
+            symbol="BTC/USDT",
+            side="LONG",
+            contracts=0.004,
+            entry_price=50_000.0,
+            mark_price=50_000.0,
+            liquidation_price=42_000.0,
+            leverage=3,
+            unrealized_pnl=0.0,
+            margin_usdt=66.7,
+        )
+    ]
+    rep = state._run_reconcile(positions, repair=True)
+    assert ex.orders == []
+    assert any("禁止对账反向补仓" in msg for msg in rep.repaired_actions)
+
+    # Reset clears breaker & halt
+    st_after = state.reset_risk_breaker()
+    assert st_after.tripped is False
+    assert state._engine.risk_halted is False
+
+
+def test_liquidation_proximity_monitor_warns_halts_and_recovers() -> None:
+    from quant.web.state import PositionItem
+
+    state = _demo_state()
+    state._risk_guard.evaluate(10_000.0)
+
+    def _pos(mark: float, liq: float, side: str = "LONG") -> list[PositionItem]:
+        return [
+            PositionItem(
+                symbol="SOL/USDT",
+                side=side,
+                contracts=10.0,
+                entry_price=100.0,
+                mark_price=mark,
+                liquidation_price=liq,
+                leverage=3,
+                unrealized_pnl=0.0,
+                margin_usdt=333.0,
+            )
+        ]
+
+    # 30% away -> OK
+    res_ok = state._evaluate_liquidation_proximity(_pos(100.0, 70.0))
+    assert res_ok["status"] == "OK"
+    assert state._engine.risk_halted is False
+
+    # 16% away (<= 20%) -> WARN, still allowed to trade
+    res_warn = state._evaluate_liquidation_proximity(_pos(100.0, 84.0))
+    assert res_warn["status"] == "WARN"
+    assert res_warn["min_liq_dist_pct"] == 16.0
+    assert state._engine.risk_halted is False
+    assert state.get_drift_monitor()["status"] == "WARN"
+
+    # 8% away (<= 12%) -> ALERT, halts new entries and stays halted across equity eval
+    res_alert = state._evaluate_liquidation_proximity(_pos(100.0, 92.0))
+    assert res_alert["status"] == "ALERT"
+    assert state._engine.risk_halted is True
+    state._evaluate_risk_and_record(10_000.0, 0.0)
+    assert state._engine.risk_halted is True
+    drift = state.get_drift_monitor()
+    assert drift["status"] == "ALERT"
+    assert any(a["code"] == "LIQ_PROXIMITY" for a in drift["alerts"])
+
+    # Price recovers to 25% distance -> auto-clears proximity halt
+    res_rec = state._evaluate_liquidation_proximity(_pos(100.0, 75.0))
+    assert res_rec["status"] == "OK"
+    assert state._engine.risk_halted is False

@@ -28,7 +28,15 @@ def _today_ymd() -> str:
 
 WebhookType = Literal["auto", "feishu", "dingtalk", "wecom", "telegram", "generic"]
 TripAction = Literal["flatten_and_pause", "tiered", "halt_new_only"]
-TripKind = Literal["", "daily_loss", "total_dd", "zero_equity"]
+TripKind = Literal[
+    "",
+    "daily_loss",
+    "total_dd",
+    "zero_equity",
+    "liquidation",
+    "adl",
+    "margin_call",
+]
 
 # Sentinel embedded in masked secrets echoed back by GET APIs. If a save request
 # still contains it, the field is treated as "unchanged" and the stored secret
@@ -242,6 +250,17 @@ class AccountRiskGuard:
             self._last_daily_loss_pct = 0.0
             self._last_total_dd_pct = 0.0
             return self._build_status_locked()
+
+    def trip_external(self, reason: str, kind: str = "liquidation") -> tuple[RiskStatus, bool]:
+        """Force-trip circuit breaker on external exchange liquidation / ADL / margin-call."""
+        with self._lock:
+            norm_kind = str(kind or "liquidation")
+            newly_tripped = (not self._tripped) or (self._trip_kind != norm_kind)
+            self._tripped = True
+            self._trip_kind = norm_kind
+            self._tripped_at = _now_hms()
+            self._trip_reason = str(reason)
+            return self._build_status_locked(), newly_tripped
 
     def sync_baseline(self, current_equity: float) -> RiskStatus:
         """Recalibrate daily-start and peak equity after manual deposits/withdrawals."""

@@ -281,6 +281,7 @@ class BinanceUserDataStream:
         proxy: str | None = None,
         on_account_event: Callable[[], None] | None = None,
         on_order_fill: Callable[[dict[str, object]], None] | None = None,
+        on_liquidation_event: Callable[[dict[str, object]], None] | None = None,
         exchange_lock: threading.Lock | None = None,
         asset_price_lookup: Callable[[str], float] | None = None,
     ) -> None:
@@ -289,6 +290,7 @@ class BinanceUserDataStream:
         self._proxy = proxy.strip() if proxy and proxy.strip() else None
         self._on_account_event = on_account_event
         self._on_order_fill = on_order_fill
+        self._on_liquidation_event = on_liquidation_event
         self._exchange_lock = exchange_lock
         self._asset_price_lookup = asset_price_lookup
 
@@ -368,12 +370,68 @@ class BinanceUserDataStream:
         with self._lock:
             return self._connected
 
+    def _emit_liquidation(
+        self,
+        ev_type: str,
+        symbols: list[str],
+        detail: str,
+        extra: dict[str, object] | None = None,
+    ) -> None:
+        if self._on_liquidation_event is None:
+            return
+        payload: dict[str, object] = {
+            "event_type": ev_type,
+            "symbol": symbols[0] if symbols else "",
+            "symbols": symbols,
+            "detail": detail,
+        }
+        if extra:
+            payload.update(extra)
+        try:
+            self._on_liquidation_event(payload)
+        except Exception:  # noqa: BLE001
+            pass
+
     def ingest_event(self, payload: dict[str, object]) -> str | None:
         """Process a parsed Binance Futures user-data JSON payload."""
         raw_data = payload.get("data")
         data = raw_data if isinstance(raw_data, dict) else payload
         ev = str(data.get("e") or "")
+        if ev == "MARGIN_CALL":
+            raw_pos = data.get("p")
+            syms: list[str] = []
+            if isinstance(raw_pos, list):
+                for item in raw_pos:
+                    if isinstance(item, dict) and item.get("s"):
+                        syms.append(self._normalize_symbol(str(item["s"])))
+            self._emit_liquidation(
+                "margin_call",
+                syms,
+                f"Binance MARGIN_CALL 追保预警 ({', '.join(syms) or '全仓'})",
+            )
+            if self._on_account_event is not None:
+                try:
+                    self._on_account_event()
+                except Exception:  # noqa: BLE001
+                    pass
+            return "MARGIN_CALL"
+
         if ev == "ACCOUNT_UPDATE":
+            acct_obj = data.get("a")
+            if isinstance(acct_obj, dict):
+                reason = str(acct_obj.get("m") or "").strip().upper()
+                if reason in ("LIQUIDATION", "ADL"):
+                    raw_pos = acct_obj.get("P")
+                    syms = []
+                    if isinstance(raw_pos, list):
+                        for item in raw_pos:
+                            if isinstance(item, dict) and item.get("s"):
+                                syms.append(self._normalize_symbol(str(item["s"])))
+                    self._emit_liquidation(
+                        reason.lower(),
+                        syms,
+                        f"交易所触发 {reason} 强平/自动减仓事件 ({', '.join(syms) or '全仓'})",
+                    )
             if self._on_account_event is not None:
                 try:
                     self._on_account_event()
@@ -388,6 +446,33 @@ class BinanceUserDataStream:
                 exec_type = str(raw_o.get("x") or "").upper()
                 oid = str(raw_o.get("i") or "")
                 sym_norm = self._normalize_symbol(str(raw_o.get("s") or ""))
+                o_type = str(raw_o.get("o") or "").upper()
+                ot_type = str(raw_o.get("ot") or "").upper()
+                cid = str(raw_o.get("c") or "").lower()
+                is_adl = ("ADL" in (o_type, ot_type)) or cid.startswith("adl_autoclose")
+                is_liq = (not is_adl) and (
+                    ("LIQUIDATION" in (o_type, ot_type)) or cid.startswith("autoclose-")
+                )
+                if is_liq or is_adl:
+                    ev_kind = "adl" if is_adl else "liquidation"
+                    side_ev = str(raw_o.get("S") or "").upper()
+                    qty_ev = raw_o.get("z") or raw_o.get("l") or raw_o.get("q") or 0
+                    px_ev = raw_o.get("ap") or raw_o.get("L") or raw_o.get("p") or 0
+                    rp_ev = raw_o.get("rp") or 0
+                    self._emit_liquidation(
+                        ev_kind,
+                        [sym_norm] if sym_norm else [],
+                        (
+                            f"{sym_norm} 触发交易所 {ev_kind.upper()} 强平/减仓 "
+                            f"({side_ev} qty={qty_ev} px={px_ev} rp={rp_ev})"
+                        ),
+                        extra={
+                            "side": side_ev,
+                            "qty": qty_ev,
+                            "price": px_ev,
+                            "realized_pnl": rp_ev,
+                        },
+                    )
                 is_trade = (exec_type == "TRADE") or (exec_type == "" and status == "FILLED")
 
                 emit_fill = False
