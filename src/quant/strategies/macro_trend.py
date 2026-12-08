@@ -49,6 +49,12 @@ class MacroTrendConfig(BaseModel):
     max_gross_leverage: float = Field(default=1.25, gt=0.1, le=5.0)
     max_single_weight: float = Field(default=0.65, gt=0.05, le=2.0)
     rebalance_every: int = Field(default=24, ge=1, description="UTC rebalance cadence in 1h bars.")
+    stagger_slots: int = Field(
+        default=2,
+        ge=1,
+        le=4,
+        description="UTC-offset staggered rebalance slots (2 = 00/12 UTC half-tranches).",
+    )
     turnover_buffer: float = Field(default=0.05, ge=0.0, le=0.5)
     bars_per_day: int = Field(default=24, gt=0)
 
@@ -147,23 +153,29 @@ def generate_macro_trend_weights(
     epoch = pd.Timestamp("1970-01-01", tz=closes.index.tz)
     epoch_h = ((closes.index - epoch) // pd.Timedelta(hours=1)).to_numpy(dtype=np.int64)
     arr = raw_w.to_numpy(dtype=float)
-    out = np.zeros_like(arr)
-    cur = np.zeros(arr.shape[1], dtype=float)
 
-    for t in range(warmup, len(arr)):
-        tgt = arr[t]
-        exit_mask = (tgt == 0.0) & (cur != 0.0)
-        if np.any(exit_mask):
-            cur = np.where(exit_mask, 0.0, cur)
-        if int(epoch_h[t]) % cfg.rebalance_every == 0:
-            diff = np.abs(tgt - cur)
-            flip = np.sign(tgt) != np.sign(cur)
-            cur = np.where((diff >= cfg.turnover_buffer) | flip, tgt, cur)
-            g_cur = float(np.sum(np.abs(cur)))
-            if g_cur > cfg.max_gross_leverage:
-                cur = cur * (cfg.max_gross_leverage / g_cur)
-        out[t] = cur
+    n_slots = max(1, min(int(cfg.stagger_slots), int(cfg.rebalance_every)))
+    step_off = max(1, cfg.rebalance_every // n_slots)
+    slot_outs = np.zeros((n_slots, arr.shape[0], arr.shape[1]), dtype=float)
 
+    for s_idx in range(n_slots):
+        off = (s_idx * step_off) % cfg.rebalance_every
+        cur = np.zeros(arr.shape[1], dtype=float)
+        for t in range(warmup, len(arr)):
+            tgt = arr[t]
+            exit_mask = (tgt == 0.0) & (cur != 0.0)
+            if np.any(exit_mask):
+                cur = np.where(exit_mask, 0.0, cur)
+            if int(epoch_h[t]) % cfg.rebalance_every == off:
+                diff = np.abs(tgt - cur)
+                flip = np.sign(tgt) != np.sign(cur)
+                cur = np.where((diff >= cfg.turnover_buffer) | flip, tgt, cur)
+                g_cur = float(np.sum(np.abs(cur)))
+                if g_cur > cfg.max_gross_leverage:
+                    cur = cur * (cfg.max_gross_leverage / g_cur)
+            slot_outs[s_idx, t] = cur
+
+    out = slot_outs.mean(axis=0)
     return pd.DataFrame(out, index=closes.index, columns=coins, dtype=float)
 
 
@@ -187,6 +199,8 @@ def compute_live_macro_trend_targets(
             "net_exposure": 0.0,
             "btc_regime": "unknown",
             "short_scale": float(cfg.short_scale),
+            "stagger_slots": int(cfg.stagger_slots),
+            "rebalance_every": int(cfg.rebalance_every),
             "last_bar_utc": closes.index[-1].isoformat() if not closes.empty else None,
             "reason": "insufficient_data",
         }
@@ -229,6 +243,8 @@ def compute_live_macro_trend_targets(
         "net_exposure": round(net_exp, 4),
         "btc_regime": btc_regime,
         "short_scale": float(cfg.short_scale),
+        "stagger_slots": int(cfg.stagger_slots),
+        "rebalance_every": int(cfg.rebalance_every),
         "last_bar_utc": last_ts.isoformat(),
         "reason": "ok" if gross > 1e-6 else "flat_cash",
     }

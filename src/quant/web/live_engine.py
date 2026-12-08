@@ -1987,7 +1987,9 @@ class LiveStrategyEngine:
             reg = str(meta_info.get("btc_regime", "unknown"))
             reg_cn = "多头" if reg == "bull" else "熊市防守" if reg == "bear" else "未知"
             ss = float(meta_info.get("short_scale", 0.4) or 0.4)
-            meta_tag = f" · {vc}主流 BTC={reg_cn} 空系数={ss:.2f}"
+            slots = int(meta_info.get("stagger_slots", 2) or 2)
+            reb = int(meta_info.get("rebalance_every", 24) or 24)
+            meta_tag = f" · {vc}主流 {slots}槽/{reb}h BTC={reg_cn} 空系数={ss:.2f}"
 
         self._eval_futures_pro(
             s,

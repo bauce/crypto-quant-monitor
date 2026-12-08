@@ -253,6 +253,7 @@ def _build_macro_trend_cfg_from_env() -> MacroTrendConfig:
         ("QUANT_MACRO_TARGET_VOL", "target_daily_vol", float),
         ("QUANT_MACRO_MAX_GROSS", "max_gross_leverage", float),
         ("QUANT_MACRO_REBAL_EVERY", "rebalance_every", int),
+        ("QUANT_MACRO_STAGGER_SLOTS", "stagger_slots", int),
     )
     for env_key, field_name, caster in specs:
         raw_val = os.getenv(env_key, "").strip()
@@ -558,6 +559,15 @@ _STRATEGY_PARAM_SCHEMAS: tuple[dict[str, object], ...] = (
                 "min": 6,
                 "max": 72,
                 "step": 6,
+            },
+            {
+                "key": "stagger_slots",
+                "label": "交错再平衡槽位数",
+                "hint": "范围 1 ~ 4（默认 2 槽 = UTC 00/12 点半仓交错，平滑日线时点波动）",
+                "kind": "int",
+                "min": 1,
+                "max": 4,
+                "step": 1,
             },
             {
                 "key": "turnover_buffer",
@@ -1433,6 +1443,7 @@ class DashboardState:
                 "target_daily_vol": cfg_m.target_daily_vol,
                 "max_gross_leverage": cfg_m.max_gross_leverage,
                 "rebalance_every": cfg_m.rebalance_every,
+                "stagger_slots": cfg_m.stagger_slots,
                 "turnover_buffer": cfg_m.turnover_buffer,
             }
         if group_id == "futures-pro-v4":
@@ -1480,6 +1491,7 @@ class DashboardState:
                 "target_daily_vol": cfg_m.target_daily_vol,
                 "max_gross_leverage": cfg_m.max_gross_leverage,
                 "rebalance_every": cfg_m.rebalance_every,
+                "stagger_slots": cfg_m.stagger_slots,
                 "turnover_buffer": cfg_m.turnover_buffer,
             }
         if group_id == "futures-pro-v4":

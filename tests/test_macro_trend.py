@@ -157,7 +157,7 @@ def test_macro_trend_live_engine_execution_coexistence_and_env(
     assert mt_e.pro_legs["BTC/USDT"][0] > 0
     assert mt_e.pro_legs["SOL/USDT"][0] > 0
     assert cs_e.pro_legs["SOL/USDT"][0] < 0
-    assert "4主流 BTC=多头 空系数=0.40" in mt_e.signal_summary
+    assert "4主流 2槽/24h BTC=多头 空系数=0.40" in mt_e.signal_summary
 
     # SOL legs net to 0 (MacroTrend +0.25 vs CS50 -0.25) -> reconciler sees OK when exchange has
     # only BTC LONG & ETH LONG!
@@ -191,3 +191,49 @@ def test_macro_trend_live_engine_execution_coexistence_and_env(
     assert _build_macro_trend_cfg_from_env().short_scale == pytest.approx(0.50)
     monkeypatch.setenv("QUANT_MACRO_SHORT_SCALE", "bad")
     assert _build_macro_trend_cfg_from_env().short_scale == pytest.approx(0.40)
+
+
+def test_macro_trend_stagger_slots_causality_and_bounds() -> None:
+    from fastapi.testclient import TestClient
+
+    from quant.web.server import create_app
+
+    panel = _make_majors_panel(n_bars=1500, seed=31)
+    for slots in (2, 3):
+        cfg = MacroTrendConfig(stagger_slots=slots)
+
+        def _sig_fn(sub: dict[str, pd.DataFrame], *, _c: MacroTrendConfig = cfg) -> pd.DataFrame:
+            return generate_macro_trend_weights(sub, _c)
+
+        assert verify_zero_lookahead(_sig_fn, panel, cutoff_ratio=0.82)
+        assert verify_extension_invariance(_sig_fn, panel, cut_fracs=(0.78, 0.88))
+
+        w = generate_macro_trend_weights(panel, cfg)
+        assert float(w.abs().sum(axis=1).max()) <= cfg.max_gross_leverage + 1e-9
+
+    _, meta = compute_live_macro_trend_targets(panel, MacroTrendConfig())
+    assert meta["stagger_slots"] == 2
+    assert meta["rebalance_every"] == 24
+
+    state = DashboardState(
+        enable_public_market_fetch=False,
+        auto_load_saved=False,
+        enable_background_worker=False,
+        enable_ws_feed=False,
+    )
+    client = TestClient(create_app(state))
+    assert (
+        client.post(
+            "/api/strategies/macro-trend-majors/params",
+            json={"params": {"stagger_slots": 3}},
+        ).status_code
+        == 200
+    )
+    assert state._macro_trend_cfg.stagger_slots == 3
+    assert (
+        client.post(
+            "/api/strategies/macro-trend-majors/params",
+            json={"params": {"stagger_slots": 5}},
+        ).status_code
+        == 400
+    )
