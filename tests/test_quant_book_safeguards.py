@@ -563,3 +563,55 @@ def test_cs50_small_capital_adaptive_pruning_prefilter_and_sticky() -> None:
     assert "ETH/USDT" not in cs.pro_legs
     assert len(cs.pro_legs) >= 16
     assert "小资金适配($10/腿)" in cs.signal_summary
+
+
+def test_macro_trend_backfills_past_1000_bar_exchange_cap(monkeypatch, tmp_path) -> None:
+    """When exchange caps fetch_ohlcv at 1000 bars and no parquet exists, MacroTrend still warms."""
+    import time
+
+    monkeypatch.chdir(tmp_path)  # No local data/raw/futures parquet files
+
+    now_h_ms = (int(time.time()) // 3600) * 3_600_000
+
+    class _Capped1000Exchange:
+        def fetch_ohlcv(
+            self,
+            symbol: str,
+            timeframe: str = "1h",
+            since: int | None = None,
+            limit: int = 1000,
+        ) -> list[list[float]]:
+            eff_lim = min(int(limit), 1000)
+            if since is None:
+                start_ms = now_h_ms - (eff_lim - 1) * 3_600_000
+            else:
+                start_ms = int(since)
+            rows: list[list[float]] = []
+            for i in range(eff_lim):
+                ts = start_ms + i * 3_600_000
+                px = 100.0 * (1.0003**i)
+                rows.append([ts, px, px * 1.002, px * 0.998, px, 1000.0])
+            return rows
+
+    state = DashboardState(
+        seed=11,
+        enable_public_market_fetch=True,
+        enable_ws_feed=False,
+        database_url="sqlite://",
+        auto_load_saved=False,
+        enable_background_worker=False,
+    )
+    mt = next(s for s in state._engine.strategies if s.id == "macro-trend-majors")
+    mt.status = "running"
+    mt.allocated_capital = 1000.0
+    state._futures_pro_cfg = state._futures_pro_cfg.model_copy(update={"crowding_scope": "off"})
+    monkeypatch.setattr(state, "_get_futures_public_exchange", lambda: _Capped1000Exchange())
+
+    state._refresh_futures_pro_targets_async()
+    deadline = time.monotonic() + 10.0
+    while state._futures_pro_fetching and time.monotonic() < deadline:
+        time.sleep(0.05)
+
+    assert len(state._ohlcv_1h_cache["BTC"]) >= 1400
+    assert state._macro_trend_meta.get("reason") == "ok"
+    assert len(state._macro_trend_targets) == 4

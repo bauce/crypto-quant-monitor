@@ -2882,6 +2882,41 @@ class DashboardState:
                                     df = df.tail(2000)
                                 else:
                                     df = fresh
+                            # MacroTrend needs >=1081 closed 1h bars; ccxt/exchange often caps
+                            # single fetch_ohlcv at 1000 bars -> one paginated backfill page
+                            # gets ~1450 bars immediately without needing local parquet files.
+                            if (
+                                coin in MACRO_TREND_MAJORS
+                                and df is not None
+                                and 0 < len(df) < 1200
+                            ):
+                                first_ms = int(df.index[0].timestamp() * 1000)
+                                older_since = first_ms - 500 * 3_600_000
+                                older_bars = ex.fetch_ohlcv(
+                                    f"{sym}:USDT",
+                                    timeframe="1h",
+                                    since=older_since,
+                                    limit=500,
+                                )
+                                if older_bars:
+                                    older_df = pd.DataFrame(
+                                        older_bars,
+                                        columns=[
+                                            "timestamp",
+                                            "open",
+                                            "high",
+                                            "low",
+                                            "close",
+                                            "volume",
+                                        ],
+                                    )
+                                    older_df["timestamp"] = pd.to_datetime(
+                                        older_df["timestamp"], unit="ms", utc=True
+                                    )
+                                    older_df = older_df.set_index("timestamp").sort_index()
+                                    df = pd.concat([older_df, df])
+                                    df = df[~df.index.duplicated(keep="last")].sort_index()
+                                    df = df.tail(2000)
                         except Exception:  # noqa: BLE001
                             pass
 
