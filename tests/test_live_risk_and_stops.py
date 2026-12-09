@@ -16,6 +16,7 @@ from quant.strategies.futures_pro import (
     compute_live_chandelier_stops,
 )
 from quant.web.live_engine import LiveStrategyEngine
+from quant.web.reconciler import PositionReconciler
 from quant.web.risk_notify import AccountRiskGuard, RiskConfig
 from quant.web.server import create_app
 from quant.web.state import DEFAULT_SYMBOLS, DashboardState, PositionItem
@@ -383,3 +384,89 @@ def test_tiered_risk_breaker_escalation_and_baseline_sync(
     assert sync_json["peak_equity"] == pytest.approx(5_000.0)
     assert sync_json["daily_loss_pct"] == 0.0
     assert sync_json["total_dd_pct"] == 0.0
+
+
+def test_reconciler_never_wipes_inflight_or_recently_completed_async_orders() -> None:
+    import threading
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    class _BlockingExchange:
+        def fetch_open_orders(self, symbol=None):  # type: ignore[no-untyped-def]
+            return []
+
+        def create_order(self, sym, order_type, side, amount, price=None, params=None):  # type: ignore[no-untyped-def]
+            entered.set()
+            release.wait(timeout=5.0)
+            return {
+                "id": "async-ord-1",
+                "status": "closed",
+                "filled": float(amount),
+                "average": 100.0,
+            }
+
+    prices = {sym: 100.0 for sym in DEFAULT_SYMBOLS}
+    changes = {sym: 0.0 for sym in DEFAULT_SYMBOLS}
+    engine = LiveStrategyEngine(DEFAULT_SYMBOLS)
+    engine.testnet_order_enabled = True
+    engine.use_maker_orders = False
+
+    cs = next(s for s in engine.strategies if s.id == "cs-neutral-50")
+    cs.allocated_capital = 2_000.0
+    engine.toggle_strategy("cs-neutral-50", prices)
+
+    targets = {
+        "SOL/USDT": 0.05,
+        "ETH/USDT": -0.05,
+    }
+    meta = {"valid_coins": 50, "net_beta": 0.0, "stagger_slots": 3, "rebal_every": 72}
+    engine.on_market_tick(
+        prices,
+        changes,
+        cs_neutral_targets=targets,
+        cs_neutral_meta=meta,
+        exchange=_BlockingExchange(),  # type: ignore[arg-type]
+        is_sandbox=True,
+    )
+    assert entered.wait(timeout=2.0)
+
+    # Even if last_trade_mono is aged out (>120s), in-flight async orders must protect legs
+    # in BOTH PositionReconciler and sync_missing_exchange_positions.
+    cs.last_trade_mono = 0.0
+    inflight = engine.get_inflight_order_symbols(grace_sec=60.0)
+    assert "SOL/USDT" in inflight
+    assert "ETH/USDT" in inflight
+
+    rec = PositionReconciler()
+    r1 = rec.reconcile(engine.strategies, [], prices, open_order_symbols=inflight)
+    r2 = rec.reconcile(engine.strategies, [], prices, open_order_symbols=inflight)
+    assert r1.drifts == []
+    assert r2.confirmed_missing_symbols == []
+    assert engine.sync_missing_exchange_positions(["SOL/USDT", "ETH/USDT"], prices) == []
+    assert set(cs.pro_legs.keys()) == {"SOL/USDT", "ETH/USDT"}
+
+    # Unblock the exchange order threads and wait for completion
+    release.set()
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        with engine._lock:
+            if not engine._inflight_orders:
+                break
+        time.sleep(0.01)
+
+    # Within the 60s post-completion grace window, legs are still protected from wipeout
+    cs.last_trade_mono = 0.0
+    grace_syms = engine.get_inflight_order_symbols(grace_sec=60.0)
+    assert "SOL/USDT" in grace_syms
+    assert engine.sync_missing_exchange_positions(["SOL/USDT"], prices) == []
+    assert "SOL/USDT" in cs.pro_legs
+
+    # Once aged past the 60s post-completion grace window, genuinely missing legs can sync
+    with engine._lock:
+        for k in list(engine._recent_order_done_mono.keys()):
+            engine._recent_order_done_mono[k] = time.monotonic() - 120.0
+    assert "SOL/USDT" not in engine.get_inflight_order_symbols(grace_sec=60.0)
+    actions = engine.sync_missing_exchange_positions(["SOL/USDT"], prices)
+    assert len(actions) == 1
+    assert "SOL/USDT" not in cs.pro_legs

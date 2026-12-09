@@ -341,6 +341,8 @@ class LiveStrategyEngine:
         self._strategy_generations: dict[str, int] = {}
         self._close_inflight: set[str] = set()
         self._carry_inflight: bool = False
+        self._inflight_orders: dict[tuple[str, str], int] = {}
+        self._recent_order_done_mono: dict[tuple[str, str], float] = {}
         # Tracks partial/terminal fill history per order_id to prevent double-count
         # while allowing terminal fills to supersede partial chunks.
         self._applied_fill_state: dict[str, dict[str, float | bool]] = {}
@@ -771,6 +773,8 @@ class LiveStrategyEngine:
             self._strategy_generations.clear()
             self._close_inflight.clear()
             self._carry_inflight = False
+            self._inflight_orders.clear()
+            self._recent_order_done_mono.clear()
             self._applied_fill_state.clear()
             self._order_id_aliases.clear()
             self._symbol_open_quarantine.clear()
@@ -798,6 +802,57 @@ class LiveStrategyEngine:
         self._strategy_generations[strategy_id] = (
             self._strategy_generations.get(strategy_id, 0) + 1
         )
+
+    def _mark_order_inflight_locked(
+        self, strategy_id: str, symbol: str
+    ) -> Callable[[], None]:
+        """Track an async exchange order until completion + post-fill grace window."""
+        key = (strategy_id, symbol)
+        self._inflight_orders[key] = self._inflight_orders.get(key, 0) + 1
+        done_flag = [False]
+
+        def _done() -> None:
+            with self._lock:
+                if done_flag[0]:
+                    return
+                done_flag[0] = True
+                rem = self._inflight_orders.get(key, 0) - 1
+                if rem <= 0:
+                    self._inflight_orders.pop(key, None)
+                else:
+                    self._inflight_orders[key] = rem
+                self._recent_order_done_mono[key] = time.monotonic()
+
+        return _done
+
+    def _is_symbol_order_pending_locked(
+        self,
+        strategy_id: str,
+        symbol: str,
+        now: float,
+        grace_sec: float = 60.0,
+    ) -> bool:
+        if self._inflight_orders.get((strategy_id, symbol), 0) > 0:
+            return True
+        if any(sym == symbol and cnt > 0 for (_sid, sym), cnt in self._inflight_orders.items()):
+            return True
+        done_ts = self._recent_order_done_mono.get((strategy_id, symbol), 0.0)
+        return done_ts > 0.0 and (now - done_ts) < grace_sec
+
+    def get_inflight_order_symbols(self, grace_sec: float = 60.0) -> set[str]:
+        """Return symbols with active async orders or within post-completion grace."""
+        now = time.monotonic()
+        prune_before = now - max(grace_sec, 180.0)
+        with self._lock:
+            syms: set[str] = {
+                sym for (_sid, sym), cnt in self._inflight_orders.items() if cnt > 0
+            }
+            for key, done_ts in list(self._recent_order_done_mono.items()):
+                if done_ts <= prune_before:
+                    self._recent_order_done_mono.pop(key, None)
+                elif done_ts > 0.0 and (now - done_ts) < grace_sec:
+                    syms.add(key[1])
+            return syms
 
     def _close_strategy_positions_locked(
         self,
@@ -2533,6 +2588,11 @@ class LiveStrategyEngine:
             )
             post_side: Literal["BUY", "SELL"] = "BUY" if new_qty > 0 else "SELL"
             post_qty = abs(new_qty)
+            on_done = (
+                self._mark_order_inflight_locked(s.id, sym)
+                if (send_order and exchange is not None)
+                else None
+            )
             status = self._dispatch_testnet_order(
                 exchange,
                 send_order,
@@ -2561,6 +2621,7 @@ class LiveStrategyEngine:
                 on_maker_attempt=self._forward_maker_attempt,
                 stop_order_tag=self._stop_tag_for(s.id),
                 on_order_id=_on_oid,
+                on_complete=on_done,
                 should_abort_fallback=lambda _sid=s.id, _g=strat_gen: (
                     self._strategy_generations.get(_sid, 0) != _g
                 ),
@@ -2685,6 +2746,11 @@ class LiveStrategyEngine:
 
         eff_lev = self.leverage if self.market_type == "future" else 1
         acct_reduce_only = self._is_account_reduce_only_locked(s.id, sym, signed_qty, 0.0)
+        on_done = (
+            self._mark_order_inflight_locked(s.id, sym)
+            if (send_order and exchange is not None)
+            else None
+        )
         status = self._dispatch_testnet_order(
             exchange,
             send_order,
@@ -2705,6 +2771,7 @@ class LiveStrategyEngine:
             on_exec_fail=on_fail_cb,
             stop_order_tag=self._stop_tag_for(s.id),
             on_order_id=_on_oid,
+            on_complete=on_done,
         )
         rec = LiveLogRecord(
             timestamp=format_md_hms(),
@@ -4209,10 +4276,12 @@ class LiveStrategyEngine:
         now = time.monotonic()
         with self._lock:
             for s in self._strategies:
-                if s.last_trade_mono > 0 and (now - s.last_trade_mono) < 45.0:
+                if s.last_trade_mono > 0 and (now - s.last_trade_mono) < 120.0:
                     continue
                 for sym in list(s.pro_legs.keys()):
                     if sym not in missing_set:
+                        continue
+                    if self._is_symbol_order_pending_locked(s.id, sym, now, grace_sec=60.0):
                         continue
                     signed_qty, entry_p = s.pro_legs.pop(sym)
                     s.pro_stop_cooldowns[sym] = (
@@ -4261,6 +4330,8 @@ class LiveStrategyEngine:
                     if s.id == "funding-btc" and s.pos_side > 0:
                         continue
                     sym = s.pos_symbol
+                    if self._is_symbol_order_pending_locked(s.id, sym, now, grace_sec=60.0):
+                        continue
                     cur_p = prices.get(sym, s.entry_price)
                     stop_slip_bps = round(max(8.0, 2.0 * self._estimate_slip_bps(sym)), 2)
                     slip_ratio = stop_slip_bps / 10_000.0
@@ -4379,6 +4450,11 @@ class LiveStrategyEngine:
         hard_sl = 0.0
         if self.hard_stop_enabled:
             hard_sl = 0.015 if s.id == "whale-flow-pro" else 0.02
+        on_done = (
+            self._mark_order_inflight_locked(s.id, symbol)
+            if (send_order and exchange is not None)
+            else None
+        )
         status = self._dispatch_testnet_order(
             exchange,
             send_order,
@@ -4400,6 +4476,7 @@ class LiveStrategyEngine:
             on_alert=self._handle_stop_alert,
             stop_order_tag=self._stop_tag_for(s.id),
             on_order_id=_on_oid,
+            on_complete=on_done,
         )
         rec = LiveLogRecord(
             timestamp=format_md_hms(),
@@ -4465,11 +4542,18 @@ class LiveStrategyEngine:
         is_async = bool(send_order and exchange is not None and not sync_exec)
         if is_async:
             self._close_inflight.add(s.id)
+        on_done = (
+            self._mark_order_inflight_locked(s.id, symbol)
+            if (send_order and exchange is not None)
+            else None
+        )
 
         def _on_complete() -> None:
             if is_async:
                 with self._lock:
                     self._close_inflight.discard(s.id)
+            if on_done is not None:
+                on_done()
 
         oid_box: list[str] = []
         log_box: list[LiveLogRecord] = []
@@ -4669,6 +4753,11 @@ class LiveStrategyEngine:
         s.trades_count += 1
         s.last_trade_mono = time.monotonic()
         eff_lev = self.leverage if self.market_type == "future" else 1
+        on_done = (
+            self._mark_order_inflight_locked(s.id, symbol)
+            if (send_order and exchange is not None)
+            else None
+        )
         status = self._dispatch_testnet_order(
             exchange,
             send_order,
@@ -4687,6 +4776,7 @@ class LiveStrategyEngine:
             on_exec_fail=on_fail_cb,
             stop_order_tag=self._stop_tag_for(s.id),
             on_order_id=_on_oid,
+            on_complete=on_done,
         )
         rec = LiveLogRecord(
             timestamp=format_md_hms(),

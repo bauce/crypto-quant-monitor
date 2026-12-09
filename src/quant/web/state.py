@@ -5612,6 +5612,7 @@ class DashboardState:
             and "STOP" not in o.order_type
             and "TAKE_PROFIT" not in o.order_type
         }
+        open_syms |= self._engine.get_inflight_order_symbols(grace_sec=60.0)
         report = self._reconciler.reconcile(
             self._engine.strategies,
             positions,
