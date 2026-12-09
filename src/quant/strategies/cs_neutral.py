@@ -110,6 +110,7 @@ class CSNeutralConfig(BaseModel):
     carry_crash_guard: bool = True
     carry_crash_z_thr: float = Field(default=1.0, ge=0.25, le=4.0)
     carry_crash_ret_72h: float = Field(default=0.10, ge=0.03, le=0.50)
+    carry_crash_ret_168h: float = Field(default=0.20, ge=0.05, le=0.80)
     leg_hard_stop_pct: float = Field(default=0.10, ge=0.04, le=0.35)
 
 
@@ -318,6 +319,41 @@ def _align_common_ohlcv(
     return coins, idx, aligned
 
 
+def _crash_state_frame(
+    closes: pd.DataFrame, highs: pd.DataFrame, cfg: CSNeutralConfig
+) -> pd.DataFrame:
+    """Causal crash state: drawdown from the rolling 168h high beyond the crash threshold.
+
+    The drawdown dominates the plain 168h return, so a coin that crashed and then went
+    sideways still counts as crashed until the window rolls past the crash.
+    """
+    mp = max(48, cfg.dist_high_win // 3)
+    roll_hi = highs.rolling(cfg.dist_high_win, min_periods=mp).max().clip(lower=1e-12)
+    return (closes / roll_hi - 1.0) <= -float(cfg.carry_crash_ret_168h)
+
+
+def _crash_state_from_ohlcv(
+    ohlcv_map: dict[str, pd.DataFrame], cfg: CSNeutralConfig
+) -> pd.DataFrame | None:
+    """Causal crash-state frame re-aligned from raw OHLCV (same grid as the composite)."""
+    coins, idx, aligned = _align_common_ohlcv(ohlcv_map)
+    if not coins or idx.empty:
+        return None
+    closes = pd.DataFrame({c: aligned[c]["close"] for c in coins}, index=idx).ffill()
+    highs = (
+        pd.DataFrame(
+            {
+                c: aligned[c]["high"] if "high" in aligned[c].columns else aligned[c]["close"]
+                for c in coins
+            },
+            index=idx,
+        )
+        .ffill()
+        .fillna(closes)
+    )
+    return _crash_state_frame(closes, highs, cfg)
+
+
 def compute_pure4_composite(
     ohlcv_map: dict[str, pd.DataFrame],
     config: CSNeutralConfig | None = None,
@@ -380,10 +416,8 @@ def compute_pure4_composite(
 
     # F6_Carry: Negated smoothed 8h funding rate (optional when funding_map provided)
     if funding_map:
-        fund_al = align_causal_funding(
-            funding_map, coins, idx, default_rate=cfg.default_funding_rate
-        )
-        fund_mat = pd.DataFrame({c: fund_al[c].reindex(idx).fillna(0.0) for c in coins}, index=idx)
+        fund_al = align_causal_funding(funding_map, coins, idx, default_rate=float("nan"))
+        fund_mat = pd.DataFrame({c: fund_al[c].reindex(idx) for c in coins}, index=idx)
         factors["F6_Carry"] = -fund_mat.rolling(
             cfg.carry_win, min_periods=min(8, cfg.carry_win)
         ).mean()
@@ -396,13 +430,14 @@ def compute_pure4_composite(
             s = premium_map[c].copy()
             s.index = pd.to_datetime(s.index, utc=True)
             s = s[s.index <= end_ts].sort_index()
+            s = s.loc[~s.index.duplicated(keep="last")]
             prem_cols[c] = s.reindex(idx.union(s.index)).sort_index().ffill().reindex(idx)
         elif "premium_close" in aligned[c].columns:
             prem_cols[c] = aligned[c]["premium_close"].reindex(idx).ffill()
 
     if len(prem_cols) >= max(6, len(coins) // 2):
         prem_mat = pd.DataFrame(
-            {c: prem_cols.get(c, pd.Series(0.0, index=idx)).fillna(0.0) for c in coins},
+            {c: prem_cols.get(c, pd.Series(np.nan, index=idx)) for c in coins},
             index=idx,
         )
         factors["F6_Prem"] = -prem_mat.rolling(
@@ -427,8 +462,10 @@ def compute_pure4_composite(
         z_resid = z_map.get("F1_ResidMom")
         if z_resid is None:
             z_resid = cs_zscore(factors["F1_ResidMom"], clip=cfg.zscore_clip)
-        crash_mask = (ret_72h <= -float(cfg.carry_crash_ret_72h)) | (
-            z_resid <= -float(cfg.carry_crash_z_thr)
+        crash_mask = (
+            (ret_72h <= -float(cfg.carry_crash_ret_72h))
+            | (z_resid <= -float(cfg.carry_crash_z_thr))
+            | _crash_state_frame(closes, highs, cfg)
         )
         squeeze_mask = (ret_72h >= float(cfg.carry_crash_ret_72h)) | (
             z_resid >= float(cfg.carry_crash_z_thr)
@@ -563,31 +600,45 @@ def generate_cs_neutral_weights(
     # Guarantee post-buffer exact dollar + beta neutrality & single-name cap
     w_mat = w_df.to_numpy(dtype=float)
     b_mat = betas_df.to_numpy(dtype=float) if cfg.beta_neutral else None
+    # Staggered slots only refresh at their own 72h boundary, so 24h/48h-old slots keep
+    # pre-crash longs. Veto those against the current crash state instead of the stale signal.
+    crash_mat = None
+    if cfg.carry_crash_guard:
+        crash_df = _crash_state_from_ohlcv(ohlcv_map, cfg)
+        if crash_df is not None and crash_df.shape == w_df.shape:
+            crash_mat = crash_df.reindex(index=w_df.index, columns=w_df.columns).to_numpy(
+                dtype=bool
+            )
     out_mat = np.zeros_like(w_mat)
     for t in range(w_mat.shape[0]):
         row = w_mat[t]
-        if float(np.abs(row).sum()) <= 1e-12:
+        keep = np.ones(row.shape[0], dtype=bool)
+        if crash_mat is not None:
+            keep &= ~(crash_mat[t] & (row > 0.0))
+        if float(np.abs(row[keep]).sum()) <= 1e-12:
             continue
-        b_row = b_mat[t] if b_mat is not None else None
+        sub = row[keep]
+        b_row = b_mat[t][keep] if b_mat is not None else None
         if cfg.renormalize_stagger or slots == 1 or cfg.buffer > 0.0:
             if cfg.renormalize_stagger:
-                out_mat[t] = neutralize_weights(
-                    row,
+                solved = neutralize_weights(
+                    sub,
                     betas=b_row,
                     gross_target=cfg.gross_target,
                     max_single=cfg.max_single,
                 )
             else:
                 # Preserve exact staggered gross while keeping dollar/beta balance and cap
-                cur_gross = min(cfg.gross_target, float(np.abs(row).sum()))
-                out_mat[t] = neutralize_weights(
-                    row,
+                cur_gross = min(cfg.gross_target, float(np.abs(sub).sum()))
+                solved = neutralize_weights(
+                    sub,
                     betas=b_row,
                     gross_target=cur_gross,
                     max_single=cfg.max_single,
                 )
         else:
-            out_mat[t] = row
+            solved = sub
+        out_mat[t][keep] = solved
 
     return pd.DataFrame(out_mat, index=w_df.index, columns=w_df.columns)
 
@@ -604,6 +655,37 @@ def resolve_cs_min_leg_notional(allocated_capital: float) -> float:
     if cap < 1200.0:
         return 10.0
     return 15.0
+
+
+def _neutralize_preserving_signs(
+    raw: np.ndarray,
+    betas: np.ndarray | None,
+    *,
+    gross_target: float,
+    max_single: float,
+) -> np.ndarray | None:
+    """`neutralize_weights` that never flips a leg's sign; flipped legs are dropped and re-solved.
+
+    Returns a full-length array (dropped legs are 0.0) or `None` when nothing survives.
+    """
+    keep = np.ones(raw.shape[0], dtype=bool)
+    for _ in range(raw.shape[0]):
+        sel = np.flatnonzero(keep)
+        w = neutralize_weights(
+            raw[sel],
+            betas=None if betas is None else betas[sel],
+            gross_target=gross_target,
+            max_single=max_single,
+        )
+        flipped = (w * raw[sel]) < 0.0
+        if not bool(flipped.any()):
+            out = np.zeros_like(raw, dtype=float)
+            out[sel] = w
+            return out
+        keep[sel[flipped]] = False
+        if int(keep.sum()) < 2:
+            return None
+    return None
 
 
 def adapt_weights_for_capital(
@@ -696,9 +778,11 @@ def adapt_weights_for_capital(
                 if betas
                 else None
             )
-            w_arr = neutralize_weights(
-                raw_arr, betas=beta_arr, gross_target=gross_target, max_single=max_single
+            w_arr = _neutralize_preserving_signs(
+                raw_arr, beta_arr, gross_target=gross_target, max_single=max_single
             )
+            if w_arr is None:
+                return {}
             return {
                 c: float(w)
                 for c, w in zip(sel_coins, w_arr, strict=True)
@@ -716,43 +800,24 @@ def adapt_weights_for_capital(
             if betas
             else None
         )
-        eff_max = max(max_single, min(0.35, (gross_target / float(2 * k_side)) * 1.6))
-        w_arr = neutralize_weights(
-            raw_arr, betas=beta_arr, gross_target=gross_target, max_single=eff_max
+        w_arr = _neutralize_preserving_signs(
+            raw_arr, beta_arr, gross_target=gross_target, max_single=max_single
         )
-        nonzero = np.abs(w_arr) > 1e-6
-        if nonzero.all() and float(np.min(np.abs(w_arr)) * allocated_capital) >= min_leg:
-            return {
-                c: float(w)
-                for c, w in zip(sel_coins, w_arr, strict=True)
-                if abs(w) > 1e-6
-            }
+        if w_arr is not None:
+            live = np.abs(w_arr) > 1e-6
+            if bool(live.any()) and float(np.min(np.abs(w_arr[live])) * allocated_capital) >= (
+                min_leg
+            ):
+                return {
+                    c: float(w)
+                    for c, w in zip(sel_coins, w_arr, strict=True)
+                    if abs(w) > 1e-6
+                }
         k_side -= 1
 
-    # Last resort: top-2 vs bottom-2 at minimum diversification. Prefer a beta-aware solve so
-    # the fallback is not silently beta-exposed; equal weights only if that cannot hold.
-    sel_pos = [c for c, _ in pos[:2]]
-    sel_neg = [c for c, _ in neg[:2]]
-    n_p, n_n = len(sel_pos), len(sel_neg)
-    if n_p == 0 or n_n == 0:
-        return {}
-    sel_coins = sel_pos + sel_neg
-    fb_raw = np.array([clean[c] for c in sel_coins], dtype=float)
-    fb_beta = (
-        np.array([float(betas.get(c, 1.0)) for c in sel_coins], dtype=float) if betas else None
-    )
-    fb_max_single = max(float(max_single), gross_target / float(2 * min(n_p, n_n)))
-    w_arr = neutralize_weights(
-        fb_raw, betas=fb_beta, gross_target=gross_target, max_single=fb_max_single
-    )
-    if bool(np.all(np.abs(w_arr) > 1e-6)):
-        return {c: float(w) for c, w in zip(sel_coins, w_arr, strict=True)}
-    w_p = (gross_target * 0.5) / float(n_p)
-    w_n = -(gross_target * 0.5) / float(n_n)
-    out = {c: w_p for c in sel_pos}
-    for c in sel_neg:
-        out[c] = w_n
-    return out
+    # No diversification level satisfies both min_leg_notional and the single-coin cap:
+    # stay flat rather than concentrating the book into a few oversized legs.
+    return {}
 
 
 def compute_live_cs_neutral_targets(

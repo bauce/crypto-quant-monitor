@@ -524,19 +524,23 @@ def test_cs50_small_capital_adaptive_pruning_prefilter_and_sticky() -> None:
         "Z": -0.041,
         "W": -0.040,
     }
-    # At capital=$75, min_leg=$10 -> k_cap = int(37.5 // 11.5) = 3 per side
-    no_sticky = adapt_weights_for_capital(
-        borderline, 75.0, min_leg_notional=10.0, sticky_boost=1.0
+    # At $75 the 8% cap allows only $6 per leg (below the $10 minimum), so the book stays
+    # flat instead of concentrating into 3 oversized legs per side.
+    assert (
+        adapt_weights_for_capital(borderline, 75.0, min_leg_notional=10.0, sticky_boost=1.0)
+        == {}
     )
+    # Where the cap and the minimum leg are both satisfiable, the sticky incumbent is kept
+    # and no leg ever exceeds the single-coin cap.
     with_sticky = adapt_weights_for_capital(
         borderline,
-        75.0,
+        150.0,
         min_leg_notional=10.0,
         current_signs={"D": 1, "W": -1},
         sticky_boost=1.35,
     )
-    assert "C" in no_sticky and "D" not in no_sticky
     assert "D" in with_sticky and "W" in with_sticky
+    assert max(abs(v) for v in with_sticky.values()) <= 0.08 + 1e-9
 
     # Live engine _eval_cs_neutral activates small-capital tag and excludes BTC/ETH at $512
     syms = [f"{c}/USDT" for c in longs + shorts]

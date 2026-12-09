@@ -282,6 +282,7 @@ class BinanceUserDataStream:
         on_account_event: Callable[[], None] | None = None,
         on_order_fill: Callable[[dict[str, object]], None] | None = None,
         on_liquidation_event: Callable[[dict[str, object]], None] | None = None,
+        on_reconnect: Callable[[], None] | None = None,
         exchange_lock: threading.Lock | None = None,
         asset_price_lookup: Callable[[str], float] | None = None,
     ) -> None:
@@ -291,6 +292,7 @@ class BinanceUserDataStream:
         self._on_account_event = on_account_event
         self._on_order_fill = on_order_fill
         self._on_liquidation_event = on_liquidation_event
+        self._on_reconnect = on_reconnect
         self._exchange_lock = exchange_lock
         self._asset_price_lookup = asset_price_lookup
 
@@ -662,6 +664,13 @@ class BinanceUserDataStream:
                         with self._lock:
                             if self._stop_event is ev:
                                 self._connected = True
+                        # Events fired while the socket was down are gone forever:
+                        # force the owner to resync positions/orders from REST.
+                        if self._on_reconnect is not None:
+                            try:
+                                self._on_reconnect()
+                            except Exception:  # noqa: BLE001
+                                pass
                         backoff = 2.0
                         while not ev.is_set():
                             if time.monotonic() >= next_keepalive:

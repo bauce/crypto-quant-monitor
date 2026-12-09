@@ -195,7 +195,9 @@ class AccountRiskGuard:
 
             if self._config.enabled:
                 if total_dd_pct >= self._config.max_total_dd_pct:
-                    if not self._tripped or self._trip_kind == "daily_loss":
+                    # Escalate from any other latch (daily_loss, margin call, ADL…):
+                    # an external liquidation latch must never mask a drawdown breach.
+                    if not self._tripped or self._trip_kind != "total_dd":
                         self._tripped = True
                         self._trip_kind = "total_dd"
                         self._tripped_at = _now_hms()

@@ -931,6 +931,11 @@ class DashboardState:
         self._last_open_orders_ts: float = 0.0
         self._extra_price_cache: dict[str, float] = {}
         self._last_extra_price_ts: float = 0.0
+        self._price_ts: dict[str, float] = {}
+        self._price_ttl_sec: float = max(
+            5.0, float(os.getenv("QUANT_PRICE_TTL_SEC", "30") or 30.0)
+        )
+        self._cs50_price_error: str | None = None
         self._last_trades_fetch_ts: float = 0.0
         self._trades_fetching: bool = False
         self._live_reset_epoch_ms: int = 0
@@ -1164,6 +1169,7 @@ class DashboardState:
     def connect(self, req: ConnectRequest) -> ConnectionStatus:
         """Store API credentials in memory/disk and verify connectivity with ccxt."""
         with self._step_lock:
+            prev_mode = self._mode
             prev_exchange_id = self._exchange_id
             prev_market_type = self._market_type
             prev_leverage = self._leverage
@@ -1286,8 +1292,10 @@ class DashboardState:
                 # Cleanly reset live account history, risk baseline & strategy PnL on connect
                 self._live_equity_history.clear()
                 self._invalidate_live_eq_stats()
-                self._risk_guard.reset_breaker(0.0)
-                self._engine.risk_halted = False
+                if prev_mode != "live":
+                    # A reconnect must never clear a tripped breaker or the equity peak.
+                    self._risk_guard.reset_breaker(0.0)
+                    self._engine.risk_halted = False
                 self._live_account_fees = 0.0
                 self._live_account_logs.clear()
                 self._live_open_orders = []
@@ -1734,6 +1742,20 @@ class DashboardState:
         self._invalidate_snapshot_cache()
         return [_to_strategy_item(s) for s in self._engine.strategies]
 
+    def _has_inflight_engine_orders(self) -> bool:
+        """True while an async engine order thread may still hit the exchange."""
+        if self._engine.get_inflight_order_symbols(grace_sec=0.0):
+            return True
+        return bool(self._engine._close_inflight) or bool(self._engine._carry_inflight)
+
+    def _drain_inflight_orders(self, timeout_sec: float = 5.0) -> None:
+        """Wait out async order threads so a flatten cannot be raced by a late fill."""
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+            if not self._has_inflight_engine_orders():
+                return
+            time.sleep(0.05)
+
     def _flatten_exchange_book(
         self, exchange: ccxt.Exchange
     ) -> tuple[list[str], int, list[str]]:
@@ -1746,6 +1768,7 @@ class DashboardState:
         canceled_orders = 0
         self._resetting = True
         try:
+            self._drain_inflight_orders()
             with self._exchange_io_lock:
                 self._refresh_open_orders(exchange)
                 for o in list(self._live_open_orders):
@@ -1799,14 +1822,10 @@ class DashboardState:
                                 {"reduceOnly": True},
                             )
                             closed_positions.append(raw_sym.replace(":USDT", ""))
-                        except Exception as exc1:  # noqa: BLE001
-                            try:
-                                exchange.create_order(
-                                    raw_sym, "market", close_side, abs(contracts)
-                                )
-                                closed_positions.append(raw_sym.replace(":USDT", ""))
-                            except Exception as exc2:  # noqa: BLE001
-                                close_errors.append(f"平仓 {raw_sym}: {exc2 or exc1}")
+                        except Exception as exc:  # noqa: BLE001
+                            # Never retry without reduceOnly: the snapshot may be stale
+                            # (position already gone) and the retry would open a naked leg.
+                            close_errors.append(f"平仓 {raw_sym}: {exc}")
         finally:
             self._resetting = False
         return closed_positions, canceled_orders, close_errors
@@ -2096,6 +2115,7 @@ class DashboardState:
             on_account_event=_on_acc,
             on_order_fill=_on_fill,
             on_liquidation_event=self._on_liquidation_event,
+            on_reconnect=_on_acc,
             exchange_lock=self._exchange_io_lock,
             asset_price_lookup=self._lookup_asset_usd_price,
         )
@@ -2291,6 +2311,13 @@ class DashboardState:
                 self._engine.set_all_strategies(
                     False, self._prices, exchange=self._exchange, is_sandbox=self._sandbox
                 )
+                if self._mode == "live" and self._exchange is not None:
+                    _, _, flatten_errs = self._flatten_exchange_book(self._exchange)
+                    self._account_dirty = True
+                    self._trades_dirty = True
+                    self._open_orders_dirty = True
+                    if flatten_errs:
+                        self._last_error = f"熔断全平部分异常: {'; '.join(flatten_errs)}"
                 action_msg = "已立即市价全平所有策略持仓并暂停全部策略（需人工解除熔断后重启）"
             else:
                 action_msg = "已进入软熔断：禁止新开仓/加仓，现有持仓保留并继续受止损保护"
@@ -2700,6 +2727,14 @@ class DashboardState:
             params["proxies"] = {"http": self._proxy, "https": self._proxy}
         return exchange_cls(params)
 
+    def _call_public_futures(
+        self, ex: ccxt.Exchange, fn_name: str, *args: object, **kwargs: object
+    ) -> object:
+        """Serialise calls on the shared public futures ccxt client across worker threads."""
+        fn = getattr(ex, fn_name)
+        with self._public_futures_io_lock:
+            return fn(*args, **kwargs)
+
     def _get_futures_public_exchange(self) -> ccxt.Exchange:
         """Return a cached Binance USDT-M public ccxt client to avoid repeated load_markets()."""
         with self._futures_exchange_lock:
@@ -3081,7 +3116,9 @@ class DashboardState:
 
                     if ex is not None:
                         try:
-                            bars = ex.fetch_ohlcv(f"{sym}:USDT", timeframe="1h", limit=fetch_limit)
+                            bars = self._call_public_futures(
+                                ex, "fetch_ohlcv", f"{sym}:USDT", timeframe="1h", limit=fetch_limit
+                            )
                             if bars:
                                 fresh = pd.DataFrame(
                                     bars,
@@ -3110,7 +3147,9 @@ class DashboardState:
                                     if len(df) >= 2000:
                                         break
                                     first_ms = int(df.index[0].timestamp() * 1000)
-                                    older_bars = ex.fetch_ohlcv(
+                                    older_bars = self._call_public_futures(
+                                        ex,
+                                        "fetch_ohlcv",
                                         f"{sym}:USDT",
                                         timeframe="1h",
                                         since=first_ms - 1000 * 3_600_000,
@@ -3366,7 +3405,7 @@ class DashboardState:
             try:
                 ex = self._get_futures_public_exchange()
                 if hasattr(ex, "fapiPublicGetPremiumIndex"):
-                    prem_rows = ex.fapiPublicGetPremiumIndex()
+                    prem_rows = self._call_public_futures(ex, "fapiPublicGetPremiumIndex")
                     if isinstance(prem_rows, list):
                         wanted = {f"{c}USDT": f"{c}/USDT" for c in CS_NEUTRAL_50_COINS}
                         price_updates: dict[str, float] = {}
@@ -3442,11 +3481,15 @@ class DashboardState:
                                 )
 
                         if price_updates or funding_updates:
+                            fetched_mono = time.monotonic()
                             with self._lock:
                                 if price_updates:
                                     self._prices.update(price_updates)
+                                    for k in price_updates:
+                                        self._price_ts[k] = fetched_mono
                                 if funding_updates:
                                     self._funding_rates_pct.update(funding_updates)
+                        self._cs50_price_error = None
 
                         if need_persist and intraday_rows:
                             try:
@@ -3461,8 +3504,11 @@ class DashboardState:
                                     self._last_intraday_prune_ts = now_p
                             except Exception:  # noqa: BLE001
                                 pass
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                # A swallowed failure used to look identical to a healthy poll; the
+                # stale-price TTL below is what actually stops the book from trading.
+                self._cs50_price_error = str(exc)
+                logger.warning("CS50 mark/funding refresh failed: %s", exc)
             finally:
                 self._last_cs50_price_ts = time.monotonic()
                 self._cs50_price_fetching = False
@@ -3499,7 +3545,7 @@ class DashboardState:
                 # 1. Single batch /fapi/v1/premiumIndex updates mark prices & funding for 50 coins
                 if ex is not None and hasattr(ex, "fapiPublicGetPremiumIndex"):
                     try:
-                        prem_rows = ex.fapiPublicGetPremiumIndex()
+                        prem_rows = self._call_public_futures(ex, "fapiPublicGetPremiumIndex")
                         if isinstance(prem_rows, list):
                             wanted = {f"{c}USDT": f"{c}/USDT" for c in CS_NEUTRAL_50_COINS}
                             price_updates: dict[str, float] = {}
@@ -3528,9 +3574,12 @@ class DashboardState:
                                     except (TypeError, ValueError):
                                         pass
                             if price_updates or funding_updates:
+                                fetched_mono = time.monotonic()
                                 with self._lock:
                                     if price_updates:
                                         self._prices.update(price_updates)
+                                        for k in price_updates:
+                                            self._price_ts[k] = fetched_mono
                                     if funding_updates:
                                         self._funding_rates_pct.update(funding_updates)
                     except Exception:  # noqa: BLE001
@@ -3545,110 +3594,131 @@ class DashboardState:
 
                 tradable_coins, excluded_cnt = self._get_tradable_cs50_coins(ex)
                 for coin in tradable_coins:
-                    df = self._cs50_ohlcv_cache.get(coin)
-                    if df is None:
-                        vpath = vision_dir / f"{coin}_1h_merged.parquet"
-                        fpath = fut_dir / f"binance_{coin}_USDT_USDT_1h.parquet"
-                        src = vpath if vpath.exists() else fpath
-                        if src.exists():
-                            df = pd.read_parquet(src).sort_index().tail(720)
-                            df.index = pd.to_datetime(df.index, utc=True)
+                    try:
+                        df = self._cs50_ohlcv_cache.get(coin)
+                        if df is None:
+                            vpath = vision_dir / f"{coin}_1h_merged.parquet"
+                            fpath = fut_dir / f"binance_{coin}_USDT_USDT_1h.parquet"
+                            src = vpath if vpath.exists() else fpath
+                            if src.exists():
+                                df = pd.read_parquet(src).sort_index().tail(720)
+                                df.index = pd.to_datetime(df.index, utc=True)
 
-                    if df is not None and not df.empty:
-                        gap_h = (
-                            int(
-                                math.ceil(
-                                    max(0.0, (now_utc - df.index[-1]).total_seconds()) / 3600.0
+                        if df is not None and not df.empty:
+                            gap_h = (
+                                int(
+                                    math.ceil(
+                                        max(0.0, (now_utc - df.index[-1]).total_seconds()) / 3600.0
+                                    )
                                 )
+                                + 4
                             )
-                            + 4
-                        )
-                        if gap_h > 480:
-                            df = None
-                            k_limit = 720
+                            if gap_h > 480:
+                                df = None
+                                k_limit = 720
+                            else:
+                                k_limit = min(480, max(24, gap_h))
                         else:
-                            k_limit = min(480, max(24, gap_h))
-                    else:
-                        k_limit = 720
+                            k_limit = 720
 
-                    if ex is not None:
-                        try:
-                            bars = ex.fetch_ohlcv(
-                                f"{coin}/USDT:USDT", timeframe="1h", limit=k_limit
-                            )
-                            if bars:
-                                fresh = pd.DataFrame(
-                                    bars,
-                                    columns=["timestamp", "open", "high", "low", "close", "volume"],
+                        if ex is not None:
+                            try:
+                                bars = self._call_public_futures(
+                                    ex,
+                                    "fetch_ohlcv",
+                                    f"{coin}/USDT:USDT",
+                                    timeframe="1h",
+                                    limit=k_limit,
                                 )
-                                fresh["timestamp"] = pd.to_datetime(
-                                    fresh["timestamp"], unit="ms", utc=True
-                                )
-                                fresh = fresh.set_index("timestamp").sort_index()
-                                if df is not None and not df.empty:
-                                    df = pd.concat(
-                                        [df[["open", "high", "low", "close", "volume"]], fresh]
+                                if bars:
+                                    fresh = pd.DataFrame(
+                                        bars,
+                                        columns=[
+                                            "timestamp",
+                                            "open",
+                                            "high",
+                                            "low",
+                                            "close",
+                                            "volume",
+                                        ],
                                     )
-                                    df = (
-                                        df[~df.index.duplicated(keep="last")]
-                                        .sort_index()
-                                        .tail(720)
+                                    fresh["timestamp"] = pd.to_datetime(
+                                        fresh["timestamp"], unit="ms", utc=True
                                     )
-                                else:
-                                    df = fresh.tail(720)
-                        except Exception:  # noqa: BLE001
-                            pass
+                                    fresh = fresh.set_index("timestamp").sort_index()
+                                    if df is not None and not df.empty:
+                                        df = pd.concat(
+                                            [df[["open", "high", "low", "close", "volume"]], fresh]
+                                        )
+                                        df = (
+                                            df[~df.index.duplicated(keep="last")]
+                                            .sort_index()
+                                            .tail(720)
+                                        )
+                                    else:
+                                        df = fresh.tail(720)
+                            except Exception:  # noqa: BLE001
+                                pass
 
-                    if df is not None and not df.empty:
-                        self._cs50_ohlcv_cache[coin] = df
-                        closed_df = (
-                            df.iloc[:-1]
-                            if len(df) > 1 and (now_utc - df.index[-1]) < pd.Timedelta(hours=1)
-                            else df
-                        )
-                        if not closed_df.empty:
-                            ohlcv_1h[coin] = closed_df
-
-                    mkt_sym = f"{coin}USDT"
-                    c_prem = self._cs50_prem_cache.get(coin)
-                    p_pairs: list[tuple[int, float]] = []
-                    if ex is not None and hasattr(ex, "fapiPublicGetPremiumIndexKlines"):
-                        try:
-                            p_lim = 24 if (c_prem is not None and not c_prem.empty) else 480
-                            rows = ex.fapiPublicGetPremiumIndexKlines(
-                                {"symbol": mkt_sym, "interval": "1h", "limit": p_lim}
+                        if df is not None and not df.empty:
+                            self._cs50_ohlcv_cache[coin] = df
+                            closed_df = (
+                                df.iloc[:-1]
+                                if len(df) > 1 and (now_utc - df.index[-1]) < pd.Timedelta(hours=1)
+                                else df
                             )
-                            if isinstance(rows, list):
-                                for r in rows:
-                                    if isinstance(r, (list, tuple)) and len(r) >= 5:
-                                        p_pairs.append((int(r[0]), float(r[4])))
-                        except Exception:  # noqa: BLE001
-                            pass
-                    m_prem = self._merge_utc_series(c_prem, p_pairs, 720)
-                    if m_prem is not None:
-                        self._cs50_prem_cache[coin] = m_prem
-                        prem_map[coin] = m_prem
+                            if not closed_df.empty:
+                                ohlcv_1h[coin] = closed_df
 
-                    c_fund = self._cs50_fund_cache.get(coin)
-                    f_pairs: list[tuple[int, float]] = []
-                    if ex is not None and hasattr(ex, "fapiPublicGetFundingRate"):
-                        try:
-                            f_lim = 15 if (c_fund is not None and not c_fund.empty) else 200
-                            rows = ex.fapiPublicGetFundingRate({"symbol": mkt_sym, "limit": f_lim})
-                            if isinstance(rows, list):
-                                for r in rows:
-                                    if isinstance(r, dict):
-                                        ts_ms = r.get("fundingTime")
-                                        val = r.get("fundingRate")
-                                        if ts_ms is not None and val is not None:
-                                            f_pairs.append((int(ts_ms), float(val)))
-                        except Exception:  # noqa: BLE001
-                            pass
-                    m_fund = self._merge_utc_series(c_fund, f_pairs, 200)
-                    if m_fund is not None:
-                        self._cs50_fund_cache[coin] = m_fund
-                        fund_map[coin] = m_fund
+                        mkt_sym = f"{coin}USDT"
+                        c_prem = self._cs50_prem_cache.get(coin)
+                        p_pairs: list[tuple[int, float]] = []
+                        if ex is not None and hasattr(ex, "fapiPublicGetPremiumIndexKlines"):
+                            try:
+                                p_lim = 24 if (c_prem is not None and not c_prem.empty) else 480
+                                rows = self._call_public_futures(
+                                    ex,
+                                    "fapiPublicGetPremiumIndexKlines",
+                                    {"symbol": mkt_sym, "interval": "1h", "limit": p_lim},
+                                )
+                                if isinstance(rows, list):
+                                    for r in rows:
+                                        if isinstance(r, (list, tuple)) and len(r) >= 5:
+                                            p_pairs.append((int(r[0]), float(r[4])))
+                            except Exception:  # noqa: BLE001
+                                pass
+                        m_prem = self._merge_utc_series(c_prem, p_pairs, 720)
+                        if m_prem is not None:
+                            self._cs50_prem_cache[coin] = m_prem
+                            prem_map[coin] = m_prem
 
+                        c_fund = self._cs50_fund_cache.get(coin)
+                        f_pairs: list[tuple[int, float]] = []
+                        if ex is not None and hasattr(ex, "fapiPublicGetFundingRate"):
+                            try:
+                                f_lim = 15 if (c_fund is not None and not c_fund.empty) else 200
+                                rows = self._call_public_futures(
+                                    ex,
+                                    "fapiPublicGetFundingRate",
+                                    {"symbol": mkt_sym, "limit": f_lim},
+                                )
+                                if isinstance(rows, list):
+                                    for r in rows:
+                                        if isinstance(r, dict):
+                                            ts_ms = r.get("fundingTime")
+                                            val = r.get("fundingRate")
+                                            if ts_ms is not None and val is not None:
+                                                f_pairs.append((int(ts_ms), float(val)))
+                            except Exception:  # noqa: BLE001
+                                pass
+                        m_fund = self._merge_utc_series(c_fund, f_pairs, 200)
+                        if m_fund is not None:
+                            self._cs50_fund_cache[coin] = m_fund
+                            fund_map[coin] = m_fund
+
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("CS50 coin %s sync failed: %s", coin, exc)
+                        continue
                 if len(ohlcv_1h) >= self._cs_neutral_cfg.min_valid_coins:
                     max_end = max(v.index[-1] for v in ohlcv_1h.values())
                     fresh_map = {
@@ -4716,6 +4786,7 @@ class DashboardState:
                     continue
                 last_p = tick.price
                 self._prices[sym] = last_p
+                self._price_ts[sym] = now
                 self._changes_24h[sym] = tick.change_24h_pct
                 spark = self._sparklines[sym]
                 if spark and abs(spark[-1] - last_p) / last_p > 0.12:
@@ -4780,6 +4851,7 @@ class DashboardState:
                         continue
                     chg_pct = round(float(t.get("percentage") or 0.0), 2)
                     self._prices[sym] = last_p
+                    self._price_ts[sym] = now
                     self._changes_24h[sym] = chg_pct
                     spark = self._sparklines[sym]
                     if spark and abs(spark[-1] - last_p) / last_p > 0.12:
@@ -4898,6 +4970,7 @@ class DashboardState:
                 chg_pct = round(float(t.get("percentage") or 0.0), 2)
                 if last_p > 0:
                     self._prices[sym] = last_p
+                    self._price_ts[sym] = time.monotonic()
                     self._changes_24h[sym] = chg_pct
                     self._sparklines[sym].append(round(last_p, 4))
                 markets.append(
@@ -4936,6 +5009,9 @@ class DashboardState:
                 self._cached_live_total_eq,
             )
 
+        # Clear before the REST round-trip: a flag raised by the WS thread while we
+        # fetch would otherwise be wiped at the end and the wakeup lost.
+        self._account_dirty = False
         bal_raw = exchange.fetch_balance()
         totals = dict(bal_raw.get("total", {}) or {})
         frees = dict(bal_raw.get("free", {}) or {})
@@ -5096,7 +5172,6 @@ class DashboardState:
         self._cached_live_balances = [b.model_copy() for b in trimmed]
         self._cached_live_total_eq = rounded_eq
         self._last_account_rest_ts = now
-        self._account_dirty = False
         return markets, trimmed, rounded_eq
 
     def _convert_fee_to_usdt(
@@ -5293,6 +5368,9 @@ class DashboardState:
 
     def _refresh_open_orders(self, exchange: ccxt.Exchange) -> None:
         """Recover existing open orders from exchange on startup and live polling."""
+        # Clear before the fetch: a flag raised by the WS thread during the fetch
+        # would otherwise be wiped at the end and the wakeup lost.
+        self._open_orders_dirty = False
         items: list[OpenOrderItem] = []
         raw_orders: list[dict[str, object]] = []
         inc_cond = self._market_type == "future"
@@ -5358,7 +5436,6 @@ class DashboardState:
         items.sort(key=lambda x: (x.timestamp_ms, x.timestamp), reverse=True)
         self._live_open_orders = items[:100]
         self._last_open_orders_ts = time.monotonic()
-        self._open_orders_dirty = False
 
     def cancel_open_order(self, order_id: str, symbol: str) -> bool:
         """Cancel an open order on the connected exchange and refresh open orders."""
@@ -5650,13 +5727,22 @@ class DashboardState:
                     # paused strategy): close it reduce-only. Short -> buy, long -> sell.
                     side = "sell" if drift.actual_qty > 0 else "buy"
                     target_sym = f"{drift.symbol}:USDT"
+                    close_qty = LiveStrategyEngine._format_order_qty(
+                        self._exchange, target_sym, abs(drift.actual_qty)
+                    )
+                    if close_qty <= 1e-8:
+                        repair_msgs.append(
+                            f"平掉孤儿仓 {drift.symbol} 失败: 数量 {abs(drift.actual_qty):.4f} "
+                            "不符合交易所精度/最小下单量"
+                        )
+                        continue
                     try:
                         with self._exchange_io_lock:
                             self._exchange.create_order(
                                 target_sym,
                                 "market",
                                 side,
-                                abs(drift.actual_qty),
+                                close_qty,
                                 None,
                                 {"reduceOnly": True},
                             )
@@ -5679,9 +5765,25 @@ class DashboardState:
                     continue
                 side = "buy" if delta > 0 else "sell"
                 target_sym = f"{drift.symbol}:USDT"
+                repair_qty = LiveStrategyEngine._format_order_qty(
+                    self._exchange, target_sym, abs(delta)
+                )
+                if repair_qty <= 1e-8:
+                    repair_msgs.append(
+                        f"补齐 {drift.symbol} 失败: 差额 {delta:+.4f} "
+                        "不符合交易所精度/最小下单量"
+                    )
+                    continue
+                # A pure de-risking repair must be reduce-only; otherwise a stale
+                # position snapshot lets it overshoot into an unmanaged naked leg.
+                order_params: dict[str, object] = {}
+                if delta * drift.actual_qty < 0 and repair_qty <= abs(drift.actual_qty) + 1e-8:
+                    order_params = {"reduceOnly": True}
                 try:
                     with self._exchange_io_lock:
-                        self._exchange.create_order(target_sym, "market", side, abs(delta))
+                        self._exchange.create_order(
+                            target_sym, "market", side, repair_qty, None, order_params
+                        )
                     repair_msgs.append(f"已对账补齐 {drift.symbol} {delta:+.4f} 币")
                 except Exception as exc:  # noqa: BLE001
                     repair_msgs.append(f"补齐 {drift.symbol} 失败: {exc}")
@@ -5955,6 +6057,15 @@ class DashboardState:
         )
         return self._render_live_snapshot(markets, balances, positions, total_eq)
 
+    def _stale_price_symbols(self) -> set[str]:
+        """Symbols whose last price write is older than the TTL (or never written)."""
+        now = time.monotonic()
+        return {
+            sym
+            for sym in self._prices
+            if (now - self._price_ts.get(sym, 0.0)) > self._price_ttl_sec
+        }
+
     def _step_once_locked(self) -> DashboardSnapshot:
         exchange = self._exchange
         if self._resetting:
@@ -6000,8 +6111,21 @@ class DashboardState:
                     cs50_copy = dict(self._cs_neutral_targets)
                     cs50_meta_copy = dict(self._cs_neutral_meta)
                     whale_copy = dict(self._whale_signals)
+                stale_px = self._stale_price_symbols()
+                # A frozen price must never drive a rebalance or a stop: pass 0.0 so the
+                # engine's "no ticker" path applies (entries skipped, stops suspended).
+                tick_prices = dict(self._prices)
+                for sym in stale_px:
+                    tick_prices[sym] = 0.0
+                cs50_meta_copy["stale_price_symbols"] = sorted(stale_px)
+                if self._cs50_price_error:
+                    cs50_meta_copy["price_error"] = self._cs50_price_error
+                total_fees = round(self._live_account_fees + self._engine.total_strategy_fees, 2)
+                # Risk must be evaluated BEFORE the tick: otherwise the very tick that
+                # breaches a limit still emits new opening orders.
+                self._evaluate_risk_and_record(total_eq, total_fees)
                 self._engine.on_market_tick(
-                    self._prices,
+                    tick_prices,
                     self._changes_24h,
                     funding_rates_pct=funding_copy,
                     futures_pro_targets=fpro_copy,
@@ -6037,8 +6161,6 @@ class DashboardState:
                 ):
                     # _state_dirty：关键状态变更/上次持久化失败，绕过 10s 节流立即重试
                     self._save_runtime_state()
-                total_fees = round(self._live_account_fees + self._engine.total_strategy_fees, 2)
-                self._evaluate_risk_and_record(total_eq, total_fees)
                 if self._market_type == "future":
                     self._evaluate_liquidation_proximity(positions)
                 self._maybe_alert_drift(now)

@@ -1046,6 +1046,17 @@ def _chandelier_core(
     stop_s = np.full((n_rows, n_cols), np.nan)
     pos = np.zeros(n_cols, dtype=float)
     ext = np.zeros(n_cols, dtype=float)
+    trail = np.full(n_cols, np.nan)
+    # A protective stop may fire on any bar, but a stop-out must not be followed by an
+    # off-cadence re-entry: the sleeve waits for the next rebalance boundary.
+    cadence = np.ones(n_rows, dtype=bool)
+    if isinstance(closes.index, pd.DatetimeIndex) and int(cfg.rebalance_every) > 1:
+        cadence = (closes.index.asi8 // 3_600_000_000_000) % int(cfg.rebalance_every) == 0
+    blocked = np.zeros(n_cols, dtype=int)
+
+    def _next_cadence(t: int) -> int:
+        nxt = np.flatnonzero(cadence[t + 1 :])
+        return int(t + 1 + nxt[0]) if len(nxt) else n_rows
 
     warmup = max(cfg.donchian_window, cfg.atr_window) + 1
     for t in range(warmup, n_rows):
@@ -1053,30 +1064,48 @@ def _chandelier_core(
             p = c_mat[t, j]
             a = atr_mat[t, j]
             a_prev = atr_mat[t - 1, j]
-            # Protective stop for THIS bar, from state through the previous bar.
+            # Protective stop for THIS bar, from state through the previous bar. The level
+            # only ever ratchets toward the market, so an ATR expansion on an adverse move
+            # can never push the stop further away than the level already in force.
             if pos[j] > 0.0 and np.isfinite(a_prev):
-                stop_l[t, j] = ext[j] - cfg.atr_mult * a_prev
+                lvl = ext[j] - cfg.atr_mult * a_prev
+                if np.isfinite(trail[j]):
+                    lvl = max(lvl, trail[j])
+                trail[j] = lvl
+                stop_l[t, j] = lvl
             elif pos[j] < 0.0 and np.isfinite(a_prev):
-                stop_s[t, j] = ext[j] + cfg.atr_mult * a_prev
+                lvl = ext[j] + cfg.atr_mult * a_prev
+                if np.isfinite(trail[j]):
+                    lvl = min(lvl, trail[j])
+                trail[j] = lvl
+                stop_s[t, j] = lvl
             if np.isnan(p) or np.isnan(a):
                 continue
             if pos[j] == 0.0:
+                if t < blocked[j]:
+                    continue
                 if p > hi_mat[t, j]:
                     pos[j] = 1.0
                     ext[j] = p
+                    trail[j] = np.nan
                 elif p < lo_mat[t, j]:
                     pos[j] = -1.0
                     ext[j] = p
+                    trail[j] = np.nan
             elif pos[j] > 0.0:
                 ext[j] = max(ext[j], p)
-                if p <= ext[j] - cfg.atr_mult * a:
+                if np.isfinite(trail[j]) and p <= trail[j]:
                     pos[j] = 0.0
                     ext[j] = 0.0
+                    trail[j] = np.nan
+                    blocked[j] = _next_cadence(t)
             elif pos[j] < 0.0:
                 ext[j] = min(ext[j], p)
-                if p >= ext[j] + cfg.atr_mult * a:
+                if np.isfinite(trail[j]) and p >= trail[j]:
                     pos[j] = 0.0
                     ext[j] = 0.0
+                    trail[j] = np.nan
+                    blocked[j] = _next_cadence(t)
         out[t] = pos
 
     direction = pd.DataFrame(out, index=closes.index, columns=closes.columns)
@@ -1095,10 +1124,14 @@ def _chandelier_core(
                 continue
             if pos[j] > 0.0:
                 lvl = float(ext[j] - cfg.atr_mult * a_last)
+                if np.isfinite(trail[j]):
+                    lvl = max(lvl, float(trail[j]))
                 if lvl > 0.0:
                     next_stops[str(col)] = {"long": round(lvl, 8)}
             elif pos[j] < 0.0:
                 lvl = float(ext[j] + cfg.atr_mult * a_last)
+                if np.isfinite(trail[j]):
+                    lvl = min(lvl, float(trail[j]))
                 if lvl > 0.0:
                     next_stops[str(col)] = {"short": round(lvl, 8)}
     return direction, stops, next_stops

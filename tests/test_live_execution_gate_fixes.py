@@ -91,15 +91,24 @@ def test_cs50_capital_adaptation_keeps_row_gross() -> None:
         assert min(abs(v) * cap for v in adapted.values()) >= min_leg - 1e-6
 
 
-def test_small_capital_fallback_stays_beta_neutral() -> None:
+def test_small_capital_stays_flat_instead_of_breaking_the_cap() -> None:
     raw = {f"C{i}": (0.03 if i < 25 else -0.03) for i in range(50)}
     betas = {c: (1.6 if i % 2 == 0 else 0.6) for i, c in enumerate(raw)}
+    # $60 * 8% = $4.80 per leg is below the $10 minimum, so no cap-respecting book exists:
+    # stay flat rather than concentrating into a few oversized legs.
+    assert (
+        adapt_weights_for_capital(
+            raw, 60.0, betas=betas, min_leg_notional=10.0, gross_target=1.0, max_single=0.08
+        )
+        == {}
+    )
     adapted = adapt_weights_for_capital(
-        raw, 60.0, betas=betas, min_leg_notional=10.0, gross_target=1.0, max_single=0.08
+        raw, 5_000.0, betas=betas, min_leg_notional=10.0, gross_target=1.0, max_single=0.08
     )
     assert adapted
+    assert max(abs(v) for v in adapted.values()) <= 0.08 + 1e-9
     net_beta = sum(v * betas[c] for c, v in adapted.items())
-    assert abs(net_beta) < 0.05, f"fallback left net beta {net_beta:+.3f}"
+    assert abs(net_beta) < 0.05, f"book left net beta {net_beta:+.3f}"
 
 
 # --------------------------------------------------------------------------- #2 quarantine

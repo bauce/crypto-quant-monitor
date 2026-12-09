@@ -401,10 +401,22 @@ class LiveStrategyEngine:
         )[:24]
         return f"{STOP_ORDER_ID_PREFIX}-{clean}"
 
+    def _has_applied_fill(self, order_ids: list[str]) -> bool:
+        """True when a user-data-stream fill was already applied for any of these ids."""
+        with self._lock:
+            for oid in order_ids:
+                if oid in self._applied_fill_state:
+                    return True
+                alias = self._order_id_aliases.get(oid)
+                if alias and alias in self._applied_fill_state:
+                    return True
+        return False
+
     def _guarded_fill(
         self,
         rollback: Callable[[], None] | None,
         pending_fills: list[ExchangeFill] | None = None,
+        oid_box: list[str] | None = None,
     ) -> tuple[Callable[[ExchangeFill], bool], Callable[[], None]]:
         """Pair on_fill with an async-failure rollback: roll back pre-booked state
         only when the exchange order failed with ZERO confirmed fills (ghost fix)."""
@@ -419,6 +431,10 @@ class LiveStrategyEngine:
 
         def _on_exec_fail() -> None:
             if seen["filled"] or rollback is None:
+                return
+            # A REST timeout can race a WS fill that already landed: rolling back then
+            # erases a REAL position. The WS fill state is the source of truth.
+            if oid_box and self._has_applied_fill(oid_box):
                 return
             try:
                 rollback()
@@ -770,7 +786,6 @@ class LiveStrategyEngine:
             self._pending_spot_close_fails.clear()
             self._pending_spot_close_next_mono.clear()
             self._pending_spot_close_entries.clear()
-            self._strategy_generations.clear()
             self._close_inflight.clear()
             self._carry_inflight = False
             self._inflight_orders.clear()
@@ -785,6 +800,11 @@ class LiveStrategyEngine:
             self._last_veto_at = None
             self._last_stop_reconcile_ts = time.monotonic()
             self._strategies = self._build_default_strategies()
+            # Generations must only ever increase: an order thread that captured its
+            # generation before the reset must see a NEW value, otherwise its Taker
+            # fallback still fires and reopens a position that was just flattened.
+            for sid in {s.id for s in self._strategies} | set(self._strategy_generations):
+                self._bump_generation_locked(sid)
 
     def seed_history(self, symbol: str, closes: list[float]) -> None:
         """Seed initial 1m closes so indicators are warm immediately on startup."""
@@ -1252,7 +1272,10 @@ class LiveStrategyEngine:
             )
             fill_notional = max(0.0, float(fill.filled_qty) * float(fill.avg_price))
             if fill.fee_usdt > 0.0 and fill_notional > 0.0 and target_rec.notional_usdt > 0.0:
-                scale = target_rec.notional_usdt / fill_notional
+                # Scale the exchange fee onto the booked notional only when this fill
+                # covers the whole order; a partial fill's fee is already exact.
+                covers_order = float(fill.filled_qty) >= float(target_rec.qty) - 1e-8
+                scale = target_rec.notional_usdt / fill_notional if covers_order else 1.0
                 new_fee = float(fill.fee_usdt) * scale
             elif fill.fee_usdt > 0.0:
                 new_fee = float(fill.fee_usdt)
@@ -2563,9 +2586,9 @@ class LiveStrategyEngine:
                     _s.trades_count = max(0, _s.trades_count - 1)
 
             pending_fills: list[ExchangeFill] = []
-            on_fill_cb, on_fail_cb = self._guarded_fill(_rollback_leg, pending_fills)
             oid_box: list[str] = []
             log_box: list[LiveLogRecord] = []
+            on_fill_cb, on_fail_cb = self._guarded_fill(_rollback_leg, pending_fills, oid_box)
             _on_oid = self._make_oid_tracker(log_box, oid_box)
 
             eff_lev = self.leverage if self.market_type == "future" else 1
@@ -2739,9 +2762,9 @@ class LiveStrategyEngine:
                 _s.trades_count = max(0, _s.trades_count - 1)
 
         pending_fills: list[ExchangeFill] = []
-        on_fill_cb, on_fail_cb = self._guarded_fill(_rollback_close, pending_fills)
         oid_box: list[str] = []
         log_box: list[LiveLogRecord] = []
+        on_fill_cb, on_fail_cb = self._guarded_fill(_rollback_close, pending_fills, oid_box)
         _on_oid = self._make_oid_tracker(log_box, oid_box)
 
         eff_lev = self.leverage if self.market_type == "future" else 1
@@ -4426,9 +4449,9 @@ class LiveStrategyEngine:
                 self._restore_position(_s, _snap)
 
         pending_fills: list[ExchangeFill] = []
-        on_fill_cb, on_fail_cb = self._guarded_fill(_rb, pending_fills)
         oid_box: list[str] = []
         log_box: list[LiveLogRecord] = []
+        on_fill_cb, on_fail_cb = self._guarded_fill(_rb, pending_fills, oid_box)
         _on_oid = self._make_oid_tracker(log_box, oid_box)
 
         s.pos_symbol = symbol
@@ -4529,7 +4552,9 @@ class LiveStrategyEngine:
                 self._restore_position(_s, _snap)
 
         pending_fills: list[ExchangeFill] = []
-        on_fill_cb, on_fail_cb = self._guarded_fill(_rb, pending_fills)
+        oid_box: list[str] = []
+        log_box: list[LiveLogRecord] = []
+        on_fill_cb, on_fail_cb = self._guarded_fill(_rb, pending_fills, oid_box)
         confirmed_called = False
 
         def _on_fill_wrap(fill: ExchangeFill) -> None:
@@ -4555,8 +4580,6 @@ class LiveStrategyEngine:
             if on_done is not None:
                 on_done()
 
-        oid_box: list[str] = []
-        log_box: list[LiveLogRecord] = []
         _on_oid = self._make_oid_tracker(log_box, oid_box)
 
         alloc_ef, alloc_es, alloc_fp = self._allocate_entry_costs_on_close(
@@ -4743,9 +4766,9 @@ class LiveStrategyEngine:
                 _s.trades_count = max(0, _s.trades_count - 1)
 
         pending_fills: list[ExchangeFill] = []
-        on_fill_cb, on_fail_cb = self._guarded_fill(_rb_grid, pending_fills)
         oid_box: list[str] = []
         log_box: list[LiveLogRecord] = []
+        on_fill_cb, on_fail_cb = self._guarded_fill(_rb_grid, pending_fills, oid_box)
         _on_oid = self._make_oid_tracker(log_box, oid_box)
 
         notional = qty * exec_p

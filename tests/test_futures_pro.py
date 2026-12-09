@@ -315,9 +315,10 @@ def test_fast_reduce_channel_derisks_intraday_without_adding_off_cadence() -> No
 
     pre_abs = float(w_fast["BTC"].iloc[600])
     assert pre_abs > 0.1
-    # fast_reduce_every=0 waits until the next 24h bar (624) to shrink during the vol spike.
+    # fast_reduce_every=0 never ADDS risk off-cadence. A ratcheted protective stop may still
+    # cut the position intra-day, so only the upper bound (and the sign) stay strict.
     off_intraday = w_off["BTC"].iloc[601:624].abs().to_numpy()
-    np.testing.assert_allclose(off_intraday, pre_abs, atol=1e-12)
+    assert float(off_intraday.max()) <= pre_abs + 1e-12
     assert float(w_off["BTC"].iloc[624].__abs__()) < pre_abs - 0.01
 
     # fast_reduce_every=1 shrinks |weight| intra-day (before bar 624).
@@ -334,7 +335,8 @@ def test_fast_reduce_channel_derisks_intraday_without_adding_off_cadence() -> No
         sw_off = sleeve_fn(cfg_off)["BTC"].to_numpy()
         # Intra-day spike reduction happened earlier with fast_reduce_every=1 than =0.
         assert np.abs(sw_fast[601:624]).min() < np.abs(sw_fast[600]) - 0.01
-        np.testing.assert_allclose(np.abs(sw_off[601:624]), np.abs(sw_off[600]), atol=1e-12)
+        off_abs = np.abs(sw_off[601:624])
+        assert float(off_abs.max()) <= abs(float(sw_off[600])) + 1e-12
 
         # Across post-warmup bars, whenever sign did not change and bar is off 24h cadence,
         # fast_reduce_every=1 never increases |weight|.
