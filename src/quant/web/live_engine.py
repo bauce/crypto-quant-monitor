@@ -221,6 +221,7 @@ class LiveLogRecord:
     entry_fee: float = 0.0
     entry_slippage_usdt: float = 0.0
     notified: bool = False
+    db_trade_id: int = 0  # trade_records row id, backfilled on fill confirmation
 
 
 @dataclass(frozen=True)
@@ -323,6 +324,7 @@ class LiveStrategyEngine:
         self.taker_fills_count: int = 0
         self._on_trade_callback: Callable[[LiveLogRecord], None] | None = None
         self._on_fill_confirmed_callback: Callable[[LiveLogRecord], None] | None = None
+        self._on_trade_failed_callback: Callable[[LiveLogRecord], None] | None = None
         self._on_order_error_callback: Callable[[str], None] | None = None
         self._on_maker_attempt_callback: Callable[[dict], None] | None = None
         self._exchange_io_lock: threading.Lock | None = None
@@ -384,6 +386,20 @@ class LiveStrategyEngine:
     ) -> None:
         self._on_fill_confirmed_callback = cb
 
+    def set_trade_failed_callback(
+        self, cb: Callable[[LiveLogRecord], None] | None
+    ) -> None:
+        self._on_trade_failed_callback = cb
+
+    def _emit_trade_failed(self, rec: LiveLogRecord) -> None:
+        cb = self._on_trade_failed_callback
+        if cb is None:
+            return
+        try:
+            cb(rec)
+        except Exception:  # noqa: BLE001
+            pass
+
     def _forward_maker_attempt(self, ev: dict) -> None:
         cb = self._on_maker_attempt_callback
         if cb is None:
@@ -417,6 +433,7 @@ class LiveStrategyEngine:
         rollback: Callable[[], None] | None,
         pending_fills: list[ExchangeFill] | None = None,
         oid_box: list[str] | None = None,
+        rec_box: list[LiveLogRecord] | None = None,
     ) -> tuple[Callable[[ExchangeFill], bool], Callable[[], None]]:
         """Pair on_fill with an async-failure rollback: roll back pre-booked state
         only when the exchange order failed with ZERO confirmed fills (ghost fix)."""
@@ -440,6 +457,12 @@ class LiveStrategyEngine:
                 rollback()
             except Exception:  # noqa: BLE001
                 pass
+            # The optimistic trade row was persisted as FILLED; a zero-fill failure
+            # must not linger in the ledger as a fake fill. Mark it FAILED so the
+            # dashboard/DB drops it via the trade-failed callback.
+            if rec_box and rec_box[0].status == "FILLED":
+                rec_box[0].status = "FAILED"
+                self._emit_trade_failed(rec_box[0])
 
         return _on_fill, _on_exec_fail
 
@@ -2588,7 +2611,10 @@ class LiveStrategyEngine:
             pending_fills: list[ExchangeFill] = []
             oid_box: list[str] = []
             log_box: list[LiveLogRecord] = []
-            on_fill_cb, on_fail_cb = self._guarded_fill(_rollback_leg, pending_fills, oid_box)
+            rec_box: list[LiveLogRecord] = []
+            on_fill_cb, on_fail_cb = self._guarded_fill(
+                _rollback_leg, pending_fills, oid_box, rec_box
+            )
             _on_oid = self._make_oid_tracker(log_box, oid_box)
 
             eff_lev = self.leverage if self.market_type == "future" else 1
@@ -2674,6 +2700,7 @@ class LiveStrategyEngine:
                 entry_slippage_usdt=round(alloc_es, 4),
             )
             log_box.append(rec)
+            rec_box.append(rec)
             self._finalize_log_locked(rec, pending_fills)
 
         if rebalanced:
@@ -3068,9 +3095,14 @@ class LiveStrategyEngine:
                         continue
                     st = str(item.get("status") or s.status)
                     s.status = "running" if st == "running" else "paused"
-                    s.allocation_pct = float(item.get("allocation_pct") or s.allocation_pct)
-                    s.allocated_capital = float(
-                        item.get("allocated_capital") or s.allocated_capital
+                    # Preserve explicit 0 / 0%: `or` would silently restore the default.
+                    _alloc_pct = item.get("allocation_pct")
+                    s.allocation_pct = (
+                        float(_alloc_pct) if _alloc_pct is not None else s.allocation_pct
+                    )
+                    _alloc_cap = item.get("allocated_capital")
+                    s.allocated_capital = (
+                        float(_alloc_cap) if _alloc_cap is not None else s.allocated_capital
                     )
                     pos_sym = item.get("pos_symbol")
                     s.pos_symbol = str(pos_sym) if pos_sym else None

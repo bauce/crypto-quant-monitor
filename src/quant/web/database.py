@@ -718,13 +718,20 @@ class Database:
         realized_pnl: float | None,
         order_type: str,
         ts: int | None = None,
-    ) -> None:
+    ) -> int:
+        """Insert a trade row and return its auto-increment id.
+
+        The row is first written with the optimistic pre-fill estimate; callers
+        must update it via ``update_trade_record`` once the exchange fill is
+        confirmed (real maker/taker, real price/slippage/fee), or delete it via
+        ``delete_trade_record`` when the order rolls back with zero fills.
+        """
         now_s = int(ts if ts is not None else time.time())
         ot_up = order_type.upper()
         is_maker = 1 if ("MAKER" in ot_up or "POST-ONLY" in ot_up) else 0
         with self._lock:
             with self._engine.begin() as conn:
-                conn.execute(
+                result = conn.execute(
                     insert(self._trades).values(
                         ts=now_s,
                         strategy_id=strategy_id,
@@ -742,6 +749,47 @@ class Database:
                         is_maker=is_maker,
                     )
                 )
+                pk = result.inserted_primary_key
+                return int(pk[0]) if pk else 0
+
+    def update_trade_record(self, trade_id: int, **fields: Any) -> None:
+        """Backfill a trade row with the confirmed exchange fill (price, fee, slippage,
+        qty, order_type, is_maker). ``trade_id`` is the id returned by ``record_trade``."""
+        if trade_id <= 0 or not fields:
+            return
+        allowed = {
+            "price", "signal_price", "qty", "notional_usdt", "fee", "slippage_bps",
+            "realized_pnl", "order_type", "is_maker",
+        }
+        clean: dict[str, Any] = {}
+        for k, v in fields.items():
+            if k not in allowed:
+                continue
+            if k == "order_type":
+                clean[k] = str(v)
+            elif k == "realized_pnl":
+                clean[k] = _clean_opt_float(v)
+            elif k == "is_maker":
+                clean[k] = 1 if bool(v) else 0
+            else:
+                clean[k] = _clean_float(v)
+        if not clean:
+            return
+        with self._lock:
+            with self._engine.begin() as conn:
+                conn.execute(
+                    update(self._trades)
+                    .where(self._trades.c.id == int(trade_id))
+                    .values(**clean)
+                )
+
+    def delete_trade_record(self, trade_id: int) -> None:
+        """Remove a trade row whose order rolled back with zero confirmed fills."""
+        if trade_id <= 0:
+            return
+        with self._lock:
+            with self._engine.begin() as conn:
+                conn.execute(delete(self._trades).where(self._trades.c.id == int(trade_id)))
 
     def record_maker_attempt(self, ev: dict[str, Any]) -> None:
         now_s = _clean_int(ev.get("ts") or time.time())

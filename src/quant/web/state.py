@@ -1030,6 +1030,7 @@ class DashboardState:
         self._engine.set_order_error_callback(self._on_order_error)
         self._engine.set_maker_attempt_callback(self._record_maker_attempt)
         self._engine.set_fill_confirmed_callback(self._on_fill_confirmed)
+        self._engine.set_trade_failed_callback(self._on_trade_failed)
         self._engine._on_trade_callback = self._on_engine_trade
 
         # Fallback prices & sparklines (used before first live fetch or in offline tests)
@@ -2248,7 +2249,39 @@ class DashboardState:
         self._account_dirty = True
         self._trades_dirty = True
         self._open_orders_dirty = True
+        self._backfill_trade_record(rec)
         self._emit_trade_notification(rec)
+
+    def _backfill_trade_record(self, rec: LiveLogRecord) -> None:
+        """Overwrite the optimistic pre-fill trade row with the confirmed exchange
+        fill (real price/qty/fee/slippage/order_type/maker flag)."""
+        if rec.db_trade_id <= 0:
+            return
+        ot_up = (rec.order_type or "").upper()
+        is_maker = 1 if ("MAKER" in ot_up or "POST-ONLY" in ot_up) else 0
+        try:
+            self._db.update_trade_record(
+                rec.db_trade_id,
+                price=rec.price,
+                qty=rec.qty,
+                fee=rec.fee,
+                slippage_bps=rec.slippage_bps,
+                order_type=rec.order_type,
+                is_maker=is_maker,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_trade_failed(self, rec: LiveLogRecord) -> None:
+        """An exchange order rolled back with zero fills: drop its optimistic DB row."""
+        self._account_dirty = True
+        self._trades_dirty = True
+        self._open_orders_dirty = True
+        if rec.db_trade_id > 0:
+            try:
+                self._db.delete_trade_record(rec.db_trade_id)
+            except Exception:  # noqa: BLE001
+                pass
 
     def _on_engine_trade(self, rec: LiveLogRecord) -> None:
         """Persist executed trades to the database; notify TG only for simulated fills
@@ -2258,7 +2291,7 @@ class DashboardState:
             self._trades_dirty = True
             self._open_orders_dirty = True
         try:
-            self._db.record_trade(
+            rec.db_trade_id = self._db.record_trade(
                 strategy_id=rec.strategy_id,
                 strategy_name=rec.strategy_name,
                 symbol=rec.symbol,
@@ -2273,7 +2306,7 @@ class DashboardState:
                 order_type=rec.order_type,
             )
         except Exception:  # noqa: BLE001
-            pass
+            rec.db_trade_id = 0
 
         if rec.status == "SIMULATED" and not rec.notified:
             rec.notified = True

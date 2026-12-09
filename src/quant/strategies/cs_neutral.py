@@ -646,14 +646,15 @@ def generate_cs_neutral_weights(
 def resolve_cs_min_leg_notional(allocated_capital: float) -> float:
     """Adaptive per-leg USD floor so small accounts keep ~20-24 diversified legs.
 
-    Binance altcoin USDT-M perp MIN_NOTIONAL is ~$5; a $10 floor on <$1,200 accounts
-    preserves 2x exchange safety headroom while avoiding the 4-8 leg concentration trap.
+    Binance altcoin USDT-M perp MIN_NOTIONAL is ~$5; the floor stays well above the
+    DUST_NOTIONAL_USD (10.0) cliff so a $12 leg can never be treated as dust on a
+    one-cent dip and force-flattened into a 6h cooldown.
     """
     cap = float(allocated_capital or 0.0)
     if cap <= 0.0 or cap >= 2000.0:
         return 25.0
     if cap < 1200.0:
-        return 10.0
+        return 12.0
     return 15.0
 
 

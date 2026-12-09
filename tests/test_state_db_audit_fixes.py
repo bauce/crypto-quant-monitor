@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, inspect, text
 
 from quant.web.database import Database, build_database_url, split_database_url
+from quant.web.live_engine import LiveLogRecord
 from quant.web.risk_notify import AccountRiskGuard, RiskConfig, WebhookNotifier
 from quant.web.server import create_app
 from quant.web.state import (
@@ -1110,3 +1111,117 @@ def test_on_market_tick_skips_disabled_flat_zero_strategies(
     assert ema.last_updated == "UNCHANGED"
     assert "breakout-sol" in called
     assert br.last_updated != "UNCHANGED"
+
+
+def test_trade_record_backfill_update_and_delete() -> None:
+    """record_trade returns the row id; update/delete keep the ledger truthful.
+
+    Regression for the "fake optimistic fill" P0: the DB used to keep the pre-fill
+    maker/Post-Only guess forever. Now the confirmed fill is backfilled and a
+    zero-fill rollback deletes the row."""
+    db = Database("sqlite://")
+
+    tid = db.record_trade(
+        strategy_id="s1", strategy_name="S1", symbol="BTC/USDT", side="BUY",
+        price=60000.0, signal_price=60000.0, qty=0.1, notional_usdt=6000.0,
+        fee=1.2, slippage_bps=2.80, realized_pnl=None,
+        order_type="LIMIT (Post-Only)",  # optimistic maker guess
+    )
+    assert tid > 0
+
+    def _row():
+        with db._engine.connect() as conn:
+            return conn.execute(
+                text(
+                    "SELECT is_maker, order_type, fee, slippage_bps, price, qty "
+                    "FROM trade_records WHERE id = :id"
+                ),
+                {"id": tid},
+            ).fetchone()
+
+    r = _row()
+    assert r is not None and r.is_maker == 1  # optimistic maker
+    assert "Post-Only" in str(r.order_type)
+
+    # Confirmed as a Taker fill with real numbers.
+    db.update_trade_record(
+        tid, price=60100.0, fee=3.0, slippage_bps=16.7,
+        order_type="MARKET (Taker-Fill)", is_maker=0, qty=0.1,
+    )
+    r = _row()
+    assert r.is_maker == 0
+    assert r.order_type == "MARKET (Taker-Fill)"
+    assert r.fee == 3.0
+    assert r.slippage_bps == 16.7
+    assert r.price == 60100.0
+
+    # A zero-fill failure deletes the optimistic row entirely.
+    db.delete_trade_record(tid)
+    assert _row() is None
+
+
+def test_state_backfills_and_deletes_trade_rows_on_fill_and_failure() -> None:
+    """End-to-end: optimistic insert -> fill backfill -> zero-fill rollback delete.
+
+    The dashboard DB used to keep the pre-fill maker/Post-Only guess forever, so
+    Taker fills (#564 WIF et al.) were permanently mislabeled and zero-fill failures
+    lingered as fake FILLED rows."""
+    state = DashboardState(
+        seed=1,
+        enable_public_market_fetch=False,
+        database_url="sqlite://",
+        auto_load_saved=False,
+        enable_background_worker=False,
+    )
+
+    def _make_rec() -> LiveLogRecord:
+        return LiveLogRecord(
+            timestamp="00:00:00",
+            strategy_id="s1",
+            strategy_name="S1",
+            symbol="BTC/USDT",
+            side="BUY",
+            price=60000.0,
+            signal_price=60000.0,
+            qty=0.1,
+            notional_usdt=6000.0,
+            fee=1.2,
+            fee_rate_pct=0.02,
+            slippage_usdt=1.0,
+            slippage_bps=2.8,
+            realized_pnl=None,
+            order_type="LIMIT (Post-Only)",
+            status="FILLED",
+        )
+
+    def _rows():
+        with state._db._engine.connect() as conn:
+            return conn.execute(
+                text("SELECT id, is_maker, order_type, fee, slippage_bps FROM trade_records")
+            ).fetchall()
+
+    # 1. Optimistic insert stores the maker guess.
+    rec = _make_rec()
+    state._on_engine_trade(rec)
+    assert rec.db_trade_id > 0
+    r = _rows()[0]
+    assert r.is_maker == 1
+
+    # 2. Fill confirmation backfills the real taker fill.
+    rec.order_type = "MARKET (Taker-Fill)"
+    rec.fee = 3.0
+    rec.slippage_bps = 16.7
+    rec.price = 60100.0
+    state._on_fill_confirmed(rec)
+    r = _rows()[0]
+    assert r.is_maker == 0
+    assert r.order_type == "MARKET (Taker-Fill)"
+    assert r.fee == 3.0
+    assert r.slippage_bps == 16.7
+
+    # 3. A zero-fill rollback deletes the optimistic row entirely.
+    rec2 = _make_rec()
+    state._on_engine_trade(rec2)
+    assert rec2.db_trade_id > 0
+    state._on_trade_failed(rec2)
+    assert len(_rows()) == 1  # only the backfilled row remains

@@ -468,12 +468,12 @@ def test_strategy_params_api_validation_persistence_and_reset(tmp_path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Small-Capital Adaptive CS50 ($512 min_leg=$10, BTC/ETH pre-filter, sticky)
+# Small-Capital Adaptive CS50 ($512 min_leg=$12, BTC/ETH pre-filter, sticky)
 # ---------------------------------------------------------------------------
 
 
 def test_cs50_small_capital_adaptive_pruning_prefilter_and_sticky() -> None:
-    assert resolve_cs_min_leg_notional(512.0) == 10.0
+    assert resolve_cs_min_leg_notional(512.0) == 12.0
     assert resolve_cs_min_leg_notional(1500.0) == 15.0
     assert resolve_cs_min_leg_notional(5000.0) == 25.0
 
@@ -485,7 +485,7 @@ def test_cs50_small_capital_adaptive_pruning_prefilter_and_sticky() -> None:
     betas = {c: 1.0 + 0.02 * (i % 5) for i, c in enumerate(longs + shorts)}
     min_notional_map = {"BTC": 105.0, "ETH": 21.0}
 
-    # On $512 with min_leg=$10: BTC ($105) & ETH ($21) pre-filtered, ~20+ diversified legs kept
+    # On $512 with min_leg=$12: BTC ($105) & ETH ($21) pre-filtered, ~20+ diversified legs kept
     adapted = adapt_weights_for_capital(
         raw,
         512.0,
@@ -566,7 +566,7 @@ def test_cs50_small_capital_adaptive_pruning_prefilter_and_sticky() -> None:
     assert "BTC/USDT" not in cs.pro_legs
     assert "ETH/USDT" not in cs.pro_legs
     assert len(cs.pro_legs) >= 16
-    assert "小资金适配($10/腿)" in cs.signal_summary
+    assert "小资金适配($12/腿)" in cs.signal_summary
 
 
 def test_macro_trend_backfills_past_1000_bar_exchange_cap(monkeypatch, tmp_path) -> None:
