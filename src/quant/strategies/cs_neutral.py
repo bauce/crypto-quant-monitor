@@ -107,6 +107,10 @@ class CSNeutralConfig(BaseModel):
     mode: Literal["rank", "zscore"] = "rank"
     beta_neutral: bool = True
     default_funding_rate: float = 0.0001
+    carry_crash_guard: bool = True
+    carry_crash_z_thr: float = Field(default=1.0, ge=0.25, le=4.0)
+    carry_crash_ret_72h: float = Field(default=0.10, ge=0.03, le=0.50)
+    leg_hard_stop_pct: float = Field(default=0.10, ge=0.04, le=0.35)
 
 
 def compute_causal_beta_and_residuals(
@@ -417,9 +421,28 @@ def compute_pure4_composite(
         empty = pd.DataFrame(0.0, index=idx, columns=coins, dtype=float)
         return empty, daily_vol, betas_df, {}
 
+    z_map = {k: cs_zscore(factors[k], clip=cfg.zscore_clip) for k in active_weights}
+    if cfg.carry_crash_guard and ("F6_Carry" in z_map or "F6_Prem" in z_map):
+        ret_72h = closes.pct_change(cfg.resid_mom_win)
+        z_resid = z_map.get("F1_ResidMom")
+        if z_resid is None:
+            z_resid = cs_zscore(factors["F1_ResidMom"], clip=cfg.zscore_clip)
+        crash_mask = (ret_72h <= -float(cfg.carry_crash_ret_72h)) | (
+            z_resid <= -float(cfg.carry_crash_z_thr)
+        )
+        squeeze_mask = (ret_72h >= float(cfg.carry_crash_ret_72h)) | (
+            z_resid >= float(cfg.carry_crash_z_thr)
+        )
+        for k in ("F6_Carry", "F6_Prem"):
+            if k in z_map:
+                zk = z_map[k]
+                zk = zk.where(~(crash_mask & (zk > 0.0)), 0.0)
+                zk = zk.where(~(squeeze_mask & (zk < 0.0)), 0.0)
+                z_map[k] = zk
+
     composite = pd.DataFrame(0.0, index=idx, columns=coins, dtype=float)
     for k, w_val in active_weights.items():
-        composite = composite + (w_val / total_w) * cs_zscore(factors[k], clip=cfg.zscore_clip)
+        composite = composite + (w_val / total_w) * z_map[k]
     active_factors = {k: factors[k] for k in active_weights}
     # Mask bars where fewer than min_valid_coins have finite closes
     valid_cnt = closes.notna().sum(axis=1)
@@ -760,6 +783,8 @@ def compute_live_cs_neutral_targets(
             "stagger_slots": cfg.stagger_slots,
             "active_factors": list(factors.keys()),
             "factor_beta_mode": cfg.factor_beta_mode,
+            "leg_hard_stop_pct": float(cfg.leg_hard_stop_pct),
+            "carry_crash_guard": bool(cfg.carry_crash_guard),
             "betas": {},
             "reason": "insufficient_data",
         }
@@ -837,6 +862,8 @@ def compute_live_cs_neutral_targets(
         "active_factors": list(factors.keys()),
         "active_weights": norm_aw,
         "factor_beta_mode": cfg.factor_beta_mode,
+        "leg_hard_stop_pct": float(cfg.leg_hard_stop_pct),
+        "carry_crash_guard": bool(cfg.carry_crash_guard),
         "betas": {str(c): round(float(b), 4) for c, b in last_betas.items() if math.isfinite(b)},
         "reason": "ok" if gross > 1e-6 else "warmup_or_flat",
     }

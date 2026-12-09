@@ -114,7 +114,7 @@ def test_live_engine_chandelier_stop_executes_market_exit_and_cooldown() -> None
     cd = pro.pro_stop_cooldowns.get("BTC/USDT")
     assert cd is not None
     assert cd[0] == 1
-    assert cd[1] > time.monotonic() + 3500.0
+    assert cd[1] > time.monotonic() + 11.5 * 3600.0
     assert engine._logs and "吊灯止损" in engine._logs[0].order_type
 
     # Immediate next tick past 300s throttle must NOT re-enter long while cooldown is active
@@ -128,6 +128,48 @@ def test_live_engine_chandelier_stop_executes_market_exit_and_cooldown() -> None
         futures_pro_stops={},
     )
     assert "BTC/USDT" not in pro.pro_legs
+
+
+def test_futures_pro_hard_stop_sets_12h_cooldown() -> None:
+    engine = LiveStrategyEngine(DEFAULT_SYMBOLS)
+    engine.testnet_order_enabled = True
+    engine.use_maker_orders = False
+
+    pro = next(s for s in engine.strategies if s.id == "futures-pro-v4")
+    pro.status = "running"
+    pro.allocated_capital = 10_000.0
+    pro.pro_legs["ETH/USDT"] = (-2.0, 2_000.0)
+    pro.last_trade_mono = 0.0
+
+    class _Ex:
+        def fetch_open_orders(self, symbol=None):  # type: ignore[no-untyped-def]
+            return []
+
+        def create_order(self, sym, order_type, side, amount, price=None, params=None):  # type: ignore[no-untyped-def]
+            return {"id": "stop-1", "status": "closed", "filled": float(amount), "average": 2_400.0}
+
+    prices = {sym: 100.0 for sym in DEFAULT_SYMBOLS}
+    prices["ETH/USDT"] = 2_400.0  # +20% against short -> exceeds 18% HARD_STOP_PCT
+    changes = {sym: 0.0 for sym in DEFAULT_SYMBOLS}
+
+    engine.on_market_tick(
+        prices,
+        changes,
+        futures_pro_targets={"ETH/USDT": -0.30},
+        exchange=_Ex(),  # type: ignore[arg-type]
+    )
+    assert "ETH/USDT" not in pro.pro_legs
+    cd = pro.pro_stop_cooldowns.get("ETH/USDT")
+    assert cd is not None and cd[0] == -1
+    assert cd[1] > time.monotonic() + 11.5 * 3600.0
+    assert any("硬止损" in lg.order_type for lg in engine.logs)
+
+    # Brief flat target (0.0) on next tick must NOT erase the 12h cooldown!
+    pro.last_trade_mono = 0.0
+    engine.on_market_tick(prices, changes, futures_pro_targets={"ETH/USDT": 0.0})
+    assert "ETH/USDT" in pro.pro_stop_cooldowns
+    engine.on_market_tick(prices, changes, futures_pro_targets={"ETH/USDT": -0.30})
+    assert "ETH/USDT" not in pro.pro_legs
 
 
 def test_dashboard_state_caches_and_exposes_chandelier_stops(tmp_path: Path) -> None:

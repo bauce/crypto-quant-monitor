@@ -590,3 +590,128 @@ def test_cs_neutral_env_factor_beta_mode_override(monkeypatch: pytest.MonkeyPatc
 
     monkeypatch.setenv("QUANT_CS_FACTOR_BETA_MODE", "invalid_value")
     assert _build_cs_neutral_cfg_from_env().factor_beta_mode == "kalman"
+
+
+def test_cs50_10pct_hard_stop_72h_cooldown_and_pre_neutralization_filter() -> None:
+    import time
+
+    prices = _base_prices()
+    engine = LiveStrategyEngine(list(prices.keys()))
+    engine.testnet_order_enabled = True
+    engine.use_maker_orders = False
+    changes = {k: 0.0 for k in prices}
+
+    cs = next(s for s in engine.strategies if s.id == "cs-neutral-50")
+    cs.allocated_capital = 2_000.0
+    engine.toggle_strategy("cs-neutral-50", prices)
+
+    targets = {
+        "ALT00/USDT": 0.05,
+        "ALT01/USDT": 0.05,
+        "ALT02/USDT": 0.05,
+        "ALT03/USDT": -0.05,
+        "ALT04/USDT": -0.05,
+        "ALT05/USDT": -0.05,
+    }
+    meta = {
+        "valid_coins": 50,
+        "net_beta": 0.0,
+        "stagger_slots": 3,
+        "rebal_every": 72,
+        "leg_hard_stop_pct": 0.10,
+    }
+    engine.on_market_tick(
+        prices,
+        changes,
+        cs_neutral_targets=targets,
+        cs_neutral_meta=meta,
+        exchange=None,
+    )
+    assert set(cs.pro_legs.keys()) == set(targets.keys())
+
+    # ALT00 long drops -12% -> exceeds default 10% leg hard stop -> closes via MARKET (硬止损)
+    prices["ALT00/USDT"] = 8.8
+    ex = _StubExchange(fill_price=8.8)
+    engine.on_market_tick(
+        prices,
+        changes,
+        cs_neutral_targets=targets,
+        cs_neutral_meta=meta,
+        exchange=ex,  # type: ignore[arg-type]
+    )
+    assert "ALT00/USDT" not in cs.pro_legs
+    assert ex.orders
+    assert any("硬止损" in lg.order_type for lg in engine.logs)
+    cd = cs.pro_stop_cooldowns.get("ALT00/USDT")
+    assert cd is not None
+    assert cd[0] == 1
+    assert cd[1] > time.monotonic() + 71.0 * 3600.0
+
+    # Next tick (past 300s rebalance throttle) still wants ALT00 long,
+    # but ALT00 must remain excluded and remaining legs stay open & balanced.
+    cs.last_trade_mono = 0.0
+    prices["ALT00/USDT"] = 9.0
+    engine.on_market_tick(
+        prices,
+        changes,
+        cs_neutral_targets=targets,
+        cs_neutral_meta=meta,
+        exchange=None,
+    )
+    assert "ALT00/USDT" not in cs.pro_legs
+    assert len(cs.pro_legs) == 5
+
+
+def test_cs50_post_exit_anti_ping_pong_cooldown_blocks_same_dir_reentry() -> None:
+    import time
+
+    prices = _base_prices()
+    engine = LiveStrategyEngine(list(prices.keys()))
+    engine.use_maker_orders = False
+    changes = {k: 0.0 for k in prices}
+
+    cs = next(s for s in engine.strategies if s.id == "cs-neutral-50")
+    cs.allocated_capital = 2_000.0
+    engine.toggle_strategy("cs-neutral-50", prices)
+
+    targets_v1 = {
+        "ALT00/USDT": 0.05,
+        "ALT01/USDT": 0.05,
+        "ALT02/USDT": 0.05,
+        "ALT03/USDT": -0.05,
+        "ALT04/USDT": -0.05,
+        "ALT05/USDT": -0.05,
+    }
+    meta = {
+        "valid_coins": 50,
+        "net_beta": 0.0,
+        "stagger_slots": 3,
+        "rebal_every": 72,
+        "leg_hard_stop_pct": 0.10,
+    }
+    engine.on_market_tick(prices, changes, cs_neutral_targets=targets_v1, cs_neutral_meta=meta)
+    assert "ALT00/USDT" in cs.pro_legs
+
+    # Rebalance exits ALT00 cleanly (dropped from targets)
+    cs.last_trade_mono = 0.0
+    targets_v2 = {k: v for k, v in targets_v1.items() if k != "ALT00/USDT"}
+    targets_v2["ALT06/USDT"] = 0.05
+    engine.on_market_tick(prices, changes, cs_neutral_targets=targets_v2, cs_neutral_meta=meta)
+    assert "ALT00/USDT" not in cs.pro_legs
+    cd = cs.pro_stop_cooldowns.get("ALT00/USDT")
+    assert cd is not None and cd[0] == 1
+    assert cd[1] > time.monotonic() + 5.5 * 3600.0
+
+    # 5 minutes later (past 300s throttle), target flips back to +0.05 on ALT00:
+    # same-direction re-entry is blocked for 6h!
+    cs.last_trade_mono = 0.0
+    engine.on_market_tick(prices, changes, cs_neutral_targets=targets_v1, cs_neutral_meta=meta)
+    assert "ALT00/USDT" not in cs.pro_legs
+
+    # Opposite-direction flip (-0.05 short on ALT00) clears cooldown and is allowed
+    cs.last_trade_mono = 0.0
+    targets_flip = dict(targets_v1)
+    targets_flip["ALT00/USDT"] = -0.05
+    engine.on_market_tick(prices, changes, cs_neutral_targets=targets_flip, cs_neutral_meta=meta)
+    assert "ALT00/USDT" in cs.pro_legs
+    assert cs.pro_legs["ALT00/USDT"][0] < 0.0

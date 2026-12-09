@@ -276,7 +276,7 @@ def build_debug_runtime(state: DashboardState, *, log_limit: int = 100) -> dict[
     snapshot_summary: dict[str, Any] | None = None
     if cached_snap is not None:
         snapshot_summary = {
-            "updated_at": cached_snap.updated_at,
+            "updated_at": cached_snap.connection.updated_at,
             "connection": cached_snap.connection.model_dump(),
             "pnl": cached_snap.pnl.model_dump(),
             "balances": [b.model_dump() for b in cached_snap.balances],

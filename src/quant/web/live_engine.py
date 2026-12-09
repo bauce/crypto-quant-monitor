@@ -1780,6 +1780,10 @@ class LiveStrategyEngine:
         execution_gate: dict[str, object] | None = None,
     ) -> None:
         """Execute 50-coin beta-neutral weights with capital-aware leg pruning."""
+        leg_hard_stop = max(
+            0.04,
+            min(0.35, float((meta_info or {}).get("leg_hard_stop_pct") or 0.10)),
+        )
         if s.status == "running" and s.allocated_capital <= 0 and s.pro_legs:
             self._eval_futures_pro(
                 s,
@@ -1792,7 +1796,7 @@ class LiveStrategyEngine:
                 exit_weight_thr=0.005,
                 rebal_weight_thr=0.025,
                 display_weight_thr=0.01,
-                hard_stop_pct=0.35,
+                hard_stop_pct=leg_hard_stop,
                 place_exchange_stop=False,
                 maker_timeout_sec=45.0,
                 maker_poll_sec=3.0,
@@ -1826,7 +1830,12 @@ class LiveStrategyEngine:
                 if math.isfinite(fv):
                     meta_betas[str(k).split("/")[0]] = fv
 
-        filtered_targets: dict[str, float] = {}
+        now_mono = time.monotonic()
+        for cd_sym in list(s.pro_stop_cooldowns.keys()):
+            if now_mono >= s.pro_stop_cooldowns[cd_sym][1]:
+                s.pro_stop_cooldowns.pop(cd_sym, None)
+
+        base_filtered: dict[str, float] = {}
         for sym, w in targets.items():
             if self.is_symbol_quarantined(sym):
                 continue
@@ -1834,9 +1843,9 @@ class LiveStrategyEngine:
                 exchange, sym, self.market_type
             ):
                 continue
-            filtered_targets[sym] = w
-        skipped_cnt = len(targets) - len(filtered_targets)
-        if not filtered_targets:
+            base_filtered[sym] = w
+        non_tradable_cnt = len(targets) - len(base_filtered)
+        if not base_filtered:
             mode_tag = "PostOnly优先" if self.use_maker_orders else "市价Taker"
             if s.pro_legs:
                 s.signal_summary = (
@@ -1845,6 +1854,26 @@ class LiveStrategyEngine:
             else:
                 s.signal_summary = f"Pure4_Core 3槽72h交错({mode_tag} · 目标币种暂不可交易)"
             return
+
+        # Pre-exclude non-held symbols in active same-direction stop/exit cooldown before
+        # neutralize_weights and adapt_weights_for_capital when enough breadth remains, so
+        # remaining legs stay dollar/beta neutral and do not starve gross exposure.
+        cd_candidate = {
+            sym: w
+            for sym, w in base_filtered.items()
+            if not (
+                sym in s.pro_stop_cooldowns
+                and sym not in s.pro_legs
+                and (s.pro_stop_cooldowns[sym][0] * float(w)) > 0.0
+            )
+        }
+        cd_pos = sum(1 for v in cd_candidate.values() if float(v) > 1e-6)
+        cd_neg = sum(1 for v in cd_candidate.values() if float(v) < -1e-6)
+        if cd_pos >= 2 and cd_neg >= 2:
+            filtered_targets = cd_candidate
+        else:
+            filtered_targets = base_filtered
+        skipped_cnt = len(targets) - len(filtered_targets)
 
         cfg_gross = float((meta_info or {}).get("gross_target") or 1.0)
         cfg_max_single = float((meta_info or {}).get("max_single") or 0.08)
@@ -1925,8 +1954,8 @@ class LiveStrategyEngine:
             meta_tag = f" · {vc}币 {slots}槽/{reb}h Δβ={nb:+.2f}{fbm_tag}"
         if s.allocated_capital > 0 and min_leg < 25.0:
             meta_tag += f" · 小资金适配(${min_leg:.0f}/腿)"
-        if skipped_cnt > 0:
-            meta_tag += f" · 已过滤{skipped_cnt}非交易币"
+        if non_tradable_cnt > 0:
+            meta_tag += f" · 已过滤{non_tradable_cnt}非交易币"
 
         self._eval_futures_pro(
             s,
@@ -1939,12 +1968,15 @@ class LiveStrategyEngine:
             exit_weight_thr=0.005,
             rebal_weight_thr=0.025,
             display_weight_thr=0.01,
-            hard_stop_pct=0.35,
+            hard_stop_pct=leg_hard_stop,
             place_exchange_stop=False,
             meta_tag=meta_tag,
             maker_timeout_sec=45.0,
             maker_poll_sec=3.0,
             execution_gate=execution_gate,
+            stop_cooldown_sec=72.0 * 3600.0,
+            hard_stop_cooldown_sec=72.0 * 3600.0,
+            exit_cooldown_sec=6.0 * 3600.0,
         )
 
     def _eval_macro_trend(
@@ -2072,6 +2104,9 @@ class LiveStrategyEngine:
         maker_timeout_sec: float = 20.0,
         maker_poll_sec: float = 2.0,
         execution_gate: dict[str, object] | None = None,
+        stop_cooldown_sec: float = 12.0 * 3600.0,
+        hard_stop_cooldown_sec: float | None = None,
+        exit_cooldown_sec: float = 0.0,
     ) -> None:
         """Execute multi-coin target weights (FuturesPro V5 / Fusion V1 / CS-Neutral)."""
         if not targets and s.allocated_capital > 0:
@@ -2210,6 +2245,7 @@ class LiveStrategyEngine:
             eval_items = list(eff_targets.items())
 
         rebalanced = False
+        normal_exited_dirs: dict[str, int] = {}
         strat_gen = self._strategy_generations.get(s.id, 0)
 
         for sym, target_w in eval_items:
@@ -2287,12 +2323,7 @@ class LiveStrategyEngine:
             if cd is not None:
                 stopped_dir, expiry_ts = cd
                 want_dir = 1 if target_w > 0 else (-1 if target_w < 0 else 0)
-                if (
-                    now >= expiry_ts
-                    or want_dir == 0
-                    or want_dir != stopped_dir
-                    or abs(target_w) < exit_weight_thr
-                ):
+                if now >= expiry_ts or (want_dir != 0 and want_dir != stopped_dir):
                     s.pro_stop_cooldowns.pop(sym, None)
                 elif is_initial_entry:
                     continue
@@ -2410,6 +2441,13 @@ class LiveStrategyEngine:
                 s.leg_entry_slip.pop(sym, None)
                 s.leg_funding_pnl.pop(sym, None)
                 action_lbl = "CLOSE" if abs(cur_qty) > 1e-8 else "OPEN"
+                if (
+                    abs(cur_qty) > 1e-8
+                    and stop_reason is None
+                    and exit_cooldown_sec > 0.0
+                    and s.allocated_capital > 0.0
+                ):
+                    normal_exited_dirs[sym] = 1 if cur_qty > 0 else -1
             elif abs(cur_qty) <= 1e-8:
                 s.pro_legs[sym] = (new_qty, exec_p)
                 s.leg_entry_fee[sym] = fee
@@ -2560,10 +2598,20 @@ class LiveStrategyEngine:
         if stale_px_syms:
             s.signal_summary += f" · ⚠️{len(stale_px_syms)}腿无行情(止损暂停/仅可平仓)"
 
-        # Apply the software-stop cooldown AFTER the rebalance (the cooldown check
-        # clears when the target is zero, so setting it before would be a no-op).
+        # Apply post-exit & software-stop cooldowns AFTER the rebalance.
+        for sym, d in normal_exited_dirs.items():
+            if sym not in stopped_dirs:
+                s.pro_stop_cooldowns[sym] = (d, now + exit_cooldown_sec)
         for sym, d in stopped_dirs.items():
-            cd_sec = 3600.0 if stopped_reasons.get(sym) == "chandelier" else 900.0
+            cd_sec = (
+                stop_cooldown_sec
+                if stopped_reasons.get(sym) == "chandelier"
+                else (
+                    hard_stop_cooldown_sec
+                    if hard_stop_cooldown_sec is not None
+                    else stop_cooldown_sec
+                )
+            )
             s.pro_stop_cooldowns[sym] = (d, now + cd_sec)
         if stopped_dirs:
             s.last_trade_mono = now

@@ -277,3 +277,53 @@ def test_kalman_factor_beta_causality_huber_robustness_and_ols_parity() -> None:
     assert m_ols["factor_beta_mode"] == "ols"
     assert m_kf["betas"] == m_ols["betas"]
     assert t_kf != t_ols
+
+
+def test_carry_crash_and_squeeze_guard_prevents_catching_falling_knives() -> None:
+    ohlcv_map, funding_map = _make_synthetic_panel(n_coins=24, n_bars=400, seed=42)
+    idx = next(iter(ohlcv_map.values())).index
+
+    # COIN00 crashes -25% over the last 72h while shorts push funding & basis deeply negative
+    # (classic falling-knife Carry trap like ALGO/USDT).
+    crash_df = ohlcv_map["COIN00"].copy()
+    ramp_down = np.linspace(1.0, 0.72, 72)
+    crash_df.iloc[-72:, crash_df.columns.get_loc("close")] = (
+        float(crash_df["close"].iloc[-73]) * ramp_down
+    )
+    crash_df.iloc[-72:, crash_df.columns.get_loc("high")] = crash_df["close"].iloc[-72:] * 1.01
+    crash_df.iloc[-72:, crash_df.columns.get_loc("low")] = crash_df["close"].iloc[-72:] * 0.99
+    crash_df["premium_close"] = 0.0
+    crash_df.iloc[-72:, crash_df.columns.get_loc("premium_close")] = -0.0020
+    ohlcv_map["COIN00"] = crash_df
+    funding_map["COIN00"] = pd.Series(-0.0010, index=idx)
+
+    # COIN01 surges +25% over the last 72h with extreme positive funding & basis (squeeze trap).
+    squeeze_df = ohlcv_map["COIN01"].copy()
+    ramp_up = np.linspace(1.0, 1.30, 72)
+    squeeze_df.iloc[-72:, squeeze_df.columns.get_loc("close")] = (
+        float(squeeze_df["close"].iloc[-73]) * ramp_up
+    )
+    squeeze_df.iloc[-72:, squeeze_df.columns.get_loc("high")] = (
+        squeeze_df["close"].iloc[-72:] * 1.01
+    )
+    squeeze_df.iloc[-72:, squeeze_df.columns.get_loc("low")] = squeeze_df["close"].iloc[-72:] * 0.99
+    squeeze_df["premium_close"] = 0.0
+    squeeze_df.iloc[-72:, squeeze_df.columns.get_loc("premium_close")] = 0.0020
+    ohlcv_map["COIN01"] = squeeze_df
+    funding_map["COIN01"] = pd.Series(0.0010, index=idx)
+
+    cfg_guarded = CSNeutralConfig(warmup=120, carry_crash_guard=True)
+    targets_g, meta_g = compute_live_cs_neutral_targets(
+        ohlcv_map, cfg_guarded, funding_map=funding_map, symbol_suffix=""
+    )
+    assert meta_g["carry_crash_guard"] is True
+    assert abs(float(meta_g["leg_hard_stop_pct"]) - 0.10) < 1e-6
+    assert targets_g.get("COIN00", 0.0) <= 0.0
+    assert targets_g.get("COIN01", 0.0) >= 0.0
+
+    # Zero-lookahead causality holds with carry_crash_guard enabled
+    assert verify_zero_lookahead(
+        lambda sub: generate_cs_neutral_weights(sub, cfg_guarded, funding_map=funding_map),
+        ohlcv_map,
+        cutoff_ratio=0.70,
+    )

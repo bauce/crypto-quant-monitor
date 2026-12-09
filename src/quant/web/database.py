@@ -21,7 +21,8 @@ import re
 import threading
 import time
 from collections import Counter
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote, quote_plus
@@ -223,6 +224,15 @@ def _clean_scalar(val: Any) -> Any:
         return None
     if isinstance(val, bool):
         return val
+    if isinstance(val, (datetime, date)):
+        try:
+            iso = val.isoformat()
+            return None if iso == "NaT" else iso
+        except Exception:  # noqa: BLE001
+            return None
+    if isinstance(val, Decimal):
+        f = float(val)
+        return f if math.isfinite(f) else None
     if hasattr(val, "item"):
         try:
             val = val.item()
@@ -230,7 +240,9 @@ def _clean_scalar(val: Any) -> Any:
             pass
     if isinstance(val, float) and not math.isfinite(val):
         return None
-    return val
+    if isinstance(val, (str, int, float, bool)):
+        return val
+    return str(val)
 
 
 def _clean_float(val: Any, default: float = 0.0) -> float:
@@ -280,6 +292,8 @@ def _sanitize_json_obj(obj: Any) -> Any:
         return {str(k): _sanitize_json_obj(v) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
         return [_sanitize_json_obj(v) for v in obj]
+    if isinstance(obj, (set, frozenset)):
+        return [_sanitize_json_obj(v) for v in sorted(obj, key=str)]
     return _clean_scalar(obj)
 
 

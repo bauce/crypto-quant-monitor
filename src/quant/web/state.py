@@ -515,6 +515,15 @@ _STRATEGY_PARAM_SCHEMAS: tuple[dict[str, object], ...] = (
                 "max": 10.0,
                 "step": 0.5,
             },
+            {
+                "key": "leg_hard_stop_pct",
+                "label": "单币硬止损阈值",
+                "hint": "范围 0.04 ~ 0.35（默认 0.10 = 单腿浮亏达 10% 强制平仓并冷静 72h）",
+                "kind": "float",
+                "min": 0.04,
+                "max": 0.35,
+                "step": 0.01,
+            },
         ],
     },
     {
@@ -1439,6 +1448,7 @@ class DashboardState:
                 "stagger_slots": cfg.stagger_slots,
                 "kf_beta_q": cfg.kf_beta_q,
                 "kf_beta_huber_k": cfg.kf_beta_huber_k,
+                "leg_hard_stop_pct": cfg.leg_hard_stop_pct,
             }
         if group_id == "macro-trend-majors":
             cfg_m = _build_macro_trend_cfg_from_env()
@@ -1487,6 +1497,7 @@ class DashboardState:
                 "stagger_slots": cfg.stagger_slots,
                 "kf_beta_q": cfg.kf_beta_q,
                 "kf_beta_huber_k": cfg.kf_beta_huber_k,
+                "leg_hard_stop_pct": cfg.leg_hard_stop_pct,
             }
         if group_id == "macro-trend-majors":
             cfg_m = self._macro_trend_cfg

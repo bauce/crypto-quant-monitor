@@ -431,3 +431,40 @@ def test_readonly_sql_query_guardrails_and_writability_restored() -> None:
     eq_stats = state._db.get_equity_stats("demo")
     assert eq_stats["points"] == 1.0
     assert eq_stats["peak_equity"] == 10_123.0
+
+
+def test_debug_runtime_and_postmortem_with_cached_snapshot_and_numpy_meta() -> None:
+    import numpy as np
+    import pandas as pd
+
+    state = _make_state()
+    client = TestClient(create_app(state))
+    dbg_key = client.get("/api/settings/debug").json()["key"]
+    hdr = {"X-Debug-Key": dbg_key}
+
+    # Populate state._latest_snapshot via /api/snapshot (this previously caused AttributeError)
+    # and store numpy/Timestamp/set values in meta dicts.
+    assert client.get("/api/snapshot").status_code == 200
+    state._latest_snapshot = state.get_snapshot()
+    state._cs_neutral_meta = {
+        "valid_coins": np.int64(50),
+        "net_beta": np.float64(0.0123),
+        "nan_val": np.float64(float("nan")),
+        "last_bar": pd.Timestamp("2026-12-09T03:00:00Z"),
+        "tags": {"b", "a"},
+    }
+
+    rt_resp = client.get("/api/debug/runtime", headers=hdr)
+    assert rt_resp.status_code == 200
+    rt_body = rt_resp.json()
+    assert rt_body["snapshot_cached"] is True
+    assert rt_body["snapshot"]["updated_at"] != ""
+    meta = rt_body["model_targets"]["cs_neutral_meta"]
+    assert meta["valid_coins"] == 50
+    assert meta["nan_val"] is None
+    assert meta["last_bar"].startswith("2026-12-09")
+    assert meta["tags"] == ["a", "b"]
+
+    pm_resp = client.get("/api/debug/postmortem?days=7", headers=hdr)
+    assert pm_resp.status_code == 200
+    assert "loss_breakdown" in pm_resp.json()
