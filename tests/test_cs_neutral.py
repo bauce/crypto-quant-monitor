@@ -327,3 +327,37 @@ def test_carry_crash_and_squeeze_guard_prevents_catching_falling_knives() -> Non
         ohlcv_map,
         cutoff_ratio=0.70,
     )
+
+
+def test_crash_guard_trend_stops_short_chasing_crashed_coin() -> None:
+    """A crashed coin must not keep drawing fresh shorts from F2/F1 into its bounce.
+
+    Regression for the ALGO-style live loss: momentum/distance factors kept shorting
+    a coin that had already crashed, with no carry signal to stop them."""
+    ohlcv_map, funding_map = _make_synthetic_panel(n_coins=24, n_bars=400, seed=42)
+
+    # COIN00 crashes -25% over the last 72h.
+    crash_df = ohlcv_map["COIN00"].copy()
+    ramp_down = np.linspace(1.0, 0.72, 72)
+    crash_df.iloc[-72:, crash_df.columns.get_loc("close")] = (
+        float(crash_df["close"].iloc[-73]) * ramp_down
+    )
+    crash_df.iloc[-72:, crash_df.columns.get_loc("high")] = crash_df["close"].iloc[-72:] * 1.01
+    crash_df.iloc[-72:, crash_df.columns.get_loc("low")] = crash_df["close"].iloc[-72:] * 0.99
+    ohlcv_map["COIN00"] = crash_df
+
+    cfg_on = CSNeutralConfig(warmup=120, crash_guard_trend=True)
+    cfg_off = CSNeutralConfig(warmup=120, crash_guard_trend=False)
+    t_on, _ = compute_live_cs_neutral_targets(
+        ohlcv_map, cfg_on, funding_map=funding_map, symbol_suffix=""
+    )
+    t_off, _ = compute_live_cs_neutral_targets(
+        ohlcv_map, cfg_off, funding_map=funding_map, symbol_suffix=""
+    )
+
+    # With the trend guard on, the crashed coin's short is materially reduced
+    # (the residual weight comes from cross-sectional neutralization, not from
+    # chasing the crash).
+    w_on = t_on.get("COIN00", 0.0)
+    w_off = t_off.get("COIN00", 0.0)
+    assert abs(w_on) < abs(w_off) * 0.6

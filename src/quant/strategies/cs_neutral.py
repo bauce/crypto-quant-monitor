@@ -111,6 +111,10 @@ class CSNeutralConfig(BaseModel):
     carry_crash_z_thr: float = Field(default=1.0, ge=0.25, le=4.0)
     carry_crash_ret_72h: float = Field(default=0.10, ge=0.03, le=0.50)
     carry_crash_ret_168h: float = Field(default=0.20, ge=0.05, le=0.80)
+    # Trend-side crash guard: stop the momentum / distance-to-high factors from
+    # chasing a coin that has already crashed (or squeezed) into its bounce. This
+    # is the ALGO-style live loss driver (F2/F1 kept shorting a crashed coin).
+    crash_guard_trend: bool = True
     leg_hard_stop_pct: float = Field(default=0.10, ge=0.04, le=0.35)
 
 
@@ -475,6 +479,23 @@ def compute_pure4_composite(
                 zk = z_map[k]
                 zk = zk.where(~(crash_mask & (zk > 0.0)), 0.0)
                 zk = zk.where(~(squeeze_mask & (zk < 0.0)), 0.0)
+                z_map[k] = zk
+
+    # Trend-side crash guard (pure-price): a coin already >=20% off its 168h high
+    # (or in a sharp 72h drawdown) must not be chased by the momentum / distance
+    # factors. F2/F1 have no intrinsic carry signal, so a crashed coin would
+    # otherwise keep drawing fresh shorts straight into its bounce (ALGO-style).
+    # Only the crash (short-chasing) side is gated; chasing an up-trend stays a
+    # legitimate trend-following signal.
+    if cfg.crash_guard_trend and ("F2_DistHigh" in z_map or "F1_ResidMom" in z_map):
+        ret_72h_t = closes.pct_change(cfg.resid_mom_win)
+        price_crash = _crash_state_frame(closes, highs, cfg) | (
+            ret_72h_t <= -float(cfg.carry_crash_ret_72h)
+        )
+        for k in ("F2_DistHigh", "F1_ResidMom"):
+            if k in z_map:
+                zk = z_map[k]
+                zk = zk.where(~(price_crash & (zk < 0.0)), 0.0)
                 z_map[k] = zk
 
     composite = pd.DataFrame(0.0, index=idx, columns=coins, dtype=float)
