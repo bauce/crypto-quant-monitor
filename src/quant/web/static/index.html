@@ -12,7 +12,7 @@
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="Quant Monitor" />
-  <link rel="stylesheet" href="/static/styles.css?v=15" />
+  <link rel="stylesheet" href="/static/styles.css?v=16" />
 </head>
 <body data-active-view="overview">
   <div class="app-shell">
@@ -47,6 +47,7 @@
         <button type="button" class="settings-tab" data-tab="db">数据库</button>
         <button type="button" class="settings-tab" data-tab="strategies">策略管理</button>
         <button type="button" class="settings-tab" data-tab="params">策略参数</button>
+        <button type="button" class="settings-tab" data-tab="debug">调试接口</button>
       </div>
 
       <div id="settings-tab-api" class="settings-tab-pane">
@@ -284,6 +285,76 @@
             <div id="params-feedback" class="meta-text" role="status" aria-live="polite"></div>
           </div>
         </form>
+      </div>
+
+      <div id="settings-tab-debug" class="settings-tab-pane hidden">
+        <div class="card-header">
+          <div>
+            <h2>调试与复盘接口 (Debug API)</h2>
+            <p class="hint">通过专用只读密钥访问数据库表、只读 SQL、系统运行状态与亏损复盘包（凭据与推送 Token 自动脱敏）；支持通过请求头 <code>X-Debug-Key</code>、<code>Authorization: Bearer</code> 或查询参数 <code>?key=</code> 鉴权。</p>
+          </div>
+          <span id="debug-key-status" class="tag up">只读已启用</span>
+        </div>
+
+        <div class="debug-key-panel">
+          <div class="debug-key-row">
+            <label class="field debug-key-field">
+              <span>当前调试密钥</span>
+              <input
+                id="debug-api-key"
+                type="password"
+                readonly
+                autocomplete="off"
+                placeholder="加载中…"
+              />
+            </label>
+            <div class="debug-key-meta">
+              <span class="meta-text">生成时间：<span id="debug-key-created-at">--</span></span>
+            </div>
+            <div class="btn-group">
+              <button type="button" id="btn-toggle-debug-key" class="btn btn-outline btn-sm">显示密钥</button>
+              <button type="button" id="btn-copy-debug-key" class="btn btn-outline btn-sm">复制密钥</button>
+              <button type="button" id="btn-test-debug-api" class="btn btn-primary btn-sm">检测连接</button>
+              <button type="button" id="btn-reset-debug-key" class="btn btn-ghost btn-danger-ghost btn-sm" data-op>重置密钥</button>
+            </div>
+          </div>
+          <div id="debug-feedback" class="meta-text" role="status" aria-live="polite" style="margin-top:8px;"></div>
+
+          <div class="debug-usage-box">
+            <div class="debug-usage-head">
+              <span class="meta-text">快速拉取 7 日复盘包示例（<code>curl</code>）：</span>
+              <button type="button" id="btn-copy-debug-curl" class="btn btn-outline btn-sm">复制复盘命令</button>
+            </div>
+            <pre id="debug-curl-example" class="debug-code-block"></pre>
+          </div>
+
+          <div class="debug-endpoints-grid">
+            <div class="debug-endpoint-item">
+              <code>GET /api/debug/postmortem?days=7</code>
+              <span>一站式复盘包（系统健康、运行态、策略/币种/订单类型亏损拆解、最差成交与近期成交）</span>
+            </div>
+            <div class="debug-endpoint-item">
+              <code>GET /api/debug/system</code>
+              <span>进程、线程、内存、WS/Micro Feed、风控熔断、对账、拥挤度与数据库表统计</span>
+            </div>
+            <div class="debug-endpoint-item">
+              <code>GET /api/debug/runtime?log_limit=100</code>
+              <span>策略实时状态/持仓/未实现盈亏、模型目标权重、策略参数、敞口与执行日志</span>
+            </div>
+            <div class="debug-endpoint-item">
+              <code>GET /api/debug/db/overview</code>
+              <span>数据库配置（脱敏）及全部表行数、字段结构与时间范围</span>
+            </div>
+            <div class="debug-endpoint-item">
+              <code>GET /api/debug/db/table/{table}?limit=100</code>
+              <span>分页查询指定表（支持 symbol/strategy_id/side/mode/since_ts/until_ts，凭据自动脱敏）</span>
+            </div>
+            <div class="debug-endpoint-item">
+              <code>POST /api/debug/db/query</code>
+              <span>执行只读 SQL（仅限 SELECT/WITH/EXPLAIN，禁止 DML/DDL 与凭据表直查）</span>
+            </div>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -656,6 +727,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=36"></script>
+  <script src="/static/app.js?v=37"></script>
 </body>
 </html>

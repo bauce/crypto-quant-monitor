@@ -13,11 +13,21 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from quant.web.debug_api import (
+    DebugKeySettings,
+    DebugSqlQueryRequest,
+    build_debug_index,
+    build_debug_postmortem,
+    build_debug_runtime,
+    build_debug_system,
+    extract_debug_key,
+)
 from quant.web.reconciler import ReconcileReport
 from quant.web.risk_notify import RiskConfig, RiskStatus
 from quant.web.state import (
@@ -42,7 +52,9 @@ _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 # Read-only dashboard data is public; these GET paths still expose sensitive
 # configuration and are password-gated like the state-changing (POST) endpoints.
-_SENSITIVE_GET_PATHS = frozenset({"/api/settings/database", "/api/orders/orphans/scan"})
+_SENSITIVE_GET_PATHS = frozenset(
+    {"/api/settings/database", "/api/settings/debug", "/api/orders/orphans/scan"}
+)
 
 
 def _password_enabled() -> bool:
@@ -132,21 +144,48 @@ def create_app(state: DashboardState | None = None) -> FastAPI:
         if request.url.path == "/health":
             return await call_next(request)
 
+        # Debug endpoints use their own secret debug key (independent of Basic Auth).
+        if request.url.path == "/api/debug" or request.url.path.startswith("/api/debug/"):
+            if request.method == "OPTIONS":
+                return await call_next(request)
+            token = extract_debug_key(request)
+            if not dashboard_state.verify_debug_key(token):
+                return JSONResponse(
+                    status_code=401,
+                    content={
+                        "detail": (
+                            "Invalid or missing debug key. "
+                            "Provide X-Debug-Key header, Authorization: Bearer <key>, "
+                            "or ?key=<key>."
+                        )
+                    },
+                    headers={"Cache-Control": "no-store"},
+                )
+            resp = await call_next(request)
+            resp.headers["Cache-Control"] = "no-store"
+            return resp
+
         auth_header = request.headers.get("Authorization", "")
         # Public read access: GET/HEAD/OPTIONS are open for the dashboard view,
-        # except sensitive settings reads (database config, orphan-order scan).
+        # except sensitive settings reads (database config, debug key, orphan-order scan).
         if request.method in ("GET", "HEAD", "OPTIONS"):
             if request.url.path in _SENSITIVE_GET_PATHS and not _is_basic_auth_valid(
                 auth_header
             ):
                 return _unauthorized_response()
-            return await call_next(request)
+            resp = await call_next(request)
+            if request.url.path == "/api/settings/debug":
+                resp.headers["Cache-Control"] = "no-store"
+            return resp
 
         # Everything else (POST/PUT/DELETE/PATCH) mutates state or settings and
         # requires the dashboard password when DASHBOARD_PASSWORD is configured.
         if not _is_basic_auth_valid(auth_header):
             return _unauthorized_response()
-        return await call_next(request)
+        resp = await call_next(request)
+        if request.url.path in ("/api/settings/debug", "/api/settings/debug/reset"):
+            resp.headers["Cache-Control"] = "no-store"
+        return resp
 
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
@@ -225,6 +264,83 @@ def create_app(state: DashboardState | None = None) -> FastAPI:
     @app.post("/api/settings/database")
     def update_database_settings(req: DatabaseSettingsRequest) -> dict[str, object]:
         return dashboard_state.update_database_settings(req)
+
+    @app.get("/api/settings/debug", response_model=DebugKeySettings)
+    def get_debug_settings() -> dict[str, object]:
+        return dashboard_state.get_debug_key_settings()
+
+    @app.post("/api/settings/debug/reset", response_model=DebugKeySettings)
+    def reset_debug_settings() -> dict[str, object]:
+        return dashboard_state.reset_debug_key()
+
+    @app.get("/api/debug")
+    def debug_index() -> dict[str, object]:
+        return build_debug_index(dashboard_state)
+
+    @app.get("/api/debug/system")
+    def debug_system() -> dict[str, object]:
+        return build_debug_system(dashboard_state)
+
+    @app.get("/api/debug/runtime")
+    def debug_runtime(log_limit: int = 100) -> dict[str, object]:
+        return build_debug_runtime(dashboard_state, log_limit=log_limit)
+
+    @app.get("/api/debug/postmortem")
+    def debug_postmortem(
+        days: int = 7, trade_limit: int = 200, log_limit: int = 100
+    ) -> dict[str, object]:
+        return build_debug_postmortem(
+            dashboard_state, days=days, trade_limit=trade_limit, log_limit=log_limit
+        )
+
+    @app.get("/api/debug/db/overview")
+    def debug_db_overview() -> dict[str, object]:
+        return {
+            "database": dashboard_state.get_database_settings().model_dump(),
+            "tables": dashboard_state._db.get_tables_overview(),
+        }
+
+    @app.get("/api/debug/db/table/{table_name}")
+    def debug_db_table(
+        table_name: str,
+        limit: int = 100,
+        offset: int = 0,
+        order: Literal["desc", "asc"] = "desc",
+        symbol: str | None = None,
+        strategy_id: str | None = None,
+        side: str | None = None,
+        mode: str | None = None,
+        since_ts: int | None = None,
+        until_ts: int | None = None,
+    ) -> dict[str, object]:
+        try:
+            return dashboard_state._db.query_table(
+                table_name,
+                limit=limit,
+                offset=offset,
+                order=order,
+                symbol=symbol,
+                strategy_id=strategy_id,
+                side=side,
+                mode=mode,
+                since_ts=since_ts,
+                until_ts=until_ts,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=f"Table '{table_name}' not found") from exc
+
+    @app.post("/api/debug/db/query")
+    def debug_db_query(req: DebugSqlQueryRequest) -> dict[str, object]:
+        try:
+            return dashboard_state._db.execute_readonly_sql(req.sql, limit=req.limit)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(
+                status_code=400, detail=f"SQL query failed: {type(exc).__name__}: {exc}"
+            ) from exc
 
     @app.post("/api/notifications/test")
     def test_notification() -> dict[str, object]:

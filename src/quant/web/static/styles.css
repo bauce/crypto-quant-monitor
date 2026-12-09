@@ -1608,3 +1608,77 @@ input[type="checkbox"][switch]:focus-visible {
   border: 0 !important;
   white-space: nowrap !important;
 }
+.debug-key-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.debug-key-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px;
+}
+.debug-key-field {
+  flex: 1 1 320px;
+  min-width: 220px;
+}
+.debug-key-field input {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+.debug-key-meta {
+  padding-bottom: 8px;
+}
+.debug-usage-box {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px;
+  background: rgba(15, 23, 42, 0.5);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.debug-usage-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.debug-code-block {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+.debug-endpoints-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 10px;
+}
+.debug-endpoint-item {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.debug-endpoint-item code {
+  color: #93c5fd;
+  font-size: 12px;
+  word-break: break-all;
+}
+.debug-endpoint-item span {
+  font-size: 12px;
+  color: var(--muted);
+}

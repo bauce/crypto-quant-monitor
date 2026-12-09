@@ -1798,13 +1798,14 @@ function switchSettingsTab(tab) {
   if (tab === "db") loadDatabaseSettings();
   if (tab === "strategies") renderStrategyManager();
   if (tab === "params") loadStrategyParams();
+  if (tab === "debug") loadDebugSettings();
 }
 
 const _OP_BUTTON_IDS = [
   "btn-start-all", "btn-start-agg", "btn-stop-all", "btn-flat-rest", "btn-reset-all",
   "btn-connect", "btn-disconnect", "btn-reconcile", "btn-testnet-order",
   "btn-save-risk", "btn-reset-risk", "btn-sync-risk-baseline", "btn-test-webhook", "btn-restart-server",
-  "btn-save-db", "btn-save-params", "btn-reset-params",
+  "btn-save-db", "btn-save-params", "btn-reset-params", "btn-reset-debug-key",
 ];
 
 function _showSettingsPanel() {
@@ -1853,7 +1854,19 @@ function _applyAuthState() {
   document.querySelectorAll("[data-op]").forEach((el) => {
     el.disabled = locked;
   });
-  if (locked) _hideSettingsPanel();
+  if (locked) {
+    _debugApiKey = "";
+    _debugKeyVisible = false;
+    const dbgInput = document.getElementById("debug-api-key");
+    if (dbgInput) {
+      dbgInput.value = "";
+      dbgInput.type = "password";
+    }
+    const dbgToggle = document.getElementById("btn-toggle-debug-key");
+    if (dbgToggle) dbgToggle.textContent = "显示密钥";
+    _renderDebugCurlExample();
+    _hideSettingsPanel();
+  }
 }
 
 async function _login() {
@@ -2465,6 +2478,216 @@ if (dbForm) {
 }
 
 window.switchSettingsTab = switchSettingsTab;
+
+let _debugApiKey = "";
+let _debugKeyVisible = false;
+
+function _renderDebugCurlExample() {
+  const pre = document.getElementById("debug-curl-example");
+  if (!pre) return;
+  const origin =
+    typeof window !== "undefined" && window.location && window.location.origin
+      ? window.location.origin
+      : "http://127.0.0.1:8000";
+  const shownKey =
+    _debugKeyVisible && _debugApiKey ? _debugApiKey : "<YOUR_DEBUG_KEY>";
+  pre.textContent = `curl -sS -H "X-Debug-Key: ${shownKey}" "${origin}/api/debug/postmortem?days=7"`;
+}
+
+async function _copyTextToClipboard(text) {
+  if (!text) return false;
+  if (
+    typeof navigator !== "undefined" &&
+    navigator.clipboard &&
+    typeof navigator.clipboard.writeText === "function"
+  ) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch (_err) {
+      // Fall through to execCommand fallback
+    }
+  }
+  if (typeof document.createElement !== "function" || !document.body) return false;
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.setAttribute("readonly", "");
+  ta.style.position = "fixed";
+  ta.style.left = "-9999px";
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try {
+    ok = typeof document.execCommand === "function" && document.execCommand("copy");
+  } catch (_err) {
+    ok = false;
+  }
+  document.body.removeChild(ta);
+  return ok;
+}
+
+function _applyDebugKeyPayload(data) {
+  _debugApiKey = String((data && data.key) || "");
+  const input = document.getElementById("debug-api-key");
+  if (input) {
+    input.value = _debugApiKey;
+    input.type = _debugKeyVisible ? "text" : "password";
+  }
+  const createdEl = document.getElementById("debug-key-created-at");
+  if (createdEl) {
+    createdEl.textContent = (data && data.created_at_iso) || "--";
+  }
+  _renderDebugCurlExample();
+}
+
+async function loadDebugSettings() {
+  const fb = document.getElementById("debug-feedback");
+  try {
+    const resp = await fetch("/api/settings/debug");
+    if (!resp.ok) {
+      if (fb) {
+        fb.textContent = `❌ 获取调试密钥失败: ${await _readErrorDetail(resp)}`;
+        fb.style.color = "#f43f5e";
+      }
+      return;
+    }
+    const data = await resp.json();
+    _applyDebugKeyPayload(data);
+  } catch (err) {
+    console.warn("load debug settings failed", err);
+  }
+}
+
+const toggleDebugKeyBtn = document.getElementById("btn-toggle-debug-key");
+if (toggleDebugKeyBtn) {
+  toggleDebugKeyBtn.addEventListener("click", () => {
+    _debugKeyVisible = !_debugKeyVisible;
+    const input = document.getElementById("debug-api-key");
+    if (input) input.type = _debugKeyVisible ? "text" : "password";
+    toggleDebugKeyBtn.textContent = _debugKeyVisible ? "隐藏密钥" : "显示密钥";
+    _renderDebugCurlExample();
+  });
+}
+
+const copyDebugKeyBtn = document.getElementById("btn-copy-debug-key");
+if (copyDebugKeyBtn) {
+  copyDebugKeyBtn.addEventListener("click", async () => {
+    const fb = document.getElementById("debug-feedback");
+    if (!_debugApiKey) {
+      await loadDebugSettings();
+    }
+    const ok = await _copyTextToClipboard(_debugApiKey);
+    if (fb) {
+      fb.textContent = ok ? "✅ 已复制调试密钥到剪贴板" : "❌ 复制失败，请点击「显示密钥」后手动复制";
+      fb.style.color = ok ? "#10b981" : "#f43f5e";
+    }
+  });
+}
+
+const copyDebugCurlBtn = document.getElementById("btn-copy-debug-curl");
+if (copyDebugCurlBtn) {
+  copyDebugCurlBtn.addEventListener("click", async () => {
+    const fb = document.getElementById("debug-feedback");
+    if (!_debugApiKey) {
+      await loadDebugSettings();
+    }
+    const origin =
+      typeof window !== "undefined" && window.location && window.location.origin
+        ? window.location.origin
+        : "http://127.0.0.1:8000";
+    const cmd = `curl -sS -H "X-Debug-Key: ${_debugApiKey}" "${origin}/api/debug/postmortem?days=7"`;
+    const ok = await _copyTextToClipboard(cmd);
+    if (fb) {
+      fb.textContent = ok ? "✅ 已复制带密钥的复盘 curl 命令" : "❌ 复制命令失败，请手动复制";
+      fb.style.color = ok ? "#10b981" : "#f43f5e";
+    }
+  });
+}
+
+const testDebugApiBtn = document.getElementById("btn-test-debug-api");
+if (testDebugApiBtn) {
+  testDebugApiBtn.addEventListener("click", async () => {
+    const fb = document.getElementById("debug-feedback");
+    if (!_debugApiKey) {
+      await loadDebugSettings();
+    }
+    if (!_debugApiKey) {
+      if (fb) {
+        fb.textContent = "❌ 尚未获取到调试密钥";
+        fb.style.color = "#f43f5e";
+      }
+      return;
+    }
+    testDebugApiBtn.disabled = true;
+    testDebugApiBtn.textContent = "检测中...";
+    try {
+      const doFetch = window._rawFetch || window.fetch.bind(window);
+      const resp = await doFetch("/api/debug/system", {
+        headers: { "X-Debug-Key": _debugApiKey },
+      });
+      if (!resp.ok) {
+        if (fb) {
+          fb.textContent = `❌ 调试接口连通失败: HTTP ${resp.status}`;
+          fb.style.color = "#f43f5e";
+        }
+        return;
+      }
+      const sys = await resp.json();
+      const eng = sys.engine_health || {};
+      const db = sys.database || {};
+      const tableCount = Array.isArray(db.tables) ? db.tables.length : 0;
+      if (fb) {
+        fb.textContent =
+          `✅ 调试接口连接正常 · 模式 ${eng.mode || "--"} · ` +
+          `Worker Ticks ${eng.worker_ticks ?? "--"} · 数据库表 ${tableCount} 张`;
+        fb.style.color = "#10b981";
+      }
+    } catch (err) {
+      if (fb) {
+        fb.textContent = `❌ 调试接口请求异常: ${err}`;
+        fb.style.color = "#f43f5e";
+      }
+    } finally {
+      testDebugApiBtn.disabled = false;
+      testDebugApiBtn.textContent = "检测连接";
+    }
+  });
+}
+
+const resetDebugKeyBtn = document.getElementById("btn-reset-debug-key");
+if (resetDebugKeyBtn) {
+  resetDebugKeyBtn.addEventListener("click", async () => {
+    if (
+      !confirm(
+        "确认重置调试密钥？重置后旧密钥会立即失效，已配置的外部复盘脚本需要更新为新密钥。"
+      )
+    ) {
+      return;
+    }
+    const fb = document.getElementById("debug-feedback");
+    resetDebugKeyBtn.disabled = true;
+    resetDebugKeyBtn.textContent = "重置中...";
+    try {
+      const resp = await fetch("/api/settings/debug/reset", { method: "POST" });
+      if (!resp.ok) {
+        if (fb) {
+          fb.textContent = `❌ 重置密钥失败: ${await _readErrorDetail(resp)}`;
+          fb.style.color = "#f43f5e";
+        }
+        return;
+      }
+      const data = await resp.json();
+      _applyDebugKeyPayload(data);
+      if (fb) {
+        fb.textContent = "✅ 已生成新的调试密钥，旧密钥已立即失效";
+        fb.style.color = "#10b981";
+      }
+    } finally {
+      resetDebugKeyBtn.disabled = _isLocked();
+      resetDebugKeyBtn.textContent = "重置密钥";
+    }
+  });
+}
 
 const restartBtn = document.getElementById("btn-restart-server");
 if (restartBtn) {

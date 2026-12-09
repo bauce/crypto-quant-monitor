@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import threading
 import time
 from collections import Counter
@@ -36,8 +37,10 @@ from sqlalchemy import (
     String,
     Table,
     Text,
+    asc,
     create_engine,
     delete,
+    desc,
     func,
     insert,
     inspect,
@@ -66,6 +69,114 @@ _RANGE_SECONDS: dict[str, int] = {
 _DB_CONFIG_FILE = "db_config.json"
 
 _EMPTY_MEMORY_URLS = {"sqlite://", "sqlite:///:memory:"}
+
+_FORBIDDEN_SQL_KEYWORDS_RE = re.compile(
+    r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|TRUNCATE|"
+    r"ATTACH|DETACH|VACUUM|REINDEX|PRAGMA|GRANT|REVOKE|COPY|LOAD|"
+    r"INTO\s+OUTFILE|EXEC|EXECUTE|CALL|SET|COMMIT|ROLLBACK|SAVEPOINT|LOCK)\b",
+    re.IGNORECASE,
+)
+_BLOCKED_SQL_TABLES_RE = re.compile(r"\b(app_settings|runtime_state)\b", re.IGNORECASE)
+_SQL_STRING_LITERAL_RE = re.compile(r"'(?:''|[^'])*'")
+
+
+def _mask_secret_key(raw: str) -> str:
+    clean = (raw or "").strip()
+    if not clean:
+        return ""
+    if len(clean) > 8:
+        return f"{clean[:4]}****{clean[-4:]}"
+    return "****"
+
+
+def _redact_debug_row(table_name: str, row: dict[str, Any]) -> dict[str, Any]:
+    """Redact credentials/secrets before exposing app_settings or runtime_state rows."""
+    out = dict(row)
+    if table_name == "app_settings":
+        key = str(out.get("key") or "")
+        if key == "api_credentials":
+            try:
+                parsed = json.loads(str(out.get("value") or "{}"))
+            except Exception:  # noqa: BLE001
+                parsed = None
+            if isinstance(parsed, dict):
+                if parsed.get("api_key"):
+                    parsed["api_key"] = _mask_secret_key(str(parsed["api_key"]))
+                if parsed.get("api_secret"):
+                    parsed["api_secret"] = "***REDACTED***"
+                if parsed.get("passphrase"):
+                    parsed["passphrase"] = "***REDACTED***"
+                out["value"] = json.dumps(parsed, ensure_ascii=False)
+            else:
+                out["value"] = "***REDACTED***"
+        elif key == "debug_api_key":
+            try:
+                parsed = json.loads(str(out.get("value") or "{}"))
+            except Exception:  # noqa: BLE001
+                parsed = None
+            if isinstance(parsed, dict):
+                if parsed.get("key"):
+                    parsed["key"] = "***REDACTED***"
+                out["value"] = json.dumps(parsed, ensure_ascii=False)
+            else:
+                out["value"] = "***REDACTED***"
+    elif table_name == "runtime_state":
+        try:
+            parsed = json.loads(str(out.get("payload") or "{}"))
+        except Exception:  # noqa: BLE001
+            parsed = None
+        if isinstance(parsed, dict):
+            rg = parsed.get("risk_guard")
+            if isinstance(rg, dict):
+                cfg = rg.get("config")
+                if isinstance(cfg, dict) and cfg.get("webhook_url"):
+                    from quant.web.risk_notify import mask_webhook_url
+
+                    cfg["webhook_url"] = mask_webhook_url(str(cfg["webhook_url"]))
+                    out["payload"] = json.dumps(parsed, ensure_ascii=False)
+    return out
+
+
+def _validate_readonly_sql(sql: str) -> str:
+    """Validate that a debug SQL query is a single read-only SELECT/WITH/EXPLAIN statement."""
+    cleaned = (sql or "").strip()
+    if not cleaned:
+        raise ValueError("SQL query must not be empty")
+    if len(cleaned) > 8000:
+        raise ValueError("SQL query exceeds maximum length of 8000 characters")
+    if "--" in cleaned or "/*" in cleaned or "*/" in cleaned:
+        raise ValueError("SQL comments are not allowed in debug queries")
+
+    if cleaned.endswith(";"):
+        cleaned = cleaned[:-1].rstrip()
+    if not cleaned:
+        raise ValueError("SQL query must not be empty")
+
+    stripped = _SQL_STRING_LITERAL_RE.sub("''", cleaned)
+    if ";" in stripped:
+        raise ValueError("Multiple SQL statements are not allowed")
+
+    if _BLOCKED_SQL_TABLES_RE.search(cleaned) or _BLOCKED_SQL_TABLES_RE.search(stripped):
+        raise PermissionError(
+            "Direct SQL on app_settings/runtime_state is blocked to protect credentials; "
+            "use /api/debug/db/table/{table} or /api/debug/runtime instead."
+        )
+
+    m_head = re.match(r"^(SELECT|WITH|EXPLAIN)\b(.*)$", stripped, flags=re.IGNORECASE | re.DOTALL)
+    if not m_head:
+        raise ValueError("Only SELECT, WITH, or EXPLAIN SELECT/WITH queries are allowed")
+    head = m_head.group(1).upper()
+    if head == "EXPLAIN":
+        rest = m_head.group(2).lstrip()
+        if not re.match(r"^(?:QUERY\s+PLAN\s+)?(SELECT|WITH)\b", rest, flags=re.IGNORECASE):
+            raise ValueError("EXPLAIN is only allowed for SELECT or WITH statements")
+
+    m_bad = _FORBIDDEN_SQL_KEYWORDS_RE.search(stripped)
+    if m_bad:
+        kw = m_bad.group(1).upper()
+        raise ValueError(f"Forbidden SQL keyword in read-only debug query: {kw}")
+
+    return cleaned
 
 
 class HistoryEquityPoint(BaseModel):
@@ -1588,6 +1699,490 @@ class Database:
                 conn.execute(delete(self._signal_ledger))
                 conn.execute(delete(self._intraday_funding))
             self._last_eq_ts.clear()
+
+    def get_tables_overview(self) -> list[dict[str, Any]]:
+        """Return schema metadata, row counts, and time ranges for every table."""
+        with self._lock:
+            with self._engine.connect() as conn:
+                overview: list[dict[str, Any]] = []
+                for name, tbl in self._meta.tables.items():
+                    row_count = int(
+                        conn.execute(select(func.count()).select_from(tbl)).scalar() or 0
+                    )
+                    time_col_name: str | None = None
+                    for candidate in ("ts", "ts_ms", "updated_at"):
+                        if candidate in tbl.c:
+                            time_col_name = candidate
+                            break
+                    min_ts: int | None = None
+                    max_ts: int | None = None
+                    if time_col_name is not None and row_count > 0:
+                        tcol = tbl.c[time_col_name]
+                        row = conn.execute(select(func.min(tcol), func.max(tcol))).first()
+                        if row is not None:
+                            min_ts = _clean_opt_int(row[0])
+                            max_ts = _clean_opt_int(row[1])
+                    cols = [
+                        {
+                            "name": col.name,
+                            "type": str(col.type),
+                            "nullable": bool(col.nullable),
+                            "primary_key": bool(col.primary_key),
+                        }
+                        for col in tbl.columns
+                    ]
+                    overview.append(
+                        {
+                            "name": name,
+                            "row_count": row_count,
+                            "columns": cols,
+                            "time_column": time_col_name,
+                            "min_ts": min_ts,
+                            "max_ts": max_ts,
+                        }
+                    )
+                return overview
+
+    def query_table(
+        self,
+        table_name: str,
+        *,
+        limit: int = 100,
+        offset: int = 0,
+        order: Literal["desc", "asc"] = "desc",
+        symbol: str | None = None,
+        strategy_id: str | None = None,
+        side: str | None = None,
+        mode: str | None = None,
+        since_ts: int | None = None,
+        until_ts: int | None = None,
+    ) -> dict[str, Any]:
+        """Paginated read-only table inspection with optional filters and secret redaction."""
+        tbl = self._meta.tables.get(table_name)
+        if tbl is None:
+            raise KeyError(table_name)
+
+        lim = max(1, min(int(limit), 1000))
+        off = max(0, int(offset))
+        ord_dir: Literal["desc", "asc"] = "asc" if str(order).lower() == "asc" else "desc"
+
+        conditions: list[Any] = []
+        applied_filters: dict[str, Any] = {}
+        if symbol is not None and symbol != "" and "symbol" in tbl.c:
+            conditions.append(tbl.c.symbol == symbol)
+            applied_filters["symbol"] = symbol
+        if strategy_id is not None and strategy_id != "" and "strategy_id" in tbl.c:
+            conditions.append(tbl.c.strategy_id == strategy_id)
+            applied_filters["strategy_id"] = strategy_id
+        if side is not None and side != "" and "side" in tbl.c:
+            conditions.append(tbl.c.side == side)
+            applied_filters["side"] = side
+        if mode is not None and mode != "" and "mode" in tbl.c:
+            conditions.append(tbl.c.mode == mode)
+            applied_filters["mode"] = mode
+
+        time_col_name: str | None = None
+        for candidate in ("ts", "ts_ms", "updated_at"):
+            if candidate in tbl.c:
+                time_col_name = candidate
+                break
+
+        if time_col_name is not None:
+            tcol = tbl.c[time_col_name]
+            if since_ts is not None:
+                val = int(since_ts)
+                if time_col_name == "ts_ms" and val < 10**11:
+                    val *= 1000
+                conditions.append(tcol >= val)
+                applied_filters["since_ts"] = val
+            if until_ts is not None:
+                val = int(until_ts)
+                if time_col_name == "ts_ms" and val < 10**11:
+                    val *= 1000
+                conditions.append(tcol <= val)
+                applied_filters["until_ts"] = val
+
+        order_cols: list[Any] = []
+        for candidate in ("id", "ts", "ts_ms", "updated_at"):
+            if candidate in tbl.c:
+                order_cols.append(tbl.c[candidate])
+        if not order_cols:
+            order_cols = list(tbl.primary_key.columns)
+        if not order_cols:
+            order_cols = [list(tbl.columns)[0]]
+
+        order_exprs = [
+            asc(col) if ord_dir == "asc" else desc(col)
+            for col in order_cols
+        ]
+
+        with self._lock:
+            with self._engine.connect() as conn:
+                count_stmt = select(func.count()).select_from(tbl)
+                data_stmt = select(tbl)
+                if conditions:
+                    count_stmt = count_stmt.where(*conditions)
+                    data_stmt = data_stmt.where(*conditions)
+                total_count = int(conn.execute(count_stmt).scalar() or 0)
+                data_stmt = data_stmt.order_by(*order_exprs).limit(lim).offset(off)
+                raw_rows = conn.execute(data_stmt).fetchall()
+
+        rows = [
+            _redact_debug_row(
+                table_name,
+                {k: _clean_scalar(v) for k, v in dict(r._mapping).items()},
+            )
+            for r in raw_rows
+        ]
+        return {
+            "table": table_name,
+            "total_count": total_count,
+            "limit": lim,
+            "offset": off,
+            "order": ord_dir,
+            "filters": applied_filters,
+            "columns": [col.name for col in tbl.columns],
+            "rows": rows,
+        }
+
+    def execute_readonly_sql(self, sql: str, *, limit: int = 200) -> dict[str, Any]:
+        """Execute a validated read-only SQL query and return bounded JSON rows."""
+        cleaned_sql = _validate_readonly_sql(sql)
+        lim = max(1, min(int(limit), 1000))
+        dialect = self._engine.dialect.name.lower()
+
+        with self._lock:
+            t0 = time.monotonic()
+            with self._engine.connect() as conn:
+                if dialect == "sqlite":
+                    conn.execute(text("PRAGMA query_only = ON"))
+                elif dialect in ("postgresql", "mysql"):
+                    try:
+                        conn.execute(text("SET TRANSACTION READ ONLY"))
+                    except Exception:  # noqa: BLE001
+                        pass
+                try:
+                    res = conn.execute(text(cleaned_sql))
+                    columns = list(res.keys())
+                    fetched = res.fetchmany(lim + 1)
+                    truncated = len(fetched) > lim
+                    sliced = fetched[:lim]
+                    rows = [
+                        {
+                            col: _clean_scalar(row[idx])
+                            for idx, col in enumerate(columns)
+                        }
+                        for row in sliced
+                    ]
+                finally:
+                    if dialect == "sqlite":
+                        try:
+                            conn.execute(text("PRAGMA query_only = OFF"))
+                        except Exception:  # noqa: BLE001
+                            pass
+                    try:
+                        conn.rollback()
+                    except Exception:  # noqa: BLE001
+                        pass
+            elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+
+        return {
+            "columns": columns,
+            "rows": rows,
+            "row_count": len(rows),
+            "truncated": truncated,
+            "elapsed_ms": elapsed_ms,
+        }
+
+    def get_loss_breakdown(self, days: int = 7, recent_limit: int = 200) -> dict[str, Any]:
+        """Detailed post-mortem loss, fee, and slippage breakdown from trade_records."""
+        win_days = max(1, min(int(days), 365))
+        rec_lim = max(1, min(int(recent_limit), 2000))
+        cutoff = int(time.time()) - win_days * 86_400
+
+        with self._lock:
+            with self._engine.connect() as conn:
+                raw_rows = conn.execute(
+                    select(self._trades)
+                    .where(self._trades.c.ts >= cutoff)
+                    .order_by(desc(self._trades.c.ts), desc(self._trades.c.id))
+                ).fetchall()
+
+        trades = [{k: _clean_scalar(v) for k, v in dict(r._mapping).items()} for r in raw_rows]
+
+        total_trades = len(trades)
+        closed_trades = 0
+        win_trades = 0
+        loss_trades = 0
+        breakeven_trades = 0
+        gross_profit = 0.0
+        gross_loss = 0.0
+        net_realized = 0.0
+        total_fees = 0.0
+        est_slip_cost = 0.0
+        slip_sum = 0.0
+        maker_count = 0
+
+        strat_agg: dict[str, dict[str, Any]] = {}
+        sym_agg: dict[str, dict[str, Any]] = {}
+        otype_agg: dict[str, dict[str, Any]] = {}
+        day_agg: dict[str, dict[str, Any]] = {}
+        closed_list: list[dict[str, Any]] = []
+        recent_trades: list[dict[str, Any]] = []
+
+        for idx, t in enumerate(trades):
+            ts_val = _clean_int(t.get("ts"))
+            ts_utc = datetime.fromtimestamp(ts_val, tz=UTC).strftime("%Y-%m-%d %H:%M:%S")
+            day_str = ts_utc[:10]
+            sid = str(t.get("strategy_id") or "")
+            sname = str(t.get("strategy_name") or sid)
+            sym = str(t.get("symbol") or "")
+            otype = str(t.get("order_type") or "")
+            notional = abs(_clean_float(t.get("notional_usdt")))
+            fee = _clean_float(t.get("fee"))
+            slip_bps = _clean_float(t.get("slippage_bps"))
+            is_maker = _clean_int(t.get("is_maker"))
+            rpnl = _clean_opt_float(t.get("realized_pnl"))
+
+            total_fees += fee
+            est_slip_cost += notional * max(0.0, slip_bps) / 10_000.0
+            slip_sum += slip_bps
+            if is_maker:
+                maker_count += 1
+
+            is_closed = rpnl is not None
+            is_win = is_closed and rpnl > 0.0
+            is_loss = is_closed and rpnl < 0.0
+            if is_closed:
+                closed_trades += 1
+                net_realized += rpnl
+                if rpnl > 0.0:
+                    win_trades += 1
+                    gross_profit += rpnl
+                elif rpnl < 0.0:
+                    loss_trades += 1
+                    gross_loss += rpnl
+                else:
+                    breakeven_trades += 1
+
+            row_with_ts = {**t, "ts_utc": ts_utc}
+            if idx < rec_lim:
+                recent_trades.append(row_with_ts)
+            if is_closed:
+                closed_list.append(row_with_ts)
+
+            s_bucket = strat_agg.setdefault(
+                sid,
+                {
+                    "strategy_id": sid,
+                    "strategy_name": sname,
+                    "trades": 0,
+                    "closed_trades": 0,
+                    "wins": 0,
+                    "losses": 0,
+                    "realized_pnl": 0.0,
+                    "fees": 0.0,
+                    "slip_sum": 0.0,
+                    "maker_trades": 0,
+                },
+            )
+            s_bucket["trades"] += 1
+            s_bucket["fees"] += fee
+            s_bucket["slip_sum"] += slip_bps
+            s_bucket["maker_trades"] += 1 if is_maker else 0
+            if is_closed and rpnl is not None:
+                s_bucket["closed_trades"] += 1
+                s_bucket["realized_pnl"] += rpnl
+                if is_win:
+                    s_bucket["wins"] += 1
+                elif is_loss:
+                    s_bucket["losses"] += 1
+
+            sym_bucket = sym_agg.setdefault(
+                sym,
+                {
+                    "symbol": sym,
+                    "trades": 0,
+                    "closed_trades": 0,
+                    "wins": 0,
+                    "losses": 0,
+                    "realized_pnl": 0.0,
+                    "fees": 0.0,
+                    "notional": 0.0,
+                    "slip_sum": 0.0,
+                },
+            )
+            sym_bucket["trades"] += 1
+            sym_bucket["fees"] += fee
+            sym_bucket["notional"] += notional
+            sym_bucket["slip_sum"] += slip_bps
+            if is_closed and rpnl is not None:
+                sym_bucket["closed_trades"] += 1
+                sym_bucket["realized_pnl"] += rpnl
+                if is_win:
+                    sym_bucket["wins"] += 1
+                elif is_loss:
+                    sym_bucket["losses"] += 1
+
+            ot_bucket = otype_agg.setdefault(
+                otype,
+                {
+                    "order_type": otype,
+                    "trades": 0,
+                    "closed_trades": 0,
+                    "realized_pnl": 0.0,
+                    "fees": 0.0,
+                    "slip_sum": 0.0,
+                },
+            )
+            ot_bucket["trades"] += 1
+            ot_bucket["fees"] += fee
+            ot_bucket["slip_sum"] += slip_bps
+            if is_closed and rpnl is not None:
+                ot_bucket["closed_trades"] += 1
+                ot_bucket["realized_pnl"] += rpnl
+
+            d_bucket = day_agg.setdefault(
+                day_str,
+                {
+                    "day": day_str,
+                    "trades": 0,
+                    "closed_trades": 0,
+                    "wins": 0,
+                    "losses": 0,
+                    "realized_pnl": 0.0,
+                    "fees": 0.0,
+                },
+            )
+            d_bucket["trades"] += 1
+            d_bucket["fees"] += fee
+            if is_closed and rpnl is not None:
+                d_bucket["closed_trades"] += 1
+                d_bucket["realized_pnl"] += rpnl
+                if is_win:
+                    d_bucket["wins"] += 1
+                elif is_loss:
+                    d_bucket["losses"] += 1
+
+        by_strategy = []
+        for b in strat_agg.values():
+            tr = b["trades"]
+            cl = b["closed_trades"]
+            net_after = b["realized_pnl"] - b["fees"]
+            by_strategy.append(
+                {
+                    "strategy_id": b["strategy_id"],
+                    "strategy_name": b["strategy_name"],
+                    "trades": tr,
+                    "closed_trades": cl,
+                    "wins": b["wins"],
+                    "losses": b["losses"],
+                    "win_rate_pct": round((b["wins"] / cl) * 100.0, 2) if cl > 0 else 0.0,
+                    "realized_pnl_usdt": round(b["realized_pnl"], 4),
+                    "fees_usdt": round(b["fees"], 4),
+                    "net_after_fees_usdt": round(net_after, 4),
+                    "avg_slip_bps": round(b["slip_sum"] / tr, 2) if tr > 0 else 0.0,
+                    "maker_ratio_pct": round((b["maker_trades"] / tr) * 100.0, 1)
+                    if tr > 0
+                    else 0.0,
+                }
+            )
+        by_strategy.sort(key=lambda x: (x["net_after_fees_usdt"], x["strategy_id"]))
+
+        by_symbol = []
+        for b in sym_agg.values():
+            tr = b["trades"]
+            net_after = b["realized_pnl"] - b["fees"]
+            by_symbol.append(
+                {
+                    "symbol": b["symbol"],
+                    "trades": tr,
+                    "closed_trades": b["closed_trades"],
+                    "wins": b["wins"],
+                    "losses": b["losses"],
+                    "realized_pnl_usdt": round(b["realized_pnl"], 4),
+                    "fees_usdt": round(b["fees"], 4),
+                    "net_after_fees_usdt": round(net_after, 4),
+                    "notional_usdt": round(b["notional"], 2),
+                    "avg_slip_bps": round(b["slip_sum"] / tr, 2) if tr > 0 else 0.0,
+                }
+            )
+        by_symbol.sort(key=lambda x: (x["net_after_fees_usdt"], x["symbol"]))
+
+        by_order_type = []
+        for b in otype_agg.values():
+            tr = b["trades"]
+            by_order_type.append(
+                {
+                    "order_type": b["order_type"],
+                    "trades": tr,
+                    "closed_trades": b["closed_trades"],
+                    "realized_pnl_usdt": round(b["realized_pnl"], 4),
+                    "fees_usdt": round(b["fees"], 4),
+                    "avg_slip_bps": round(b["slip_sum"] / tr, 2) if tr > 0 else 0.0,
+                }
+            )
+        by_order_type.sort(key=lambda x: (x["realized_pnl_usdt"], x["order_type"]))
+
+        by_utc_day = [
+            {
+                "day": b["day"],
+                "trades": b["trades"],
+                "closed_trades": b["closed_trades"],
+                "wins": b["wins"],
+                "losses": b["losses"],
+                "realized_pnl_usdt": round(b["realized_pnl"], 4),
+                "fees_usdt": round(b["fees"], 4),
+                "net_after_fees_usdt": round(b["realized_pnl"] - b["fees"], 4),
+            }
+            for b in day_agg.values()
+        ]
+        by_utc_day.sort(key=lambda x: x["day"], reverse=True)
+
+        closed_list.sort(
+            key=lambda x: (
+                _clean_float(x.get("realized_pnl")),
+                -_clean_int(x.get("ts")),
+            )
+        )
+        worst_trades = closed_list[:20]
+
+        profit_factor = (
+            round(gross_profit / abs(gross_loss), 3) if gross_loss < 0.0 else None
+        )
+        summary = {
+            "window_days": win_days,
+            "total_trades": total_trades,
+            "closed_trades": closed_trades,
+            "win_trades": win_trades,
+            "loss_trades": loss_trades,
+            "breakeven_trades": breakeven_trades,
+            "win_rate_pct": round((win_trades / closed_trades) * 100.0, 2)
+            if closed_trades > 0
+            else 0.0,
+            "gross_profit_usdt": round(gross_profit, 4),
+            "gross_loss_usdt": round(gross_loss, 4),
+            "net_realized_pnl_usdt": round(net_realized, 4),
+            "total_fees_usdt": round(total_fees, 4),
+            "est_slippage_cost_usdt": round(est_slip_cost, 4),
+            "net_after_fees_usdt": round(net_realized - total_fees, 4),
+            "avg_win_usdt": round(gross_profit / win_trades, 4) if win_trades > 0 else 0.0,
+            "avg_loss_usdt": round(gross_loss / loss_trades, 4) if loss_trades > 0 else 0.0,
+            "profit_factor": profit_factor,
+            "maker_ratio_pct": round((maker_count / total_trades) * 100.0, 1)
+            if total_trades > 0
+            else 0.0,
+            "avg_slip_bps": round(slip_sum / total_trades, 2) if total_trades > 0 else 0.0,
+        }
+        return {
+            "summary": summary,
+            "by_strategy": by_strategy,
+            "by_symbol": by_symbol,
+            "by_order_type": by_order_type,
+            "by_utc_day": by_utc_day,
+            "worst_trades": worst_trades,
+            "recent_trades": recent_trades,
+        }
 
     def close(self) -> None:
         with self._lock:

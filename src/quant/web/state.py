@@ -9,6 +9,7 @@ import math
 import os
 import random
 import re
+import secrets
 import threading
 import time
 from collections import deque
@@ -829,6 +830,9 @@ class DashboardState:
         self._enable_ws_feed = enable_ws_feed and enable_public_market_fetch
         self._saved_locally = False
         self._runtime_restored = False
+        self._started_at_ts: float = time.time()
+        self._started_at_iso: str = _now_iso()
+        self._debug_key_lock = threading.Lock()
         self._database_url = database_url or resolve_database_url()
         self._db = Database(self._database_url)
         if database_url is None:
@@ -2372,6 +2376,66 @@ class DashboardState:
             "requires_restart": False,
             "migrated_rows": migrated_rows,
         }
+
+    def _ensure_debug_key(self, *, create_if_missing: bool = True) -> tuple[str, int]:
+        """Return (debug_key, created_at); optionally persist a new or env-seeded key."""
+        with self._debug_key_lock:
+            raw = self._db.get_setting("debug_api_key")
+            if isinstance(raw, dict):
+                existing = raw.get("key")
+                if isinstance(existing, str) and existing.strip():
+                    return existing.strip(), int(raw.get("created_at") or 0)
+
+            now = int(time.time())
+            env_seed = os.getenv("QUANT_DEBUG_KEY", "").strip()
+            if env_seed:
+                self._db.set_setting("debug_api_key", {"key": env_seed, "created_at": now})
+                return env_seed, now
+
+            if not create_if_missing:
+                return "", 0
+
+            new_key = f"qdbg_{secrets.token_urlsafe(32)}"
+            self._db.set_setting("debug_api_key", {"key": new_key, "created_at": now})
+            return new_key, now
+
+    def get_debug_key_settings(self) -> dict[str, object]:
+        key, created_at = self._ensure_debug_key(create_if_missing=True)
+        created_at_iso = (
+            datetime.fromtimestamp(created_at, tz=display_tz()).strftime("%Y-%m-%d %H:%M:%S")
+            if created_at
+            else ""
+        )
+        return {
+            "key": key,
+            "created_at": created_at,
+            "created_at_iso": created_at_iso,
+            "enabled": True,
+            "header_name": "X-Debug-Key",
+        }
+
+    def reset_debug_key(self) -> dict[str, object]:
+        with self._debug_key_lock:
+            now = int(time.time())
+            new_key = f"qdbg_{secrets.token_urlsafe(32)}"
+            self._db.set_setting("debug_api_key", {"key": new_key, "created_at": now})
+        created_at_iso = datetime.fromtimestamp(now, tz=display_tz()).strftime("%Y-%m-%d %H:%M:%S")
+        return {
+            "key": new_key,
+            "created_at": now,
+            "created_at_iso": created_at_iso,
+            "enabled": True,
+            "header_name": "X-Debug-Key",
+        }
+
+    def verify_debug_key(self, candidate: str) -> bool:
+        cand = (candidate or "").strip()
+        if not cand:
+            return False
+        expected, _ = self._ensure_debug_key(create_if_missing=False)
+        if not expected:
+            return False
+        return secrets.compare_digest(cand.encode("utf-8"), expected.encode("utf-8"))
 
     def update_risk_config(self, cfg: RiskConfig) -> RiskStatus:
         st = self._risk_guard.update_config(cfg)
