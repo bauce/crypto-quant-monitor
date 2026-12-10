@@ -658,6 +658,20 @@ class LiveStrategyEngine:
                 ),
             ),
             RuntimeStrategy(
+                id="dip-buyer-swing",
+                name="🕳️ 牛回头 Swing 深度回调",
+                strategy_type="Dip-Buyer Swing",
+                tier="neutral",
+                symbol="BTC/ETH/SOL/BNB 牛回头",
+                status="paused",
+                allocated_capital=0.0,
+                allocation_pct=0.0,
+                signal_summary=(
+                    "200日线上方+回撤10%买入·持48h(默认暂停·0%资金 · "
+                    "3年 Sharpe1.12/MaxDD13.7%/换手26) · 等待深度回调..."
+                ),
+            ),
+            RuntimeStrategy(
                 id="whale-flow-pro",
                 name="🐳 主力资金跟庄策略",
                 strategy_type="Smart Money Flow",
@@ -1620,6 +1634,8 @@ class LiveStrategyEngine:
         fusion_targets: dict[str, float] | None = None,
         macro_trend_targets: dict[str, float] | None = None,
         macro_trend_meta: dict[str, object] | None = None,
+        dip_buyer_targets: dict[str, float] | None = None,
+        dip_buyer_meta: dict[str, object] | None = None,
         cs_neutral_targets: dict[str, float] | None = None,
         cs_neutral_meta: dict[str, object] | None = None,
         whale_signals: dict[str, WhaleSignal] | None = None,
@@ -1691,6 +1707,16 @@ class LiveStrategyEngine:
                         exchange,
                         strat_send,
                         meta_info=macro_trend_meta,
+                        execution_gate=execution_gate,
+                    )
+                elif s.id == "dip-buyer-swing":
+                    self._eval_dip_buyer(
+                        s,
+                        prices,
+                        dip_buyer_targets or {},
+                        exchange,
+                        strat_send,
+                        meta_info=dip_buyer_meta,
                         execution_gate=execution_gate,
                     )
                 elif s.id == "cs-neutral-50":
@@ -2148,6 +2174,85 @@ class LiveStrategyEngine:
             display_weight_thr=0.03,
             hard_stop_pct=HARD_STOP_PCT,
             place_exchange_stop=True,
+            meta_tag=meta_tag,
+            maker_timeout_sec=30.0,
+            maker_poll_sec=2.0,
+            execution_gate=execution_gate,
+        )
+
+    def _eval_dip_buyer(
+        self,
+        s: RuntimeStrategy,
+        prices: dict[str, float],
+        targets: dict[str, float],
+        exchange: ccxt.Exchange | None,
+        send_order: bool,
+        meta_info: dict[str, object] | None = None,
+        execution_gate: dict[str, object] | None = None,
+    ) -> None:
+        """Execute the 4-major dip-buyer swing weights (BTC/ETH/SOL/BNB).
+
+        Long-only: entries fire after a deep drawdown inside the 200d uptrend and
+        exits come from the weight matrix itself (48h hold expiry or 200d break),
+        so no extra stop layer is needed — matching the validated backtest."""
+        if s.status == "running" and s.allocated_capital <= 0 and s.pro_legs:
+            self._eval_futures_pro(
+                s,
+                prices,
+                {k: 0.0 for k in s.pro_legs},
+                exchange,
+                send_order,
+                label="DipBuyer",
+                entry_weight_thr=0.04,
+                exit_weight_thr=0.02,
+                rebal_weight_thr=0.05,
+                display_weight_thr=0.03,
+                hard_stop_pct=HARD_STOP_PCT,
+                place_exchange_stop=True,
+                execution_gate=execution_gate,
+            )
+            return
+
+        mode_tag = "PostOnly优先" if self.use_maker_orders else "市价Taker"
+        if not targets:
+            reason = str((meta_info or {}).get("reason", "pending"))
+            bars = int((meta_info or {}).get("bars", 0) or 0)
+            req = int((meta_info or {}).get("required_bars", 4801) or 4801)
+            if s.pro_legs:
+                s.signal_summary = (
+                    f"牛回头({mode_tag} · 降级持仓中 {len(s.pro_legs)}腿 · "
+                    f"矩阵={reason} {bars}/{req}h)"
+                )
+            else:
+                s.signal_summary = (
+                    f"牛回头 Swing({mode_tag} · 待同步1h矩阵 {reason} {bars}/{req}h · "
+                    f"等待深度回调)"
+                )
+            return
+
+        meta_tag = ""
+        if meta_info:
+            dd_thr = float(meta_info.get("dd_thr", 0.10) or 0.10)
+            hb = int(meta_info.get("hold_bars", 48) or 48)
+            holding = list(meta_info.get("holding") or [])
+            if holding:
+                meta_tag = f" · 持仓 {','.join(holding)} 持{hb}h"
+            else:
+                meta_tag = f" · 等待回撤≥{dd_thr * 100.0:.0f}% 持{hb}h"
+
+        self._eval_futures_pro(
+            s,
+            prices,
+            targets,
+            exchange,
+            send_order,
+            label="DipBuyer",
+            entry_weight_thr=0.04,
+            exit_weight_thr=0.02,
+            rebal_weight_thr=0.05,
+            display_weight_thr=0.03,
+            hard_stop_pct=HARD_STOP_PCT,
+            place_exchange_stop=False,
             meta_tag=meta_tag,
             maker_timeout_sec=30.0,
             maker_poll_sec=2.0,

@@ -32,6 +32,11 @@ from quant.strategies.cs_neutral import (
     CSNeutralConfig,
     compute_live_cs_neutral_targets,
 )
+from quant.strategies.dip_buyer import (
+    DIP_BUYER_MAJORS,
+    DipBuyerConfig,
+    compute_live_dip_buyer_targets,
+)
 from quant.strategies.fusion import FusionConfig, generate_fusion_weights
 from quant.strategies.futures_pro import (
     FuturesProConfig,
@@ -886,6 +891,10 @@ class DashboardState:
         self._macro_trend_targets: dict[str, float] = {}
         self._macro_trend_meta: dict[str, object] = {}
         self._last_macro_trend_closed_hour: int = -1
+        self._dip_buyer_cfg: DipBuyerConfig = DipBuyerConfig()
+        self._dip_buyer_targets: dict[str, float] = {}
+        self._dip_buyer_meta: dict[str, object] = {}
+        self._last_dip_buyer_closed_hour: int = -1
         self._cs_neutral_cfg: CSNeutralConfig = _build_cs_neutral_cfg_from_env()
         self._cs_neutral_targets: dict[str, float] = {}
         self._cs_neutral_meta: dict[str, object] = {}
@@ -3127,7 +3136,9 @@ class DashboardState:
                     cache = data_dir / f"binance_{coin}_USDT_USDT_1h.parquet"
                     df: pd.DataFrame | None = self._ohlcv_1h_cache.get(coin)
                     if df is None and cache.exists():
-                        df = pd.read_parquet(cache).sort_index().tail(2000)
+                        # Dip-buyer needs the full 200d (4800 bars) window; others 2000.
+                        keep_bars = 5200 if coin in DIP_BUYER_MAJORS else 2000
+                        df = pd.read_parquet(cache).sort_index().tail(keep_bars)
                         df.index = pd.to_datetime(df.index, utc=True)
 
                     if df is not None and not df.empty:
@@ -3139,10 +3150,12 @@ class DashboardState:
                             )
                             + 4
                         )
-                        if gap_hours > 1500:
+                        if gap_hours > 1500 and coin not in DIP_BUYER_MAJORS:
                             df = None
                             fetch_limit = 1500
                         else:
+                            # Dip-buyer keeps its long local history even when the cache
+                            # lags; the incremental fetch tops it up below.
                             fetch_limit = min(1500, max(24, gap_hours))
                     else:
                         fetch_limit = 1500
@@ -3171,13 +3184,14 @@ class DashboardState:
                             # only converges against the full history at >=2000 bars (measured
                             # 0.016/leg weight drift at 1450). ccxt caps fetch_ohlcv at 1000
                             # bars, so page backwards until the window is full.
-                            if (
-                                coin in MACRO_TREND_MAJORS
-                                and df is not None
-                                and 0 < len(df) < 2000
-                            ):
-                                for _ in range(3):
-                                    if len(df) >= 2000:
+                            backfill_target = (
+                                5200
+                                if coin in DIP_BUYER_MAJORS
+                                else 2000 if coin in MACRO_TREND_MAJORS else 0
+                            )
+                            if backfill_target and df is not None and 0 < len(df) < backfill_target:
+                                for _ in range((backfill_target // 1000) + 2):
+                                    if len(df) >= backfill_target:
                                         break
                                     first_ms = int(df.index[0].timestamp() * 1000)
                                     older_bars = self._call_public_futures(
@@ -3207,7 +3221,7 @@ class DashboardState:
                                     older_df = older_df.set_index("timestamp").sort_index()
                                     df = pd.concat([older_df, df])
                                     df = df[~df.index.duplicated(keep="last")].sort_index()
-                                    df = df.tail(2000)
+                                    df = df.tail(backfill_target)
                         except Exception:  # noqa: BLE001
                             pass
 
@@ -3238,6 +3252,7 @@ class DashboardState:
                     bar_hour = int(common_end.timestamp()) // 3600
                     need_fusion_now = self._is_strategy_active("fusion-pro")
                     need_macro_now = self._is_strategy_active("macro-trend-majors")
+                    need_dip_now = self._is_strategy_active("dip-buyer-swing")
                     with self._lock:
                         need_fpro = (
                             not self._futures_pro_targets
@@ -3252,6 +3267,10 @@ class DashboardState:
                         ) and (
                             not self._macro_trend_targets
                             or bar_hour != self._last_macro_trend_closed_hour
+                        )
+                        need_dip_calc = (need_dip_now or not self._dip_buyer_meta) and (
+                            not self._dip_buyer_targets
+                            or bar_hour != self._last_dip_buyer_closed_hour
                         )
                     targets: dict[str, float] | None = None
                     stops_new: dict[str, dict[str, float]] | None = None
@@ -3310,6 +3329,21 @@ class DashboardState:
                         except Exception:  # noqa: BLE001
                             macro_targets_new = {}
                             macro_meta_new = {"reason": "compute_error"}
+                    dip_targets_new: dict[str, float] | None = None
+                    dip_meta_new: dict[str, object] | None = None
+                    if need_dip_calc:
+                        try:
+                            dip_map = {
+                                c: ohlcv_1h[c] for c in DIP_BUYER_MAJORS if c in ohlcv_1h
+                            }
+                            dip_targets_new, dip_meta_new = compute_live_dip_buyer_targets(
+                                dip_map,
+                                self._dip_buyer_cfg,
+                                symbol_suffix="/USDT",
+                            )
+                        except Exception:  # noqa: BLE001
+                            dip_targets_new = {}
+                            dip_meta_new = {"reason": "compute_error"}
                     with self._lock:
                         if targets is not None:
                             self._futures_pro_targets = targets
@@ -3330,6 +3364,12 @@ class DashboardState:
                                 self._last_macro_trend_closed_hour = bar_hour
                             if macro_meta_new is not None:
                                 self._macro_trend_meta = macro_meta_new
+                        if dip_targets_new is not None:
+                            if dip_targets_new:
+                                self._dip_buyer_targets = dip_targets_new
+                                self._last_dip_buyer_closed_hour = bar_hour
+                            if dip_meta_new is not None:
+                                self._dip_buyer_meta = dip_meta_new
                     if crowding_info_new is not None:
                         self._check_crowding_health_alert(crowding_info_new)
                 self._last_futures_pro_ts = time.monotonic()
@@ -6141,6 +6181,8 @@ class DashboardState:
                     fusion_copy = dict(self._fusion_targets)
                     macro_copy = dict(self._macro_trend_targets)
                     macro_meta_copy = dict(self._macro_trend_meta)
+                    dip_copy = dict(self._dip_buyer_targets)
+                    dip_meta_copy = dict(self._dip_buyer_meta)
                     cs50_copy = dict(self._cs_neutral_targets)
                     cs50_meta_copy = dict(self._cs_neutral_meta)
                     whale_copy = dict(self._whale_signals)
@@ -6167,6 +6209,8 @@ class DashboardState:
                     fusion_targets=fusion_copy,
                     macro_trend_targets=macro_copy,
                     macro_trend_meta=macro_meta_copy,
+                    dip_buyer_targets=dip_copy,
+                    dip_buyer_meta=dip_meta_copy,
                     cs_neutral_targets=cs50_copy,
                     cs_neutral_meta=cs50_meta_copy,
                     whale_signals=whale_copy,
@@ -6235,6 +6279,8 @@ class DashboardState:
                 fusion_copy = dict(self._fusion_targets)
                 macro_copy = dict(self._macro_trend_targets)
                 macro_meta_copy = dict(self._macro_trend_meta)
+                dip_copy = dict(self._dip_buyer_targets)
+                dip_meta_copy = dict(self._dip_buyer_meta)
                 cs50_copy = dict(self._cs_neutral_targets)
                 cs50_meta_copy = dict(self._cs_neutral_meta)
                 whale_copy = dict(self._whale_signals)
@@ -6248,6 +6294,8 @@ class DashboardState:
                 fusion_targets=fusion_copy,
                 macro_trend_targets=macro_copy,
                 macro_trend_meta=macro_meta_copy,
+                dip_buyer_targets=dip_copy,
+                dip_buyer_meta=dip_meta_copy,
                 cs_neutral_targets=cs50_copy,
                 cs_neutral_meta=cs50_meta_copy,
                 whale_signals=whale_copy,
