@@ -50,9 +50,6 @@ class DipBuyerConfig(BaseModel):
         ),
     )
     max_gross: float = Field(default=1.0, gt=0.1, le=3.0)
-    # Funding-guard insurance: when a smart_combo_warn is active, scale long legs by
-    # this factor (0.5 = halve positions). Passed in via `funding_warn`.
-    funding_guard_scale: float = Field(default=0.5, ge=0.0, le=1.0)
 
 
 def _align_closes(
@@ -85,15 +82,15 @@ def _align_closes(
 def generate_dip_buyer_weights(
     ohlcv_map: dict[str, pd.DataFrame],
     config: DipBuyerConfig | None = None,
-    funding_warn: pd.Series | None = None,
+    funding_scale: pd.Series | None = None,
 ) -> pd.DataFrame:
     """Compute strictly causal dip-buyer target weights for the majors.
 
     Weight at bar ``t`` uses only data through bar ``t-1`` (the buy signal is
     shifted), and the backtest engine executes it one bar later.
 
-    ``funding_warn`` (optional, 1h-indexed bool Series) is the crypto-native
-    funding-guard: while True, long legs are scaled by ``cfg.funding_guard_scale``.
+    ``funding_scale`` (optional, 1h-indexed multiplier Series) is the crypto-native
+    funding guard, produced by ``funding_guard.guard_scale_series()``.
     """
     cfg = config or DipBuyerConfig()
     coins, closes = _align_closes(ohlcv_map, cfg)
@@ -117,12 +114,14 @@ def generate_dip_buyer_weights(
         held = 0
         entry_price = 0.0
         cl_arr = cl.to_numpy()
+        prev_close = np.roll(cl_arr, 1)
+        prev_close[0] = cl_arr[0]
         for t in range(len(cl)):
             prev = pos[t - 1] if t > 0 else 0.0
             if prev != 0.0:
                 take_hit = (
                     cfg.take_profit > 0.0
-                    and (cl_arr[t] / entry_price - 1.0) >= cfg.take_profit
+                    and (prev_close[t] / entry_price - 1.0) >= cfg.take_profit
                 )
                 if held >= cfg.hold_bars or not bull_cur[t] or take_hit:
                     pos[t] = 0.0
@@ -138,14 +137,13 @@ def generate_dip_buyer_weights(
                     entry_price = cl_arr[t]
         out[c] = pos
 
-    if funding_warn is not None:
-        scale = funding_warn.reindex(closes.index).fillna(False).astype(bool).map(
-            {True: float(cfg.funding_guard_scale), False: 1.0}
-        )
+    if funding_scale is not None:
+        scale = funding_scale.reindex(closes.index).fillna(1.0).astype(float)
         out = out.mul(scale, axis=0)
 
     gross = out.abs().sum(axis=1)
-    out = out.div(gross.where(gross > cfg.max_gross, cfg.max_gross), axis=0)
+    cap_scale = np.minimum(1.0, cfg.max_gross / np.maximum(gross, 1e-12))
+    out = out.mul(pd.Series(cap_scale, index=out.index), axis=0)
     warmup = max(cfg.trend_ma, cfg.dd_window, cfg.hold_bars)
     if len(out) > warmup:
         out.iloc[:warmup] = 0.0
@@ -157,9 +155,14 @@ def compute_live_dip_buyer_targets(
     config: DipBuyerConfig | None = None,
     *,
     symbol_suffix: str = "/USDT",
-    funding_warn: pd.Series | None = None,
+    funding_scale: pd.Series | None = None,
 ) -> tuple[dict[str, float], dict[str, object]]:
-    """Compute latest closed-bar dip-buyer target weights and health metadata."""
+    """Compute latest closed-bar dip-buyer target weights and health metadata.
+
+    The caller must supply at least ``trend_ma + 1`` closed 1h bars (200 days by
+    default), which exceeds the 1000-bar cap of a single ``fetch_ohlcv`` call, so
+    the feed needs a paginated backfill before this can return targets.
+    """
     cfg = config or DipBuyerConfig()
     coins, closes = _align_closes(ohlcv_map, cfg)
     warmup = max(cfg.trend_ma, cfg.dd_window, cfg.hold_bars)
@@ -168,6 +171,7 @@ def compute_live_dip_buyer_targets(
             "valid_coins": len(coins),
             "bars": int(len(closes)),
             "required_bars": int(warmup + 1),
+            "bars_missing": int(max(0, warmup + 1 - len(closes))),
             "gross": 0.0,
             "dd_thr": float(cfg.dd_thr),
             "hold_bars": int(cfg.hold_bars),
@@ -175,14 +179,14 @@ def compute_live_dip_buyer_targets(
             "reason": "insufficient_data",
         }
 
-    w_df = generate_dip_buyer_weights(ohlcv_map, cfg, funding_warn=funding_warn)
+    w_df = generate_dip_buyer_weights(ohlcv_map, cfg, funding_scale=funding_scale)
     last_row = {str(c): round(float(w_df.iloc[-1][c]), 4) for c in w_df.columns}
     gross = float(sum(abs(v) for v in last_row.values()))
     held_coins = [c for c, v in last_row.items() if abs(v) > 1e-6]
 
     guarded = False
-    if funding_warn is not None and not funding_warn.empty:
-        guarded = bool(funding_warn.iloc[-1])
+    if funding_scale is not None and not funding_scale.empty:
+        guarded = float(funding_scale.reindex(closes.index).fillna(1.0).iloc[-1]) < 1.0
 
     targets: dict[str, float] = {}
     for coin, w_val in last_row.items():
@@ -193,6 +197,7 @@ def compute_live_dip_buyer_targets(
         "valid_coins": len(coins),
         "bars": int(len(closes)),
         "required_bars": int(warmup + 1),
+        "bars_missing": 0,
         "gross": round(gross, 4),
         "dd_thr": float(cfg.dd_thr),
         "hold_bars": int(cfg.hold_bars),

@@ -606,11 +606,12 @@ _STRATEGY_PARAM_SCHEMAS: tuple[dict[str, object], ...] = (
             {
                 "key": "crowding_scope",
                 "label": "拥挤度限速风控范围",
-                "hint": "默认 major（主流币拥挤度触发降杠杆保护）",
+                "hint": "默认 mkt_all_5m（全市场 5m 拥挤度触发降杠杆保护）",
                 "kind": "enum",
                 "options": [
-                    {"value": "major", "label": "主流币 (major)"},
-                    {"value": "all", "label": "全币种 (all)"},
+                    {"value": "mkt_all_5m", "label": "全市场 5m (mkt_all_5m)"},
+                    {"value": "hybrid_mkt", "label": "混合市场 (hybrid_mkt)"},
+                    {"value": "5m_only", "label": "仅 5m (5m_only)"},
                     {"value": "off", "label": "关闭 (off)"},
                 ],
             },
@@ -2024,6 +2025,31 @@ class DashboardState:
         self._live_eq_stats_ts = 0.0
         self._live_eq_stats_day = ""
 
+    def equity_baseline_ts(self) -> int | None:
+        """Epoch start for equity stats; deposits and the paper->live switch
+        change account size without being PnL, so stats must not span them.
+
+        ``QUANT_EQUITY_BASELINE_TS`` overrides the persisted
+        ``equity_baseline_ts`` app setting; unset means "all history".
+        """
+        raw = os.getenv("QUANT_EQUITY_BASELINE_TS", "").strip()
+        if raw:
+            try:
+                return int(float(raw))
+            except ValueError:
+                logger.warning("Ignoring invalid QUANT_EQUITY_BASELINE_TS=%r", raw)
+        try:
+            val = self._db.get_setting("equity_baseline_ts")
+        except Exception:  # noqa: BLE001
+            return None
+        if val is None:
+            return None
+        try:
+            return int(val)
+        except (TypeError, ValueError):
+            logger.warning("Ignoring invalid equity_baseline_ts setting %r", val)
+            return None
+
     def _get_live_equity_stats(self) -> dict[str, float]:
         today = today_ymd()
         now = time.monotonic()
@@ -2035,7 +2061,7 @@ class DashboardState:
         ):
             return self._live_eq_stats_cache
         try:
-            stats = self._db.get_equity_stats("live")
+            stats = self._db.get_equity_stats("live", since_ts=self.equity_baseline_ts())
         except Exception:  # noqa: BLE001
             stats = {
                 "first_equity": 0.0,
@@ -2043,6 +2069,7 @@ class DashboardState:
                 "peak_equity": 0.0,
                 "max_drawdown_pct": 0.0,
                 "points": 0.0,
+                "since_ts": 0.0,
             }
         self._live_eq_stats_cache = stats
         self._live_eq_stats_ts = now
@@ -3412,6 +3439,7 @@ class DashboardState:
         liq_buy = 0.0
         liq_sell = 0.0
         max_spread = 0.0
+        spread_seen = False
         if self._micro_feed is not None:
             try:
                 snaps = self._micro_feed.snapshot(max_age_sec=15.0)
@@ -3421,15 +3449,26 @@ class DashboardState:
                 liq_buy += max(0.0, float(getattr(snap, "liq_buy_usd_300s", 0.0) or 0.0))
                 liq_sell += max(0.0, float(getattr(snap, "liq_sell_usd_300s", 0.0) or 0.0))
                 spr = float(getattr(snap, "spread_bps", 0.0) or 0.0)
-                if math.isfinite(spr) and spr > max_spread:
-                    max_spread = spr
+                if math.isfinite(spr) and spr > 0.0:
+                    spread_seen = True
+                    if spr > max_spread:
+                        max_spread = spr
         liq_total = liq_buy + liq_sell
+        book_expected = bool(
+            self._micro_feed is not None
+            and getattr(self._micro_feed, "heavy_streams_enabled", False)
+        )
 
         reasons: list[str] = []
         if liq_total >= self._liq_gate_usd and self._liq_gate_usd > 0.0:
             reasons.append(f"强平${liq_total / 1e6:.1f}M")
-        if max_spread >= self._spread_gate_bps and self._spread_gate_bps > 0.0:
-            reasons.append(f"点差{max_spread:.1f}bps")
+        if self._spread_gate_bps > 0.0:
+            if book_expected and not spread_seen:
+                # Book stream is subscribed but every reading is stale/absent:
+                # 0.0 here means "unknown", not "tightest".
+                reasons.append("盘口缺失")
+            elif max_spread >= self._spread_gate_bps:
+                reasons.append(f"点差{max_spread:.1f}bps")
         if reasons:
             self._liq_gate_until_mono = max(self._liq_gate_until_mono, now + 900.0)
             self._liq_gate_reason = "/".join(reasons)
@@ -3449,6 +3488,7 @@ class DashboardState:
             "liq_sell_usd_300s": round(liq_sell, 2),
             "liq_buy_usd_300s": round(liq_buy, 2),
             "max_spread_bps": round(max_spread, 2),
+            "spread_book_ok": (not book_expected) or spread_seen,
             "defer_remaining_sec": round(defer_rem, 1),
             "short_block_remaining_sec": round(short_rem, 1),
         }
@@ -4491,9 +4531,19 @@ class DashboardState:
         return {"ok": True, "count": len(rows), "rows": rows}
 
     def get_calibration(
-        self, taker_rt_bps: float = 16.0, maker_rt_bps: float = 6.0
+        self,
+        taker_rt_bps: float = 16.0,
+        maker_rt_bps: float = 6.0,
+        days: int = 90,
+        limit: int = 20_000,
     ) -> dict[str, object]:
-        rows = self._db.get_signal_ledger(labeled_only=True, limit=20_000)
+        since_ts = (
+            int(time.time() * 1000) - max(1, int(days)) * 86_400_000 if days else None
+        )
+        rows = self._db.get_signal_ledger(
+            labeled_only=True, since_ts=since_ts, limit=int(limit)
+        )
+        truncated = len(rows) >= int(limit)
         taker_rt = float(taker_rt_bps) / 10_000.0
         maker_rt = float(maker_rt_bps) / 10_000.0
 
@@ -4504,6 +4554,7 @@ class DashboardState:
                 "r5_sum": 0.0,
                 "r5_n": 0.0,
                 "r15_sum": 0.0,
+                "r15_sq_sum": 0.0,
                 "r15_n": 0.0,
                 "r30_sum": 0.0,
                 "r30_n": 0.0,
@@ -4523,8 +4574,11 @@ class DashboardState:
             ):
                 val = r.get(horizon)
                 if val is not None:
-                    acc[key_sum] += float(val) * direction
+                    signed = float(val) * direction
+                    acc[key_sum] += signed
                     acc[key_n] += 1.0
+                    if horizon == "ret_15m":
+                        acc["r15_sq_sum"] += signed * signed
 
         def _format_acc(acc: dict[str, float]) -> dict[str, object]:
             n = int(acc["n"])
@@ -4532,8 +4586,19 @@ class DashboardState:
             avg_15 = round(acc["r15_sum"] / acc["r15_n"], 6) if acc["r15_n"] else None
             avg_30 = round(acc["r30_sum"] / acc["r30_n"], 6) if acc["r30_n"] else None
             avg_60 = round(acc["r60_sum"] / acc["r60_n"], 6) if acc["r60_n"] else None
+            n15 = int(acc["r15_n"])
+            se_15: float | None = None
+            if n15 > 1:
+                mean = acc["r15_sum"] / n15
+                ss = max(0.0, acc["r15_sq_sum"] - n15 * mean * mean)
+                se_15 = round(math.sqrt(ss / (n15 * (n15 - 1))), 6)
             net_taker = round(avg_15 - taker_rt, 6) if avg_15 is not None else None
             net_maker = round(avg_15 - maker_rt, 6) if avg_15 is not None else None
+            ci_lower_taker = (
+                round(avg_15 - 1.96 * se_15 - taker_rt, 6)
+                if avg_15 is not None and se_15 is not None
+                else None
+            )
             return {
                 "n": n,
                 "hit_rate": round(acc["hit"] / n, 4) if n else 0.0,
@@ -4541,8 +4606,10 @@ class DashboardState:
                 "avg_dir_ret_15m": avg_15,
                 "avg_dir_ret_30m": avg_30,
                 "avg_dir_ret_60m": avg_60,
+                "se_dir_ret_15m": se_15,
                 "net_ret_15m_taker": net_taker,
                 "net_ret_15m_maker": net_maker,
+                "ci95_lower_net_taker": ci_lower_taker,
                 "positive_ev_taker": bool(net_taker is not None and net_taker > 0.0),
                 "positive_ev_maker": bool(net_maker is not None and net_maker > 0.0),
             }
@@ -4570,17 +4637,21 @@ class DashboardState:
         ):
             stats = _format_acc(a)
             n = int(stats["n"])  # type: ignore[arg-type]
-            net_t = stats["net_ret_15m_taker"]
+            ci_lower = stats["ci95_lower_net_taker"]
             verdict = (
                 "INSUFFICIENT_DATA"
-                if n < 30 or net_t is None
-                else ("PASS" if float(net_t) > 0.0 else "FAIL")
+                if n < 30 or ci_lower is None
+                else ("PASS" if float(ci_lower) > 0.0 else "FAIL")
             )
             score_buckets.append({"source": src, "score_band": band, **stats, "verdict": verdict})
 
         return {
             "ok": True,
             "total_labeled": len(rows),
+            "window_days": days,
+            "since_ts_ms": since_ts,
+            "limit": int(limit),
+            "truncated": truncated,
             "friction_assumptions": {
                 "taker_rt_bps": taker_rt_bps,
                 "maker_rt_bps": maker_rt_bps,

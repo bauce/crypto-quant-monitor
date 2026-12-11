@@ -225,6 +225,57 @@ def test_micro_execution_gate_latch_from_force_order_and_spread(tmp_path) -> Non
     assert "点差15.5bps" in str(gate2["reason"])
 
 
+def test_micro_execution_gate_trips_on_missing_book_only_when_expected(tmp_path) -> None:
+    def _state(name: str) -> DashboardState:
+        return DashboardState(
+            database_url=f"sqlite:///{tmp_path / name}",
+            enable_public_market_fetch=False,
+            auto_load_saved=False,
+            enable_background_worker=False,
+            enable_ws_feed=False,
+        )
+
+    stale = {
+        "BTC/USDT": SimpleNamespace(
+            liq_buy_usd_300s=0.0, liq_sell_usd_300s=0.0, spread_bps=0.0
+        )
+    }
+
+    # Book stream subscribed but every reading is stale: 0.0 means "unknown".
+    s1 = _state("gate3.db")
+    s1._micro_feed = SimpleNamespace(  # type: ignore[assignment]
+        snapshot=lambda max_age_sec=15.0: stale, heavy_streams_enabled=True
+    )
+    g1 = s1._compute_micro_execution_gate()
+    assert g1["defer_rebalance"] is True
+    assert g1["spread_book_ok"] is False
+    assert "盘口缺失" in str(g1["reason"])
+
+    # Same data, but no book stream is configured at all: not an outage.
+    s2 = _state("gate4.db")
+    s2._micro_feed = SimpleNamespace(  # type: ignore[assignment]
+        snapshot=lambda max_age_sec=15.0: stale, heavy_streams_enabled=False
+    )
+    g2 = s2._compute_micro_execution_gate()
+    assert g2["defer_rebalance"] is False
+    assert g2["spread_book_ok"] is True
+
+    # Book stream subscribed and delivering: normal path unaffected.
+    s3 = _state("gate5.db")
+    s3._micro_feed = SimpleNamespace(  # type: ignore[assignment]
+        snapshot=lambda max_age_sec=15.0: {
+            "BTC/USDT": SimpleNamespace(
+                liq_buy_usd_300s=0.0, liq_sell_usd_300s=0.0, spread_bps=1.7
+            )
+        },
+        heavy_streams_enabled=True,
+    )
+    g3 = s3._compute_micro_execution_gate()
+    assert g3["defer_rebalance"] is False
+    assert g3["spread_book_ok"] is True
+    assert float(g3["max_spread_bps"]) == pytest.approx(1.7, abs=0.01)
+
+
 def test_intraday_funding_snapshot_persistence_and_api_endpoints(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

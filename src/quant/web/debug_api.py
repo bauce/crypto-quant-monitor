@@ -381,7 +381,9 @@ def build_debug_postmortem(
         "mode": state._mode,
         "system": build_debug_system(state),
         "runtime": build_debug_runtime(state, log_limit=lg_lim),
-        "equity_stats": state._db.get_equity_stats(state._mode),
+        "equity_stats": state._db.get_equity_stats(
+            state._mode, since_ts=state.equity_baseline_ts()
+        ),
         "equity_history": [
             p.model_dump() for p in state.get_equity_history(range_key)  # type: ignore[arg-type]
         ],

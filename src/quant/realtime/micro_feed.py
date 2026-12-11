@@ -267,6 +267,12 @@ class MicroStructureFeed:
                 st[0] += 1.0
                 st[1] = time.monotonic()
 
+    @property
+    def heavy_streams_enabled(self) -> bool:
+        """True when @bookTicker/@depth20 are subscribed, so a non-zero
+        ``spread_bps`` is expected; otherwise ``spread_bps`` is always 0.0."""
+        return self._enable_heavy_streams
+
     def snapshot(self, max_age_sec: float = 10.0) -> dict[str, MicroSnapshot]:
         """Feature snapshot per symbol; stale symbols (no message in
         max_age_sec) are excluded so they cannot pollute decisions."""

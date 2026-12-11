@@ -15,6 +15,7 @@ from quant.strategies.dip_buyer import (
     compute_live_dip_buyer_targets,
     generate_dip_buyer_weights,
 )
+from quant.strategies.funding_guard import FundingGuardConfig, guard_scale_series
 
 
 def _make_synthetic(n_bars: int = 8000, seed: int = 7) -> dict[str, pd.DataFrame]:
@@ -135,3 +136,156 @@ def test_take_profit_improves_backtest() -> None:
     )
     assert res_tp.metrics.max_drawdown < res_no.metrics.max_drawdown * 0.75
     assert res_tp.metrics.sharpe_ratio > res_no.metrics.sharpe_ratio
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for the four defects found in review
+# ---------------------------------------------------------------------------
+
+
+def _small_cfg(**kw: object) -> DipBuyerConfig:
+    """Short-warmup config so the fixtures stay small (trend_ma must be >= 336)."""
+    base: dict[str, object] = dict(
+        trend_ma=336, dd_window=20, dd_thr=0.10, hold_bars=48, take_profit=0.05
+    )
+    base.update(kw)
+    return DipBuyerConfig(**base)
+
+
+def _dip_path(
+    n_bars: int = 900,
+    slope: float = 1.2,
+    dip_coins: tuple[str, ...] = ("BTC",),
+    dip_at: int = 700,
+    depth: float = 0.88,
+) -> dict[str, pd.DataFrame]:
+    """Steep uptrend with a single -12% air pocket, so the dip stays above the SMA."""
+    idx = pd.date_range("2024-01-01", periods=n_bars, freq="1h", tz="UTC")
+    out: dict[str, pd.DataFrame] = {}
+    for coin in ("BTC", "ETH", "SOL", "BNB"):
+        close = 100.0 * np.exp(np.linspace(0.0, slope, n_bars))
+        if coin in dip_coins:
+            close[dip_at : dip_at + 6] *= np.linspace(1.0, depth, 6)
+            close[dip_at + 6 :] *= depth
+        open_p = np.concatenate([[close[0]], close[:-1]])
+        out[coin] = pd.DataFrame(
+            {
+                "open": open_p,
+                "high": close * 1.002,
+                "low": close * 0.998,
+                "close": close,
+                "volume": 1e5,
+            },
+            index=idx,
+        )
+    return out
+
+
+def test_take_profit_exit_is_decided_on_the_previous_close() -> None:
+    """The entry is shifted one bar, so the take-profit exit must be shifted too.
+
+    The shipped code compared close[t] against the entry and then filled at
+    close[t], i.e. it decided and executed at the same observed price.
+    """
+    ohlcv = _dip_path(dip_coins=("BTC",))
+    cfg = _small_cfg()
+    w = generate_dip_buyer_weights(ohlcv, cfg)
+    close = ohlcv["BTC"]["close"].to_numpy()
+    s = w["BTC"].to_numpy()
+
+    entries = [t for t in range(1, len(s)) if s[t] > 0 and s[t - 1] == 0]
+    assert entries, "fixture must open at least one position"
+
+    checked = 0
+    for t0 in entries:
+        target = close[t0] * (1.0 + cfg.take_profit)
+        for t in range(t0 + 1, len(s) - 1):
+            if s[t - 1] <= 0:
+                break
+            if close[t] >= target:
+                assert s[t] == 1.0, f"exit decided on same-bar close at bar {t}"
+                assert s[t + 1] == 0.0, f"exit not taken at bar {t + 1}"
+                checked += 1
+                break
+    assert checked, "fixture must produce a take-profit crossing"
+
+
+def test_weight_at_bar_t_ignores_close_at_bar_t() -> None:
+    """verify_zero_lookahead only mutates bars AFTER the cutoff, so it cannot see a
+    signal that reads its own bar's close. Mutate single bars instead.
+    """
+    ohlcv = _dip_path(dip_coins=("BTC",))
+    cfg = _small_cfg()
+    base = generate_dip_buyer_weights(ohlcv, cfg)
+    active = np.flatnonzero(base.to_numpy().any(axis=1))
+    assert len(active) > 0, "fixture must produce active bars"
+
+    for t in active:
+        mut = {k: v.copy() for k, v in ohlcv.items()}
+        for k in mut:
+            mut[k].iloc[t, mut[k].columns.get_loc("close")] *= 1.6
+        w_mut = generate_dip_buyer_weights(mut, cfg)
+        pd.testing.assert_series_equal(base.iloc[t], w_mut.iloc[t])
+
+
+def test_gross_cap_scales_up_instead_of_always_normalising_to_one() -> None:
+    """The old normalisation divided by max_gross whenever gross <= max_gross, so a
+    lone position collapsed to 1/max_gross and realised gross never exceeded 1.0.
+    """
+    ohlcv = _dip_path(dip_coins=("BTC", "ETH", "SOL", "BNB"))
+    for max_gross in (1.0, 1.5, 2.0):
+        w = generate_dip_buyer_weights(ohlcv, _small_cfg(max_gross=max_gross))
+        gross = w.abs().sum(axis=1)
+        assert float(gross.max()) <= max_gross + 1e-9
+        # All four coins enter together, so the cap is the binding constraint and
+        # must land exactly on max_gross rather than on 1.0.
+        assert float(gross.max()) > max_gross - 1e-9, (
+            f"max_gross={max_gross} collapsed to {float(gross.max()):.4f}"
+        )
+
+
+def test_funding_scale_is_a_multiplier_not_a_bool_flag() -> None:
+    """guard_scale_series() returns 0.5/1.0 floats. Reading them through
+    .astype(bool) turned 1.0 into True and left the guard permanently active.
+    """
+    ohlcv = _dip_path(dip_coins=("BTC",))
+    cfg = _small_cfg()
+    base = generate_dip_buyer_weights(ohlcv, cfg)
+    idx = base.index
+
+    calm = guard_scale_series(pd.Series(False, index=idx), FundingGuardConfig())
+    w_calm = generate_dip_buyer_weights(ohlcv, cfg, funding_scale=calm)
+    pd.testing.assert_frame_equal(base, w_calm)
+
+    warn = guard_scale_series(pd.Series(True, index=idx), FundingGuardConfig())
+    w_warn = generate_dip_buyer_weights(ohlcv, cfg, funding_scale=warn)
+    held = base["BTC"] > 0
+    assert held.any()
+    ratio = float(w_warn.loc[held, "BTC"].iloc[0] / base.loc[held, "BTC"].iloc[0])
+    assert abs(ratio - 0.5) < 1e-9, f"guard should halve a lone leg, got {ratio:.4f}"
+
+
+def test_live_targets_report_the_warmup_shortfall() -> None:
+    """A feed shorter than trend_ma+1 bars silently returned empty targets; the
+    metadata must state how many bars are missing so the caller can backfill.
+    """
+    ohlcv = _dip_path(n_bars=1200, dip_coins=("BTC", "ETH", "SOL", "BNB"))
+    cfg = _small_cfg()
+    required = max(cfg.trend_ma, cfg.dd_window, cfg.hold_bars) + 1
+
+    short = {k: v.tail(200) for k, v in ohlcv.items()}
+    targets, meta = compute_live_dip_buyer_targets(short, cfg)
+
+    assert targets == {}
+    assert meta["reason"] == "insufficient_data"
+    assert meta["required_bars"] == required
+    assert meta["bars"] == 200
+    assert meta["bars_missing"] == required - 200
+
+    full = {k: v.tail(required) for k, v in ohlcv.items()}
+    _, meta_full = compute_live_dip_buyer_targets(full, cfg)
+    assert meta_full["bars_missing"] == 0
+    assert meta_full["reason"] in ("ok", "waiting_dip")
+
+    # The shipped default needs 200 days, far past a single fetch_ohlcv call.
+    assert DipBuyerConfig().trend_ma + 1 == 4801

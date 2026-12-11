@@ -1017,6 +1017,7 @@ class Database:
         symbol: str | None = None,
         source: str | None = None,
         labeled_only: bool = False,
+        since_ts: int | None = None,
         limit: int = 500,
     ) -> list[dict[str, Any]]:
         q = select(self._signal_ledger)
@@ -1026,6 +1027,8 @@ class Database:
             q = q.where(self._signal_ledger.c.source == source)
         if labeled_only:
             q = q.where(self._signal_ledger.c.labeled == 1)
+        if since_ts is not None:
+            q = q.where(self._signal_ledger.c.ts_ms >= int(since_ts))
         q = q.order_by(self._signal_ledger.c.ts_ms.desc()).limit(int(limit))
         with self._lock:
             with self._engine.connect() as conn:
@@ -1071,9 +1074,17 @@ class Database:
         return out
 
     def get_equity_stats(
-        self, mode: str, day_start_ts: int | None = None
+        self,
+        mode: str,
+        day_start_ts: int | None = None,
+        since_ts: int | None = None,
     ) -> dict[str, float]:
-        """Compute historical baseline, today's opening equity, peak, and MaxDD via SQL."""
+        """Compute historical baseline, today's opening equity, peak, and MaxDD via SQL.
+
+        ``since_ts`` bounds the equity epoch: deposits/withdrawals and the
+        paper->live switch change the account size without being PnL, so stats
+        must not span such a boundary.
+        """
         if day_start_ts is None:
             now_local = datetime.now(display_tz())
             day_start_ts = int(
@@ -1082,6 +1093,10 @@ class Database:
         eq_col = self._equity.c.equity
         ts_col = self._equity.c.ts
         base_filter = (self._equity.c.mode == mode) & (eq_col > 0.0)
+        if since_ts is not None:
+            since_ts = int(since_ts)
+            base_filter = base_filter & (ts_col >= since_ts)
+            day_start_ts = max(int(day_start_ts), since_ts)
         with self._lock:
             with self._engine.connect() as conn:
                 agg_row = conn.execute(
@@ -1096,6 +1111,7 @@ class Database:
                         "peak_equity": 0.0,
                         "max_drawdown_pct": 0.0,
                         "points": 0.0,
+                        "since_ts": float(since_ts) if since_ts is not None else 0.0,
                     }
                 first_eq = float(
                     conn.execute(
@@ -1149,6 +1165,7 @@ class Database:
             "peak_equity": round(peak, 2),
             "max_drawdown_pct": round(max_dd * 100.0, 2),
             "points": float(points),
+            "since_ts": float(since_ts) if since_ts is not None else 0.0,
         }
 
     def get_strategy_analytics(self, days: int = 30) -> list[StrategyAttribution]:
