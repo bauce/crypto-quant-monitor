@@ -348,6 +348,7 @@ def build_debug_runtime(state: DashboardState, *, log_limit: int = 100) -> dict[
         "model_targets": model_targets,
         "strategy_params": state.get_strategy_params(),
         "portfolio_exposure": state.get_portfolio_exposure(),
+        "radar_guard": state.get_radar_guard_snapshot(),
         "engine_logs": engine_logs,
         "account_logs": account_logs,
     }

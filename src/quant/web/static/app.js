@@ -508,6 +508,9 @@ function renderSnapshot(data) {
   leaderEl.className = `kpi-value mono ${String(pnl.market_leader || "").includes("-") ? "down" : "up"}`;
   document.getElementById("kpi-fees").textContent = `累计手续费 $${fmtUsd(pnl.total_fees)}`;
 
+  // Radar & Manual Position Bodyguard Panel
+  renderRadarGuard(data.radar_guard || {}, conn);
+
   // Portfolio Exposure & Execution Drift Summary Cards
   renderExposureAndDrift(data.portfolio_exposure || {}, data.drift_status || {});
 
@@ -587,20 +590,25 @@ function renderSnapshot(data) {
     const recBadge = document.getElementById("reconcile-badge");
     const recBtn = document.getElementById("btn-reconcile");
     if (recBadge) {
-      const st = conn.reconcile_status || "IDLE";
-      const mm = Number(conn.reconcile_mismatches || 0);
-      if (st === "OK") {
-        recBadge.textContent = "✅ 仓位已对账";
-        recBadge.className = "tag up";
-      } else if (st === "REPAIRED") {
-        recBadge.textContent = "🛠️ 已自动对齐";
-        recBadge.className = "tag up";
-      } else if (st === "DRIFT") {
-        recBadge.textContent = `⚠️ 偏差 ${mm} 处`;
-        recBadge.className = "tag down";
+      if (conn.guard_only_mode) {
+        recBadge.textContent = "🛡️ 辅助盯盘(免修仓)";
+        recBadge.className = "tag tag-warn";
       } else {
-        recBadge.textContent = "待对账";
-        recBadge.className = "tag";
+        const st = conn.reconcile_status || "IDLE";
+        const mm = Number(conn.reconcile_mismatches || 0);
+        if (st === "OK") {
+          recBadge.textContent = "✅ 仓位已对账";
+          recBadge.className = "tag up";
+        } else if (st === "REPAIRED") {
+          recBadge.textContent = "🛠️ 已自动对齐";
+          recBadge.className = "tag up";
+        } else if (st === "DRIFT") {
+          recBadge.textContent = `⚠️ 偏差 ${mm} 处`;
+          recBadge.className = "tag down";
+        } else {
+          recBadge.textContent = "待对账";
+          recBadge.className = "tag";
+        }
       }
       recBadge.title = conn.reconcile_detail || "尚未执行对账";
     }
@@ -1798,6 +1806,7 @@ function switchSettingsTab(tab) {
   if (tab === "db") loadDatabaseSettings();
   if (tab === "strategies") renderStrategyManager();
   if (tab === "params") loadStrategyParams();
+  if (tab === "radar") loadRadarGuardConfig();
   if (tab === "debug") loadDebugSettings();
 }
 
@@ -1806,6 +1815,7 @@ const _OP_BUTTON_IDS = [
   "btn-connect", "btn-disconnect", "btn-reconcile", "btn-testnet-order",
   "btn-save-risk", "btn-reset-risk", "btn-sync-risk-baseline", "btn-test-webhook", "btn-restart-server",
   "btn-save-db", "btn-save-params", "btn-reset-params", "btn-reset-debug-key",
+  "btn-save-radar-guard", "btn-add-price-alert", "btn-clear-radar-events", "quick-guard-only-toggle",
 ];
 
 function _showSettingsPanel() {
@@ -3192,6 +3202,488 @@ function _initActionHintPopovers() {
   });
 }
 
+// --- Radar & Manual Position Bodyguard -----------------------------------
+let latestRadarGuard = { config: {}, guarded_positions: [], events: [], webhook_configured: false };
+let _rgCloseTarget = null;
+let _rgOverrideSymbol = "";
+let _rgOverrideMap = {};
+
+function _fmtPxSmart(val) {
+  const n = Number(val);
+  if (!Number.isFinite(n) || n <= 0) return "--";
+  return n < 10 ? n.toFixed(4) : fmtUsd(n);
+}
+
+function renderRadarGuard(rg, conn) {
+  if (rg && typeof rg === "object") latestRadarGuard = rg;
+  const cfg = (latestRadarGuard && latestRadarGuard.config) || {};
+  const guarded = Array.isArray(latestRadarGuard.guarded_positions) ? latestRadarGuard.guarded_positions : [];
+  const events = Array.isArray(latestRadarGuard.events) ? latestRadarGuard.events : [];
+  const webhookOk = Boolean(latestRadarGuard.webhook_configured);
+  const guardOnly = Boolean(cfg.guard_only_mode ?? (conn && conn.guard_only_mode));
+  const bgEnabled = cfg.bodyguard_enabled !== false;
+  const bgAuto = Boolean(cfg.bodyguard_auto_close);
+  const lockedNow = _isLocked();
+
+  _rgOverrideMap = {};
+  for (const p of guarded) {
+    if (p && p.symbol) _rgOverrideMap[p.symbol] = p.override || null;
+  }
+
+  const modeBadge = document.getElementById("rg-mode-badge");
+  if (modeBadge) {
+    modeBadge.textContent = guardOnly ? "🛡️ 辅助盯盘模式（策略禁开仓）" : "常规策略模式";
+    modeBadge.className = guardOnly ? "tag tag-warn" : "tag";
+  }
+  const bgBadge = document.getElementById("rg-bg-badge");
+  if (bgBadge) {
+    if (!bgEnabled) {
+      bgBadge.textContent = "保镖：已关闭";
+      bgBadge.className = "tag";
+    } else if (bgAuto) {
+      bgBadge.textContent = "保镖：自动平仓(reduceOnly)";
+      bgBadge.className = "tag tag-danger";
+    } else {
+      bgBadge.textContent = "保镖：仅提醒不平仓";
+      bgBadge.className = "tag up";
+    }
+  }
+  const tgBadge = document.getElementById("rg-tg-badge");
+  if (tgBadge) {
+    tgBadge.textContent = webhookOk ? "Telegram 已配置" : "Telegram 待配置";
+    tgBadge.className = webhookOk ? "tag up" : "tag";
+  }
+  const quickToggle = document.getElementById("quick-guard-only-toggle");
+  if (quickToggle) {
+    quickToggle.checked = guardOnly;
+    quickToggle.disabled = lockedNow;
+  }
+
+  const watchMeta = document.getElementById("rg-watch-meta");
+  if (watchMeta) {
+    const syms = Array.isArray(cfg.watch_symbols) ? cfg.watch_symbols : [];
+    const cd = Number(cfg.cooldown_sec || 900);
+    const shortSyms = syms.map((s) => String(s).replace("/USDT", "")).join(" / ");
+    watchMeta.textContent = cfg.radar_enabled === false
+      ? "异动雷达已暂停（到价提醒仍生效）"
+      : `监控 ${shortSyms || "--"} · 冷却 ${Math.round(cd / 60)}m`;
+  }
+
+  const posCountEl = document.getElementById("rg-pos-count");
+  if (posCountEl) posCountEl.textContent = `${guarded.length} 持仓`;
+
+  const posSummaryEl = document.getElementById("rg-pos-summary");
+  if (posSummaryEl) {
+    posSummaryEl.textContent = `全局止损 -$${Number(cfg.hard_stop_loss_usd || 0)} / -${Number(cfg.hard_stop_loss_pct || 0)}% · 止盈 +${Number(cfg.take_profit_pct || 0)}% · 移动 +${Number(cfg.trailing_activate_pct || 0)}% 回撤 ${Number(cfg.trailing_callback_pct || 0)}%`;
+  }
+
+  const posBody = document.getElementById("rg-positions-body");
+  if (posBody) {
+    if (guarded.length === 0) {
+      posBody.innerHTML = `<tr><td colspan="7" style="text-align:center;color:#94a3b8;padding:16px 0;">暂无交易所活跃持仓（你在币安手动开仓后将自动接管监控）</td></tr>`;
+    } else {
+      posBody.innerHTML = guarded
+        .map((p) => {
+          const sym = escHtml(p.symbol);
+          const isLong = p.side === "LONG";
+          const upnl = Number(p.unrealized_pnl || 0);
+          const pnlPct = Number(p.pnl_pct || 0);
+          const peakPct = Number(p.peak_pnl_pct || 0);
+          const pnlCls = upnl >= 0 ? "up" : "down";
+          const slTxt = p.trailing_stop_price
+            ? `移 ${_fmtPxSmart(p.trailing_stop_price)}`
+            : (p.stop_loss_price ? `损 ${_fmtPxSmart(p.stop_loss_price)}` : "损 --");
+          const tpTxt = p.take_profit_price ? `盈 ${_fmtPxSmart(p.take_profit_price)}` : "盈 --";
+          const distStop = p.dist_to_stop_pct !== null && p.dist_to_stop_pct !== undefined
+            ? `距损 ${Number(p.dist_to_stop_pct).toFixed(2)}%`
+            : "";
+          const distTp = p.dist_to_tp_pct !== null && p.dist_to_tp_pct !== undefined
+            ? `距盈 ${Number(p.dist_to_tp_pct).toFixed(2)}%`
+            : "";
+          const modeTag = p.auto_close_effective
+            ? `<span class="tag tag-danger">自动平</span>`
+            : `<span class="tag up">仅提醒</span>`;
+          const armedTag = p.trailing_armed ? ` <span class="tag tag-warn">追踪中</span>` : "";
+          const dis = lockedNow ? " disabled" : "";
+          return `
+          <tr>
+            <td class="card-primary" data-label="合约"><strong>${sym}</strong></td>
+            <td data-label="方向/杠杆"><span class="${isLong ? "side-buy" : "side-sell"}">${isLong ? "多" : "空"}</span> <span class="tag">${escHtml(p.leverage)}x</span></td>
+            <td class="num" data-label="开仓/标记价">${_fmtPxSmart(p.entry_price)}<br><span class="meta-text">${_fmtPxSmart(p.mark_price)}</span></td>
+            <td class="num ${pnlCls}" data-label="浮盈/峰值">${upnl >= 0 ? "+" : ""}$${fmtUsd(upnl)} (${pnlPct >= 0 ? "+" : ""}${pnlPct.toFixed(2)}%)<br><span class="meta-text">峰 ${peakPct >= 0 ? "+" : ""}${peakPct.toFixed(2)}%</span></td>
+            <td class="num" data-label="止损/止盈线">${slTxt} · ${tpTxt}<br><span class="meta-text">${distStop} ${distTp}</span></td>
+            <td data-label="模式">${modeTag}${armedTag}</td>
+            <td data-label="操作"><div class="rg-pos-actions">
+              <button type="button" class="btn btn-outline btn-sm" data-op data-rg-action="override" data-symbol="${sym}"${dis}>调线</button>
+              <button type="button" class="btn btn-danger btn-sm" data-op data-rg-action="close" data-symbol="${sym}" data-side="${escHtml(p.side)}" data-qty="${escHtml(p.contracts)}"${dis}>平仓</button>
+            </div></td>
+          </tr>`;
+        })
+        .join("");
+    }
+  }
+
+  const alertsEl = document.getElementById("rg-price-alerts-list");
+  if (alertsEl) {
+    const alerts = Array.isArray(cfg.price_alerts) ? cfg.price_alerts : [];
+    if (alerts.length === 0) {
+      alertsEl.innerHTML = `<span class="meta-text">暂无自定义到价提醒</span>`;
+    } else {
+      alertsEl.innerHTML = alerts
+        .map((a) => {
+          const dirTxt = a.direction === "above" ? "≥" : "≤";
+          const cls = a.enabled ? "rg-chip" : "rg-chip is-done";
+          const doneTxt = a.enabled ? "" : ` (已触发 ${escHtml(a.triggered_at || "")})`;
+          const noteTxt = a.note ? ` · ${escHtml(a.note)}` : "";
+          const dis = lockedNow ? " disabled" : "";
+          return `<span class="${cls}"><strong>${escHtml(a.symbol)}</strong> ${dirTxt} ${_fmtPxSmart(a.target_price)}${noteTxt}${doneTxt}<button type="button" class="rg-chip-del" data-op data-rg-action="del-alert" data-alert-id="${escHtml(a.id)}" aria-label="删除提醒"${dis}>×</button></span>`;
+        })
+        .join("");
+    }
+  }
+
+  const eventsEl = document.getElementById("rg-events-list");
+  if (eventsEl) {
+    if (events.length === 0) {
+      eventsEl.innerHTML = `<span class="meta-text">暂无异动或保镖事件记录</span>`;
+    } else {
+      eventsEl.innerHTML = events
+        .slice(0, 20)
+        .map((ev) => {
+          const sevCls = ev.severity === "alert" ? "sev-alert" : ev.severity === "warn" ? "sev-warn" : "";
+          return `<div class="rg-event-item ${sevCls}">
+            <div class="rg-event-head"><span>${escHtml(ev.title)}</span><span class="meta-text mono">${escHtml(ev.time)}</span></div>
+            <div class="rg-event-detail">${escHtml(ev.detail)}</div>
+          </div>`;
+        })
+        .join("");
+    }
+  }
+}
+
+function _fillRadarSettingsForm(cfg) {
+  const c = cfg || {};
+  const setChk = (id, val) => { const el = document.getElementById(id); if (el) el.checked = Boolean(val); };
+  const setVal = (id, val) => { const el = document.getElementById(id); if (el && val !== undefined && val !== null) el.value = String(val); };
+  setChk("rg-guard-only", c.guard_only_mode);
+  setChk("rg-radar-enabled", c.radar_enabled !== false);
+  setChk("rg-enable-spike", c.enable_spike_alert !== false);
+  setChk("rg-enable-liq", c.enable_liq_alert !== false);
+  setChk("rg-enable-cvd", c.enable_cvd_alert !== false);
+  setChk("rg-enable-funding", c.enable_funding_alert !== false);
+  setVal("rg-watch-symbols", Array.isArray(c.watch_symbols) ? c.watch_symbols.join(", ") : "BTC/USDT, ETH/USDT, SOL/USDT, BNB/USDT, XRP/USDT");
+  setVal("rg-cooldown-sec", c.cooldown_sec ?? 900);
+  setVal("rg-spike-5m", c.spike_5m_pct ?? 1.5);
+  setVal("rg-spike-15m", c.spike_15m_pct ?? 2.5);
+  setVal("rg-liq-5m", c.liq_5m_usd ?? 500000);
+  setVal("rg-cvd-flow", c.cvd_big_flow_usd ?? 300000);
+  setVal("rg-funding-pct", c.funding_abs_pct ?? 0.03);
+  setVal("rg-funding-mins", c.funding_mins_window ?? 60);
+  setChk("rg-bodyguard-enabled", c.bodyguard_enabled !== false);
+  setChk("rg-bodyguard-auto-close", c.bodyguard_auto_close);
+  setVal("rg-sl-usd", c.hard_stop_loss_usd ?? 12);
+  setVal("rg-sl-pct", c.hard_stop_loss_pct ?? 1.5);
+  setVal("rg-tp-pct", c.take_profit_pct ?? 2.5);
+  setVal("rg-tr-act", c.trailing_activate_pct ?? 1.2);
+  setVal("rg-tr-cb", c.trailing_callback_pct ?? 0.4);
+  setVal("rg-daily-loss", c.daily_loss_limit_usd ?? 30);
+  const badge = document.getElementById("rg-settings-badge");
+  if (badge) {
+    badge.textContent = c.guard_only_mode ? "🛡️ 辅助盯盘已开启" : "常规模式";
+    badge.className = c.guard_only_mode ? "tag tag-warn" : "tag";
+  }
+}
+
+async function loadRadarGuardConfig() {
+  try {
+    const res = await _authFetch("/api/radar-guard");
+    if (!res.ok) return;
+    const data = await res.json();
+    latestRadarGuard = data;
+    _fillRadarSettingsForm(data.config || {});
+    renderRadarGuard(data, lastConn);
+  } catch (err) {
+    console.warn("loadRadarGuardConfig failed", err);
+  }
+}
+
+async function saveRadarGuardConfig(e) {
+  if (e && e.preventDefault) e.preventDefault();
+  const feedback = document.getElementById("rg-feedback");
+  const getChk = (id) => Boolean(document.getElementById(id)?.checked);
+  const getNum = (id, fallback) => {
+    const v = parseFloat(document.getElementById(id)?.value);
+    return Number.isFinite(v) ? v : fallback;
+  };
+  const prevCfg = (latestRadarGuard && latestRadarGuard.config) || {};
+  const payload = {
+    guard_only_mode: getChk("rg-guard-only"),
+    radar_enabled: getChk("rg-radar-enabled"),
+    watch_symbols: String(document.getElementById("rg-watch-symbols")?.value || "")
+      .split(/[,，]/)
+      .map((s) => s.trim())
+      .filter(Boolean),
+    cooldown_sec: Math.round(getNum("rg-cooldown-sec", 900)),
+    enable_spike_alert: getChk("rg-enable-spike"),
+    spike_5m_pct: getNum("rg-spike-5m", 1.5),
+    spike_15m_pct: getNum("rg-spike-15m", 2.5),
+    enable_liq_alert: getChk("rg-enable-liq"),
+    liq_5m_usd: getNum("rg-liq-5m", 500000),
+    enable_cvd_alert: getChk("rg-enable-cvd"),
+    cvd_big_flow_usd: getNum("rg-cvd-flow", 300000),
+    enable_funding_alert: getChk("rg-enable-funding"),
+    funding_abs_pct: getNum("rg-funding-pct", 0.03),
+    funding_mins_window: getNum("rg-funding-mins", 60),
+    price_alerts: Array.isArray(prevCfg.price_alerts) ? prevCfg.price_alerts : [],
+    bodyguard_enabled: getChk("rg-bodyguard-enabled"),
+    bodyguard_auto_close: getChk("rg-bodyguard-auto-close"),
+    hard_stop_loss_usd: getNum("rg-sl-usd", 12),
+    hard_stop_loss_pct: getNum("rg-sl-pct", 1.5),
+    take_profit_pct: getNum("rg-tp-pct", 2.5),
+    trailing_activate_pct: getNum("rg-tr-act", 1.2),
+    trailing_callback_pct: getNum("rg-tr-cb", 0.4),
+    daily_loss_limit_usd: getNum("rg-daily-loss", 30),
+    position_overrides: prevCfg.position_overrides || {},
+  };
+  if (feedback) feedback.textContent = "正在保存…";
+  try {
+    const res = await _authFetch("/api/radar-guard/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      const msg = await _readErrorDetail(res);
+      if (feedback) feedback.textContent = `保存失败：${msg}`;
+      return;
+    }
+    const data = await res.json();
+    _fillRadarSettingsForm(data.config || {});
+    renderRadarGuard(data, lastConn);
+    if (feedback) feedback.textContent = "✅ 已保存并生效";
+    fetchSnapshot();
+  } catch (err) {
+    if (feedback) feedback.textContent = `保存异常：${err.message}`;
+  }
+}
+
+async function toggleGuardOnlyMode(enabled) {
+  try {
+    const res = await _authFetch("/api/radar-guard/mode", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ guard_only_mode: Boolean(enabled) }),
+    });
+    if (!res.ok) {
+      _showBannerError(await _readErrorDetail(res));
+      return;
+    }
+    const data = await res.json();
+    _fillRadarSettingsForm(data.config || {});
+    renderRadarGuard(data, lastConn);
+    fetchSnapshot();
+  } catch (err) {
+    _showBannerError(`切换辅助盯盘模式失败: ${err.message}`);
+  }
+}
+
+async function submitPriceAlert(e) {
+  if (e && e.preventDefault) e.preventDefault();
+  const sym = String(document.getElementById("rg-pa-symbol")?.value || "").trim();
+  const dir = String(document.getElementById("rg-pa-dir")?.value || "above");
+  const price = parseFloat(document.getElementById("rg-pa-price")?.value || "");
+  const note = String(document.getElementById("rg-pa-note")?.value || "").trim();
+  if (!sym || !Number.isFinite(price) || price <= 0) {
+    _showBannerError("请输入有效币种与目标价格");
+    return;
+  }
+  try {
+    const res = await _authFetch("/api/radar-guard/price-alerts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ symbol: sym, direction: dir, target_price: price, note, one_shot: true, enabled: true }),
+    });
+    if (!res.ok) {
+      _showBannerError(await _readErrorDetail(res));
+      return;
+    }
+    const data = await res.json();
+    const pxEl = document.getElementById("rg-pa-price");
+    const noteEl = document.getElementById("rg-pa-note");
+    if (pxEl) pxEl.value = "";
+    if (noteEl) noteEl.value = "";
+    renderRadarGuard(data, lastConn);
+  } catch (err) {
+    _showBannerError(`添加提醒失败: ${err.message}`);
+  }
+}
+
+async function deletePriceAlert(ruleId) {
+  try {
+    const res = await _authFetch(`/api/radar-guard/price-alerts/${encodeURIComponent(ruleId)}`, { method: "DELETE" });
+    if (!res.ok) return;
+    const data = await res.json();
+    renderRadarGuard(data, lastConn);
+  } catch (err) {
+    console.warn("deletePriceAlert failed", err);
+  }
+}
+
+async function clearRadarEvents() {
+  try {
+    const res = await _authFetch("/api/radar-guard/events/clear", { method: "POST" });
+    if (!res.ok) return;
+    const data = await res.json();
+    renderRadarGuard(data, lastConn);
+  } catch (err) {
+    console.warn("clearRadarEvents failed", err);
+  }
+}
+
+function openCloseConfirmDialog(symbol, side, qty) {
+  _rgCloseTarget = { symbol, side, qty };
+  const desc = document.getElementById("rg-close-desc");
+  if (desc) desc.textContent = `标的：${symbol} · 方向：${side === "LONG" ? "做多" : "做空"} · 数量：${qty}`;
+  const dlg = document.getElementById("rg-close-dialog");
+  if (dlg && typeof dlg.showModal === "function") dlg.showModal();
+}
+
+function openOverrideDialog(symbol) {
+  _rgOverrideSymbol = symbol;
+  const ov = _rgOverrideMap[symbol] || {};
+  const setOpt = (id, v) => { const el = document.getElementById(id); if (el) el.value = v === null || v === undefined ? "" : String(v); };
+  const titleEl = document.getElementById("rg-override-title");
+  if (titleEl) titleEl.textContent = `逐仓保镖参数 · ${symbol}`;
+  setOpt("rg-ov-sl-usd", ov.hard_stop_loss_usd);
+  setOpt("rg-ov-sl-pct", ov.hard_stop_loss_pct);
+  setOpt("rg-ov-tp-pct", ov.take_profit_pct);
+  setOpt("rg-ov-tr-act", ov.trailing_activate_pct);
+  setOpt("rg-ov-tr-cb", ov.trailing_callback_pct);
+  const autoEl = document.getElementById("rg-ov-auto-close");
+  if (autoEl) autoEl.value = ov.auto_close === true ? "true" : ov.auto_close === false ? "false" : "inherit";
+  const dlg = document.getElementById("rg-override-dialog");
+  if (dlg && typeof dlg.showModal === "function") dlg.showModal();
+}
+
+function _initRadarGuardBindings() {
+  const openBtn = document.getElementById("btn-open-radar-settings");
+  if (openBtn) {
+    openBtn.addEventListener("click", () => {
+      _showSettingsPanel();
+      switchSettingsTab("radar");
+    });
+  }
+  const quickToggle = document.getElementById("quick-guard-only-toggle");
+  if (quickToggle) {
+    quickToggle.addEventListener("change", () => toggleGuardOnlyMode(quickToggle.checked));
+  }
+  const rgForm = document.getElementById("radar-guard-form");
+  if (rgForm) rgForm.addEventListener("submit", saveRadarGuardConfig);
+  const paForm = document.getElementById("rg-price-alert-form");
+  if (paForm) paForm.addEventListener("submit", submitPriceAlert);
+  const clearBtn = document.getElementById("btn-clear-radar-events");
+  if (clearBtn) clearBtn.addEventListener("click", clearRadarEvents);
+
+  const section = document.getElementById("radar-guard-section");
+  if (section) {
+    section.addEventListener("click", (e) => {
+      const btn = e.target && e.target.closest ? e.target.closest("[data-rg-action]") : null;
+      if (!btn) return;
+      const act = btn.dataset.rgAction;
+      if (act === "del-alert" && btn.dataset.alertId) deletePriceAlert(btn.dataset.alertId);
+      if (act === "override" && btn.dataset.symbol) openOverrideDialog(btn.dataset.symbol);
+      if (act === "close" && btn.dataset.symbol) {
+        openCloseConfirmDialog(btn.dataset.symbol, btn.dataset.side || "LONG", btn.dataset.qty || "0");
+      }
+    });
+  }
+
+  const closeDlg = document.getElementById("rg-close-dialog");
+  if (closeDlg) {
+    closeDlg.addEventListener("close", async () => {
+      const choice = closeDlg.returnValue;
+      closeDlg.returnValue = "";
+      const target = _rgCloseTarget;
+      _rgCloseTarget = null;
+      if (choice !== "confirm" || !target) return;
+      try {
+        const res = await _authFetch("/api/radar-guard/close-position", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ symbol: target.symbol, reason: "看板一键 reduceOnly 平仓" }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          _showBannerError(data.detail || "平仓失败");
+        }
+        fetchSnapshot();
+      } catch (err) {
+        _showBannerError(`平仓异常: ${err.message}`);
+      }
+    });
+  }
+
+  const ovDlg = document.getElementById("rg-override-dialog");
+  if (ovDlg) {
+    ovDlg.addEventListener("close", async () => {
+      const choice = ovDlg.returnValue;
+      ovDlg.returnValue = "";
+      const sym = _rgOverrideSymbol;
+      _rgOverrideSymbol = "";
+      if (!sym || (choice !== "save" && choice !== "clear")) return;
+      let overridePayload = null;
+      if (choice === "save") {
+        const optNum = (id) => {
+          const raw = String(document.getElementById(id)?.value || "").trim();
+          if (raw === "") return null;
+          const v = parseFloat(raw);
+          return Number.isFinite(v) ? v : null;
+        };
+        const autoRaw = String(document.getElementById("rg-ov-auto-close")?.value || "inherit");
+        overridePayload = {
+          hard_stop_loss_usd: optNum("rg-ov-sl-usd"),
+          hard_stop_loss_pct: optNum("rg-ov-sl-pct"),
+          take_profit_pct: optNum("rg-ov-tp-pct"),
+          trailing_activate_pct: optNum("rg-ov-tr-act"),
+          trailing_callback_pct: optNum("rg-ov-tr-cb"),
+          auto_close: autoRaw === "true" ? true : autoRaw === "false" ? false : null,
+        };
+      }
+      try {
+        const res = await _authFetch("/api/radar-guard/position-override", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ symbol: sym, override: overridePayload }),
+        });
+        if (!res.ok) {
+          _showBannerError(await _readErrorDetail(res));
+          return;
+        }
+        const data = await res.json();
+        renderRadarGuard(data, lastConn);
+      } catch (err) {
+        _showBannerError(`保存逐仓覆盖失败: ${err.message}`);
+      }
+    });
+  }
+
+  // Fallback light-dismiss for browsers without <dialog closedby="any"> (e.g. Safari)
+  if (typeof HTMLDialogElement !== "undefined" && !("closedBy" in HTMLDialogElement.prototype)) {
+    const outside = (e, dialog) => {
+      const r = dialog.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    document.querySelectorAll('dialog[closedby="any"]').forEach((dialog) => {
+      let pressedOutside = false;
+      dialog.addEventListener("pointerdown", (e) => { pressedOutside = outside(e, dialog); });
+      dialog.addEventListener("pointerup", (e) => {
+        if (pressedOutside && outside(e, dialog)) dialog.close();
+      });
+    });
+  }
+}
+
+_initRadarGuardBindings();
 _initActionHintPopovers();
 _applyAuthState();
 _loadAuthStatus();

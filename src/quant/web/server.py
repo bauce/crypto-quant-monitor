@@ -18,6 +18,7 @@ from typing import Literal
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
 from quant.web.debug_api import (
     DebugKeySettings,
@@ -28,6 +29,7 @@ from quant.web.debug_api import (
     build_debug_system,
     extract_debug_key,
 )
+from quant.web.radar_guard import PositionRuleOverride, PriceAlertRule, RadarGuardConfig
 from quant.web.reconciler import ReconcileReport
 from quant.web.risk_notify import RiskConfig, RiskStatus
 from quant.web.state import (
@@ -49,6 +51,20 @@ from quant.web.storage import HistoryRange, StrategyAttribution
 STATIC_DIR = Path(__file__).parent / "static"
 
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+class GuardModeRequest(BaseModel):
+    guard_only_mode: bool
+
+
+class PositionOverrideRequest(BaseModel):
+    symbol: str
+    override: PositionRuleOverride | None = None
+
+
+class ClosePositionRequest(BaseModel):
+    symbol: str
+    reason: str = "手动一键平仓"
 
 # Read-only dashboard data is public; these GET paths still expose sensitive
 # configuration and are password-gated like the state-changing (POST) endpoints.
@@ -404,7 +420,10 @@ def create_app(state: DashboardState | None = None) -> FastAPI:
 
     @app.post("/api/strategies/all/start", response_model=list[StrategyItem])
     def start_all_strategies() -> list[StrategyItem]:
-        return dashboard_state.set_all_strategies(True)
+        try:
+            return dashboard_state.set_all_strategies(True)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/strategies/all/stop", response_model=list[StrategyItem])
     def stop_all_strategies() -> list[StrategyItem]:
@@ -412,7 +431,10 @@ def create_app(state: DashboardState | None = None) -> FastAPI:
 
     @app.post("/api/strategies/aggressive/start", response_model=list[StrategyItem])
     def start_all_aggressive() -> list[StrategyItem]:
-        return dashboard_state.set_all_aggressive(True)
+        try:
+            return dashboard_state.set_all_aggressive(True)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/strategies/aggressive/stop", response_model=list[StrategyItem])
     def stop_all_aggressive() -> list[StrategyItem]:
@@ -479,9 +501,47 @@ def create_app(state: DashboardState | None = None) -> FastAPI:
             symbol=symbol, limit=max(1, min(int(limit), 2000))
         )
 
+    @app.get("/api/radar-guard")
+    def get_radar_guard() -> dict[str, object]:
+        return dashboard_state.get_radar_guard_snapshot()
+
+    @app.post("/api/radar-guard/config")
+    def update_radar_guard_config(cfg: RadarGuardConfig) -> dict[str, object]:
+        return dashboard_state.update_radar_guard_config(cfg)
+
+    @app.post("/api/radar-guard/mode")
+    def set_guard_only_mode(req: GuardModeRequest) -> dict[str, object]:
+        return dashboard_state.set_guard_only_mode(req.guard_only_mode)
+
+    @app.post("/api/radar-guard/price-alerts")
+    def add_radar_price_alert(rule: PriceAlertRule) -> dict[str, object]:
+        return dashboard_state.add_radar_price_alert(rule)
+
+    @app.delete("/api/radar-guard/price-alerts/{rule_id}")
+    def delete_radar_price_alert(rule_id: str) -> dict[str, object]:
+        try:
+            return dashboard_state.delete_radar_price_alert(rule_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/radar-guard/position-override")
+    def set_bodyguard_position_override(req: PositionOverrideRequest) -> dict[str, object]:
+        return dashboard_state.set_bodyguard_position_override(req.symbol, req.override)
+
+    @app.post("/api/radar-guard/close-position")
+    def close_manual_position(req: ClosePositionRequest) -> dict[str, object]:
+        return dashboard_state.close_manual_position(req.symbol, reason=req.reason)
+
+    @app.post("/api/radar-guard/events/clear")
+    def clear_radar_events() -> dict[str, object]:
+        return dashboard_state.clear_radar_events()
+
     @app.post("/api/strategies/{strategy_id}/toggle", response_model=StrategyItem)
     def toggle_strategy(strategy_id: str) -> StrategyItem:
-        updated = dashboard_state.toggle_strategy(strategy_id)
+        try:
+            updated = dashboard_state.toggle_strategy(strategy_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         if updated is None:
             raise HTTPException(status_code=404, detail=f"Strategy '{strategy_id}' not found")
         return updated

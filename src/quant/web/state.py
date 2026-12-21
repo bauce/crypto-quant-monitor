@@ -14,7 +14,7 @@ import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 from urllib.parse import unquote, urlsplit, urlunsplit
@@ -68,6 +68,14 @@ from quant.web.live_engine import (
     RuntimeStrategy,
     WhaleSignal,
     _ema_series,
+)
+from quant.web.radar_guard import (
+    PositionRuleOverride,
+    PriceAlertRule,
+    RadarEvent,
+    RadarGuardConfig,
+    RadarGuardEngine,
+    normalize_symbol,
 )
 from quant.web.reconciler import PositionReconciler, ReconcileReport
 from quant.web.risk_notify import AccountRiskGuard, RiskConfig, RiskStatus, WebhookNotifier
@@ -326,6 +334,7 @@ class ConnectionStatus(BaseModel):
     saved_locally: bool = False
     runtime_restored: bool = False
     testnet_auto_order: bool = True
+    guard_only_mode: bool = False
     masked_api_key: str = ""
     proxy: str | None = None
     market_source: str = "离线模拟数据"
@@ -790,6 +799,7 @@ class DashboardSnapshot(BaseModel):
     logs: list[ExecutionLog]
     portfolio_exposure: dict[str, object] = Field(default_factory=dict)
     drift_status: dict[str, object] = Field(default_factory=dict)
+    radar_guard: dict[str, object] = Field(default_factory=dict)
 
 
 def _mask_key(key: str) -> str:
@@ -1023,6 +1033,7 @@ class DashboardState:
         }
         self._risk_guard = AccountRiskGuard()
         self._notifier = WebhookNotifier(proxy=self._proxy)
+        self._radar_guard = RadarGuardEngine()
         self._user_ws: BinanceUserDataStream | None = None
         self._cached_live_balances: list[BalanceItem] = []
         self._cached_live_total_eq: float = 0.0
@@ -1078,6 +1089,7 @@ class DashboardState:
             self._load_saved_credentials()
             self._load_runtime_state()
             self._load_strategy_params()
+            self._load_radar_guard_config()
 
     def _save_runtime_state(self, force: bool = False) -> None:
         """Persist enabled strategies, allocations, positions, and logs to the database.
@@ -1426,6 +1438,10 @@ class DashboardState:
             return self._connection_status()
 
     def toggle_strategy(self, strategy_id: str) -> StrategyItem | None:
+        if self._radar_guard.get_config().guard_only_mode:
+            target = next((s for s in self._engine.strategies if s.id == strategy_id), None)
+            if target is not None and target.status != "running":
+                raise ValueError("辅助盯盘模式已开启，禁止启动自动策略；请先关闭辅助盯盘模式")
         updated = self._engine.toggle_strategy(
             strategy_id, self._prices, exchange=self._exchange, is_sandbox=self._sandbox
         )
@@ -1737,7 +1753,264 @@ class DashboardState:
             self._invalidate_snapshot_cache()
         return _to_strategy_item(updated) if updated else None
 
+    # --- Radar & Manual Position Bodyguard (Guard-Only Mode) ---
+
+    def _load_radar_guard_config(self) -> None:
+        try:
+            saved = self._db.get_setting("radar_guard_config")
+            if isinstance(saved, dict):
+                cfg = self._radar_guard.update_config(saved)
+                self._engine.guard_only_mode = bool(cfg.guard_only_mode)
+            else:
+                self._engine.guard_only_mode = False
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to load saved radar_guard_config: %s", exc)
+
+    def _save_radar_guard_config(self) -> None:
+        try:
+            self._db.set_setting(
+                "radar_guard_config", self._radar_guard.get_config().model_dump()
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to save radar_guard_config: %s", exc)
+
+    def get_radar_guard_snapshot(self) -> dict[str, object]:
+        webhook_ok = bool(self._risk_guard.config.webhook_url.strip())
+        return self._radar_guard.snapshot_dict(webhook_configured=webhook_ok)
+
+    def update_radar_guard_config(
+        self, raw: RadarGuardConfig | dict[str, object]
+    ) -> dict[str, object]:
+        prev = self._radar_guard.get_config()
+        cfg = self._radar_guard.update_config(raw)
+        entered_guard_only = (not prev.guard_only_mode) and cfg.guard_only_mode
+        exited_guard_only = prev.guard_only_mode and (not cfg.guard_only_mode)
+        self._engine.guard_only_mode = bool(cfg.guard_only_mode)
+        if entered_guard_only:
+            paused_n = self._engine.pause_all_without_close()
+            self._connect_notice = (
+                f"🛡️ 已开启辅助盯盘模式：已暂停 {paused_n} 个自动策略（不平仓），"
+                "已停用自动对账与策略发单"
+            )
+            self._radar_guard.record_external_event(
+                symbol="",
+                category="guard_mode",
+                severity="info",
+                title="🛡️ 已开启辅助盯盘模式",
+                detail=(
+                    f"已暂停 {paused_n} 个运行中策略（保留现有交易所持仓），"
+                    "后续策略不会自动开仓或对账修仓。"
+                ),
+            )
+            self._force_save_runtime_state()
+        elif exited_guard_only:
+            self._connect_notice = "已退出辅助盯盘模式，策略自动运行与对账已恢复待命"
+            self._radar_guard.record_external_event(
+                symbol="",
+                category="guard_mode",
+                severity="info",
+                title="已关闭辅助盯盘模式",
+                detail="策略启停与常规仓位对账已恢复。",
+            )
+            self._force_save_runtime_state()
+        self._save_radar_guard_config()
+        self._invalidate_snapshot_cache()
+        return self.get_radar_guard_snapshot()
+
+    def set_guard_only_mode(self, enabled: bool) -> dict[str, object]:
+        cfg = self._radar_guard.get_config()
+        cfg.guard_only_mode = bool(enabled)
+        return self.update_radar_guard_config(cfg)
+
+    def add_radar_price_alert(self, rule: PriceAlertRule) -> dict[str, object]:
+        self._radar_guard.add_price_alert(rule)
+        self._save_radar_guard_config()
+        self._invalidate_snapshot_cache()
+        return self.get_radar_guard_snapshot()
+
+    def delete_radar_price_alert(self, rule_id: str) -> dict[str, object]:
+        deleted = self._radar_guard.delete_price_alert(rule_id)
+        if not deleted:
+            raise KeyError(f"Price alert '{rule_id}' not found")
+        self._save_radar_guard_config()
+        self._invalidate_snapshot_cache()
+        return self.get_radar_guard_snapshot()
+
+    def set_bodyguard_position_override(
+        self, symbol: str, override: PositionRuleOverride | None
+    ) -> dict[str, object]:
+        self._radar_guard.set_position_override(symbol, override)
+        self._save_radar_guard_config()
+        self._invalidate_snapshot_cache()
+        return self.get_radar_guard_snapshot()
+
+    def clear_radar_events(self) -> dict[str, object]:
+        self._radar_guard.clear_events()
+        self._invalidate_snapshot_cache()
+        return self.get_radar_guard_snapshot()
+
+    def _notify_radar_event(self, ev: RadarEvent) -> None:
+        cfg = self._risk_guard.config
+        if not (cfg.notify_alerts and cfg.webhook_url.strip()):
+            return
+        level: Literal["INFO", "ALERT"] = "ALERT" if ev.severity in ("warn", "alert") else "INFO"
+        self._notifier.notify_async(
+            cfg,
+            event_key=f"radar:{ev.category}:{ev.symbol}:{ev.id}",
+            title=ev.title,
+            message=ev.detail,
+            level=level,
+            min_interval_sec=2.0,
+        )
+        ev.notified = True
+
+    def close_manual_position(
+        self, symbol: str, reason: str = "手动一键平仓"
+    ) -> dict[str, object]:
+        """Strictly reduceOnly market close for a single exchange futures position."""
+        norm_sym = normalize_symbol(symbol)
+        if not norm_sym or norm_sym == "/USDT":
+            return {"ok": False, "detail": f"无效合约标的: {symbol}"}
+        exchange = self._exchange
+        if self._mode != "live" or exchange is None or self._market_type != "future":
+            return {"ok": False, "detail": "仅在连接 U本位永续实盘/模拟盘账户后可执行平仓"}
+        if not hasattr(exchange, "fetch_positions"):
+            return {"ok": False, "detail": "当前交易所接口不支持 fetch_positions"}
+
+        with self._exchange_io_lock:
+            try:
+                raw_positions = exchange.fetch_positions() or []
+            except Exception as exc:  # noqa: BLE001
+                return {"ok": False, "detail": f"读取持仓失败: {exc}"}
+
+            matched: dict[str, object] | None = None
+            for p in raw_positions:
+                p_sym = normalize_symbol(str(p.get("symbol") or ""))
+                contracts = float(p.get("contracts") or 0.0)
+                if p_sym == norm_sym and abs(contracts) > 1e-8:
+                    matched = p
+                    break
+
+            if matched is None:
+                return {"ok": False, "detail": f"未找到 {norm_sym} 活跃持仓"}
+
+            contracts = float(matched.get("contracts") or 0.0)
+            side_raw = str(matched.get("side") or "").lower()
+            is_short = side_raw == "short" or contracts < 0
+            close_side = "buy" if is_short else "sell"
+            raw_sym = str(matched.get("symbol") or f"{norm_sym}:USDT")
+            close_qty = LiveStrategyEngine._format_order_qty(
+                exchange, raw_sym, abs(contracts)
+            )
+            if close_qty <= 1e-8:
+                return {
+                    "ok": False,
+                    "detail": f"{norm_sym} 数量 {abs(contracts):.6f} 不符合交易所精度/最小下单量",
+                }
+            try:
+                order = exchange.create_order(
+                    raw_sym,
+                    "market",
+                    close_side,
+                    close_qty,
+                    None,
+                    {"reduceOnly": True},
+                )
+            except Exception as exc:  # noqa: BLE001
+                ev_err = self._radar_guard.record_external_event(
+                    symbol=norm_sym,
+                    category="bodyguard_close_error",
+                    severity="alert",
+                    title=f"❌ {norm_sym} reduceOnly 平仓失败",
+                    detail=f"{reason} · {exc}",
+                )
+                self._notify_radar_event(ev_err)
+                self._invalidate_snapshot_cache()
+                return {"ok": False, "detail": f"平仓失败: {exc}"}
+
+        self._account_dirty = True
+        self._trades_dirty = True
+        self._open_orders_dirty = True
+        order_id = str(order.get("id") or "") if isinstance(order, dict) else ""
+        ev_ok = self._radar_guard.record_external_event(
+            symbol=norm_sym,
+            category="bodyguard_closed",
+            severity="info",
+            title=f"✅ 已 reduceOnly 平仓 {norm_sym}",
+            detail=(
+                f"{reason} · 方向 {'买入平空' if is_short else '卖出平多'} "
+                f"{close_qty:g} 币" + (f" · 单号 {order_id}" if order_id else "")
+            ),
+        )
+        self._notify_radar_event(ev_ok)
+        self._invalidate_snapshot_cache()
+        return {
+            "ok": True,
+            "symbol": norm_sym,
+            "side": close_side,
+            "qty": close_qty,
+            "order_id": order_id,
+            "detail": f"已发送 reduceOnly 市价平仓 {norm_sym} {close_qty:g}",
+        }
+
+    def _evaluate_radar_and_bodyguard(
+        self,
+        positions: list[PositionItem] | None = None,
+        daily_pnl_usd: float = 0.0,
+    ) -> None:
+        now_mono = time.monotonic()
+        cfg = self._radar_guard.get_config()
+        micro_bars: dict[str, list[object]] = {}
+        if self._micro_feed is not None:
+            for sym in cfg.watch_symbols:
+                try:
+                    bars = self._micro_feed.get_closed_bars(sym, limit=16)
+                    if bars:
+                        micro_bars[sym] = bars
+                except Exception:  # noqa: BLE001
+                    continue
+
+        now_utc = datetime.now(UTC)
+        mins_in_cycle = (now_utc.hour % 8) * 60 + now_utc.minute + now_utc.second / 60.0
+        mins_to_funding = max(0.0, 480.0 - mins_in_cycle)
+
+        with self._lock:
+            prices_copy = dict(self._prices)
+            funding_copy = dict(self._funding_rates_pct)
+
+        radar_events, cfg_changed = self._radar_guard.evaluate_radar(
+            now_mono=now_mono,
+            prices=prices_copy,
+            funding_rates_pct=funding_copy,
+            micro_bars_by_sym=micro_bars,
+            mins_to_funding=mins_to_funding,
+        )
+        if cfg_changed:
+            self._save_radar_guard_config()
+
+        pos_events: list[RadarEvent] = []
+        close_reqs: list[dict[str, object]] = []
+        if positions is not None:
+            _, pos_events, close_reqs = self._radar_guard.evaluate_positions(
+                now_mono=now_mono,
+                positions=positions,
+                daily_pnl_usd=daily_pnl_usd,
+                today_ymd=today_ymd(),
+            )
+
+        for ev in radar_events + pos_events:
+            self._notify_radar_event(ev)
+
+        if close_reqs and self._mode == "live" and self._exchange is not None:
+            for req in close_reqs:
+                self.close_manual_position(
+                    str(req["symbol"]),
+                    reason=str(req.get("reason") or "保镖自动风控平仓"),
+                )
+
     def set_all_aggressive(self, running: bool) -> list[StrategyItem]:
+        if running and self._radar_guard.get_config().guard_only_mode:
+            raise ValueError("辅助盯盘模式已开启，禁止启动自动策略；请先关闭辅助盯盘模式")
         self._engine.set_all_aggressive(
             running, self._prices, exchange=self._exchange, is_sandbox=self._sandbox
         )
@@ -1746,6 +2019,8 @@ class DashboardState:
         return [_to_strategy_item(s) for s in self._engine.strategies]
 
     def set_all_strategies(self, running: bool) -> list[StrategyItem]:
+        if running and self._radar_guard.get_config().guard_only_mode:
+            raise ValueError("辅助盯盘模式已开启，禁止启动自动策略；请先关闭辅助盯盘模式")
         self._engine.set_all_strategies(
             running, self._prices, exchange=self._exchange, is_sandbox=self._sandbox
         )
@@ -2765,6 +3040,7 @@ class DashboardState:
             saved_locally=self._saved_locally,
             runtime_restored=self._runtime_restored,
             testnet_auto_order=self._engine.testnet_order_enabled,
+            guard_only_mode=self._radar_guard.get_config().guard_only_mode,
             masked_api_key=_mask_key(self._api_key) if self._api_key else "",
             proxy=self._proxy,
             market_source=self._market_source,
@@ -5824,6 +6100,16 @@ class DashboardState:
         self, positions: list[PositionItem], repair: bool = False
     ) -> ReconcileReport:
         """Reconcile strategy expected positions vs exchange positions; repair when enabled."""
+        if self._radar_guard.get_config().guard_only_mode:
+            rep = ReconcileReport(
+                status="OK",
+                mismatches=0,
+                summary="辅助盯盘模式：已停用策略自动对账与修仓（手动仓位由保镖接管）",
+                checked_at=_now_iso(),
+            )
+            self._last_reconcile_report = rep
+            self._last_reconcile_ts = time.monotonic()
+            return rep
         # Protective STOP/TAKE_PROFIT conditional orders sit on the exchange alongside
         # open hedged legs; never treat them as in-flight fills that mask drift.
         open_syms = {
@@ -6039,6 +6325,17 @@ class DashboardState:
 
     def reconcile_now(self, repair: bool = False) -> ReconcileReport:
         """Run immediate position reconciliation against connected futures account."""
+        if self._radar_guard.get_config().guard_only_mode:
+            rep = ReconcileReport(
+                status="OK",
+                mismatches=0,
+                summary="辅助盯盘模式：已停用策略自动对账与修仓（手动仓位由保镖接管）",
+                checked_at=_now_iso(),
+            )
+            self._last_reconcile_report = rep
+            self._last_reconcile_ts = time.monotonic()
+            self._invalidate_snapshot_cache()
+            return rep
         if self._mode != "live" or self._market_type != "future" or self._exchange is None:
             rep = ReconcileReport(
                 status="IDLE",
@@ -6169,6 +6466,7 @@ class DashboardState:
             logs=self._merged_logs(),
             portfolio_exposure=self.get_portfolio_exposure(account_equity=total_eq),
             drift_status=self._get_cached_drift_status(),
+            radar_guard=self.get_radar_guard_snapshot(),
         )
 
     def _build_cached_live_snapshot(self) -> DashboardSnapshot:
@@ -6311,6 +6609,16 @@ class DashboardState:
                     self._save_runtime_state()
                 if self._market_type == "future":
                     self._evaluate_liquidation_proximity(positions)
+                risk_st_cur = self._risk_guard.status()
+                daily_base_cur = (
+                    risk_st_cur.daily_start_equity
+                    if risk_st_cur.daily_start_equity > 0.0
+                    else total_eq
+                )
+                self._evaluate_radar_and_bodyguard(
+                    positions=positions if self._market_type == "future" else [],
+                    daily_pnl_usd=(total_eq - daily_base_cur),
+                )
                 self._maybe_alert_drift(now)
                 if self._tick_error is not None:
                     self._last_error = self._tick_error
@@ -6384,6 +6692,7 @@ class DashboardState:
             new_eq = round(max(100.0, self._demo_base_equity + self._engine.total_strategy_pnl), 2)
             self._equity_history.append(EquityPoint(timestamp=_now_iso(), equity=new_eq))
             self._evaluate_risk_and_record(new_eq, self._engine.total_strategy_fees)
+            self._evaluate_radar_and_bodyguard(positions=None, daily_pnl_usd=0.0)
 
         eq_values = [pt.equity for pt in self._equity_history]
         total_eq = eq_values[-1]
@@ -6486,6 +6795,7 @@ class DashboardState:
             logs=self._merged_logs(),
             portfolio_exposure=self.get_portfolio_exposure(account_equity=total_eq),
             drift_status=self._get_cached_drift_status(),
+            radar_guard=self.get_radar_guard_snapshot(),
         )
 
     @staticmethod
