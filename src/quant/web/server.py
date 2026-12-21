@@ -536,6 +536,14 @@ def create_app(state: DashboardState | None = None) -> FastAPI:
     def clear_radar_events() -> dict[str, object]:
         return dashboard_state.clear_radar_events()
 
+    @app.post("/api/radar-guard/reset-peak")
+    def reset_radar_account_peak() -> dict[str, object]:
+        return dashboard_state.reset_radar_account_peak()
+
+    @app.post("/api/radar-guard/test-alert")
+    def send_test_radar_alert() -> dict[str, object]:
+        return dashboard_state.send_test_radar_alert()
+
     @app.post("/api/strategies/{strategy_id}/toggle", response_model=StrategyItem)
     def toggle_strategy(strategy_id: str) -> StrategyItem:
         try:

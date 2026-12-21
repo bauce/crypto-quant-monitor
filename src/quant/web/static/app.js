@@ -428,11 +428,11 @@ function renderSnapshot(data) {
   const exchangeUpper = String(conn.exchange_id || "").toUpperCase();
   const badge = document.getElementById("mode-badge");
   if (conn.mode === "live" && conn.connected) {
-    const typeLbl = conn.market_type === "future" ? `永续合约(${conn.leverage}x)` : "现货";
+    const typeLbl = conn.market_type === "future" ? "永续合约" : "现货";
     badge.textContent = `${exchangeUpper} ${typeLbl}${conn.sandbox ? "模拟盘" : "实盘"}已连接`;
     badge.className = "badge badge-live";
   } else {
-    badge.textContent = "演示模式 (实时大盘影子跟单)";
+    badge.textContent = "演示模式 (实时盯盘)";
     badge.className = "badge badge-demo";
   }
   let statusPrefix = "更新于";
@@ -475,33 +475,37 @@ function renderSnapshot(data) {
   totalRetEl.textContent = `历史累计 ${fmtSigned(totalRetPct, "%")} · MaxDD -${(Number.isFinite(maxDdPct) ? maxDdPct : 0).toFixed(2)}%`;
   totalRetEl.className = `kpi-sub mono ${totalRetPct >= 0 ? "up" : "down"}`;
 
-  const stratPnl = Number(pnl.strategy_pnl || 0);
+  const posUpnl = Number(pnl.positions_unrealized_pnl || 0);
+  const guardedCnt = Array.isArray(data.positions) ? data.positions.length : 0;
   const stratPnlEl = document.getElementById("kpi-strategy-pnl");
-  stratPnlEl.textContent = fmtSignedUsd(stratPnl);
-  stratPnlEl.className = `kpi-value mono ${stratPnl >= 0 ? "up" : "down"}`;
+  if (stratPnlEl) {
+    stratPnlEl.textContent = fmtSignedUsd(posUpnl);
+    stratPnlEl.className = `kpi-value mono ${posUpnl >= 0 ? "up" : "down"}`;
+  }
 
   const stratSubEl = document.getElementById("kpi-strategy-sub");
   if (stratSubEl) {
-    const activeCnt = Number(pnl.active_strategies_count || 0);
-    const upnl = Number(pnl.strategy_unrealized_pnl || 0);
-    const allPnl = Number(pnl.strategy_pnl_all ?? stratPnl);
-    if (Math.abs(allPnl - stratPnl) >= 0.01) {
-      stratSubEl.textContent = `运行中 ${activeCnt} 个（浮盈 ${fmtSignedUsd(upnl)}）· 含已停 ${fmtSignedUsd(allPnl)}`;
-    } else {
-      stratSubEl.textContent = `运行中 ${activeCnt} 个 · 账本净盈亏（浮盈 ${fmtSignedUsd(upnl)}）`;
-    }
+    stratSubEl.textContent = `活跃持仓 ${guardedCnt} 个 · 实时未实现盈亏`;
   }
 
+  const accGuard = (data.radar_guard && data.radar_guard.account_guard) || {};
+  const ddUsd = Number(accGuard.drawdown_usd || 0);
+  const ddPct = Number(accGuard.drawdown_pct || 0);
+  const peakEqVal = Number(accGuard.peak_equity || 0);
   const dailyPnl = Number(pnl.daily_pnl || 0);
   const dailyPnlEl = document.getElementById("kpi-daily-pnl");
-  dailyPnlEl.textContent = fmtSignedUsd(dailyPnl);
-  dailyPnlEl.className = `kpi-value mono ${dailyPnl >= 0 ? "up" : "down"}`;
+  if (dailyPnlEl) {
+    dailyPnlEl.textContent = ddUsd > 0.005 ? `-$${fmtUsd(ddUsd)} (-${ddPct.toFixed(2)}%)` : "$0.00 (0.00%)";
+    dailyPnlEl.className = `kpi-value mono ${ddUsd > 0.005 ? "down" : "up"}`;
+  }
 
-  const posUpnl = Number(pnl.positions_unrealized_pnl || 0);
   const dailyPnlPct = Number(pnl.daily_pnl_pct || 0);
   const dailyPctEl = document.getElementById("kpi-daily-pct");
-  dailyPctEl.textContent = `今日 ${fmtSigned(dailyPnlPct, "%")} · 持仓浮盈 ${fmtSignedUsd(posUpnl)}`;
-  dailyPctEl.className = `kpi-sub mono ${dailyPnlPct >= 0 ? "up" : "down"}`;
+  if (dailyPctEl) {
+    const peakPart = peakEqVal > 0 ? `峰值 $${fmtUsd(peakEqVal)} · ` : "";
+    dailyPctEl.textContent = `${peakPart}今日 ${fmtSignedUsd(dailyPnl)} (${fmtSigned(dailyPnlPct, "%")})`;
+    dailyPctEl.className = `kpi-sub mono ${dailyPnl >= 0 ? "up" : "down"}`;
+  }
 
   const leaderEl = document.getElementById("kpi-leader");
   leaderEl.textContent = pnl.market_leader || "--";
@@ -521,10 +525,6 @@ function renderSnapshot(data) {
   } else if (nowMs - lastEquityHistoryTs > 10000) {
     lastEquityHistoryTs = nowMs;
     fetchEquityHistory(equityRange);
-  }
-  if (nowMs - lastAnalyticsTs > 8000) {
-    lastAnalyticsTs = nowMs;
-    fetchStrategyAttribution();
   }
 
   // Balances
@@ -586,7 +586,7 @@ function renderSnapshot(data) {
   if (conn.mode === "live" && conn.market_type === "future") {
     posPanel.classList.remove("hidden");
     document.getElementById("positions-meta").textContent =
-      `${exchangeUpper} U本位永续 · 默认 ${conn.leverage}x 杠杆 · 持仓 ${positions.length} 个`;
+      `${exchangeUpper} U本位永续 · 持仓 ${positions.length} 个`;
     const recBadge = document.getElementById("reconcile-badge");
     const recBtn = document.getElementById("btn-reconcile");
     if (recBadge) {
@@ -741,8 +741,10 @@ function renderSnapshot(data) {
       : "";
   const hiddenPart = hiddenCount > 0 ? ` · 已隐藏 ${hiddenCount} 个策略` : "";
   const allocSumEl = document.getElementById("alloc-total-summary");
-  allocSumEl.textContent = `${poolLabel}: $${fmtUsd(availCap)} · 运行配额 ${runningPct.toFixed(0)}% ($${fmtUsd(runningUsd)})${pausedPart} · 未分配 ${remainPct.toFixed(0)}% ($${fmtUsd(remainUsd)})${hiddenPart}`;
-  allocSumEl.style.color = remainPct <= 0.1 ? "#f59e0b" : "";
+  if (allocSumEl) {
+    allocSumEl.textContent = `${poolLabel}: $${fmtUsd(availCap)} · 运行配额 ${runningPct.toFixed(0)}% ($${fmtUsd(runningUsd)})${pausedPart} · 未分配 ${remainPct.toFixed(0)}% ($${fmtUsd(remainUsd)})${hiddenPart}`;
+    allocSumEl.style.color = remainPct <= 0.1 ? "#f59e0b" : "";
+  }
 
   latestStrategies = strategies;
   latestStrategyMaxPct = {};
@@ -759,9 +761,10 @@ function renderSnapshot(data) {
     renderStrategyCards();
   }
 
-  // Execution logs
+  // Execution logs (null-guarded after UI streamlining)
   latestLogs = Array.isArray(data.logs) ? data.logs : [];
   const logsBody = document.getElementById("logs-body");
+  if (!logsBody) return;
   if (latestLogs.length === 0) {
     logsBody.innerHTML = `<tr><td colspan="7" style="text-align:center;color:#94a3b8;padding:24px 0;">当前暂无成交记录，启动策略并在满足共振条件后将自动出手...</td></tr>`;
   } else {
@@ -1816,6 +1819,7 @@ const _OP_BUTTON_IDS = [
   "btn-save-risk", "btn-reset-risk", "btn-sync-risk-baseline", "btn-test-webhook", "btn-restart-server",
   "btn-save-db", "btn-save-params", "btn-reset-params", "btn-reset-debug-key",
   "btn-save-radar-guard", "btn-add-price-alert", "btn-clear-radar-events", "quick-guard-only-toggle",
+  "btn-reset-rg-peak", "btn-quick-reset-peak", "btn-test-radar-alert",
 ];
 
 function _showSettingsPanel() {
@@ -1959,31 +1963,39 @@ document.getElementById("btn-refresh").addEventListener("click", () => {
   fetchSnapshot();
 });
 
-document.getElementById("btn-start-all").addEventListener("click", async () => {
-  const res = await fetch("/api/strategies/all/start", { method: "POST" });
-  if (!res.ok) _showBannerError(`一键全开失败: ${await _readErrorDetail(res)}`);
-  await fetchSnapshot();
-});
-
-document.getElementById("btn-start-agg").addEventListener("click", async () => {
-  const res = await fetch("/api/strategies/aggressive/start", { method: "POST" });
-  if (!res.ok) _showBannerError(`全开激进失败: ${await _readErrorDetail(res)}`);
-  await fetchSnapshot();
-});
-
-document.getElementById("btn-stop-all").addEventListener("click", async () => {
-  const btn = document.getElementById("btn-stop-all");
-  btn.disabled = true;
-  btn.textContent = "平仓中...";
-  try {
-    const res = await fetch("/api/positions/flatten", { method: "POST" });
-    if (!res.ok) _showBannerError(`一键全平失败: ${await _readErrorDetail(res)}`);
+const btnStartAllEl = document.getElementById("btn-start-all");
+if (btnStartAllEl) {
+  btnStartAllEl.addEventListener("click", async () => {
+    const res = await fetch("/api/strategies/all/start", { method: "POST" });
+    if (!res.ok) _showBannerError(`一键全开失败: ${await _readErrorDetail(res)}`);
     await fetchSnapshot();
-  } finally {
-    btn.disabled = _isLocked();
-    btn.textContent = "一键全平";
-  }
-});
+  });
+}
+
+const btnStartAggEl = document.getElementById("btn-start-agg");
+if (btnStartAggEl) {
+  btnStartAggEl.addEventListener("click", async () => {
+    const res = await fetch("/api/strategies/aggressive/start", { method: "POST" });
+    if (!res.ok) _showBannerError(`全开激进失败: ${await _readErrorDetail(res)}`);
+    await fetchSnapshot();
+  });
+}
+
+const btnStopAllEl = document.getElementById("btn-stop-all");
+if (btnStopAllEl) {
+  btnStopAllEl.addEventListener("click", async () => {
+    btnStopAllEl.disabled = true;
+    btnStopAllEl.textContent = "平仓中...";
+    try {
+      const res = await fetch("/api/positions/flatten", { method: "POST" });
+      if (!res.ok) _showBannerError(`一键全平失败: ${await _readErrorDetail(res)}`);
+      await fetchSnapshot();
+    } finally {
+      btnStopAllEl.disabled = _isLocked();
+      btnStopAllEl.textContent = "一键全平";
+    }
+  });
+}
 
 const flatRestBtnEl = document.getElementById("btn-flat-rest");
 if (flatRestBtnEl) {
@@ -2035,11 +2047,14 @@ if (strategyManageListEl) {
   });
 }
 
-document.getElementById("btn-testnet-order").addEventListener("click", async () => {
-  const res = await fetch("/api/execution/testnet-order/toggle", { method: "POST" });
-  if (!res.ok) _showBannerError(`切换失败: ${await _readErrorDetail(res)}`);
-  await fetchSnapshot();
-});
+const btnTestnetOrderEl = document.getElementById("btn-testnet-order");
+if (btnTestnetOrderEl) {
+  btnTestnetOrderEl.addEventListener("click", async () => {
+    const res = await fetch("/api/execution/testnet-order/toggle", { method: "POST" });
+    if (!res.ok) _showBannerError(`切换失败: ${await _readErrorDetail(res)}`);
+    await fetchSnapshot();
+  });
+}
 
 const recBtnEl = document.getElementById("btn-reconcile");
 if (recBtnEl) {
@@ -2066,34 +2081,19 @@ document.getElementById("api-form").addEventListener("submit", async (e) => {
   btn.disabled = true;
   btn.textContent = "连接中...";
   try {
+    const levEl = document.getElementById("leverage");
     const payload = {
       exchange_id: document.getElementById("exchange-id").value,
       market_type: document.getElementById("market-type").value || "future",
-      leverage: Number(document.getElementById("leverage").value) || 3,
+      leverage: levEl ? (Number(levEl.value) || 3) : (Number(lastConn && lastConn.leverage) || 3),
       api_key: document.getElementById("api-key").value,
       api_secret: document.getElementById("api-secret").value,
       passphrase: document.getElementById("passphrase").value,
       proxy: document.getElementById("proxy").value || null,
       sandbox: document.getElementById("sandbox").checked,
       remember: document.getElementById("remember").checked,
+      flatten_on_leverage_change: false,
     };
-    // A+C: leverage change while old positions exist → confirm auto-flatten first.
-    payload.flatten_on_leverage_change = false;
-    const openCount = lastPositionCount;
-    if (
-      lastConn &&
-      lastConn.connected &&
-      payload.market_type === "future" &&
-      lastConn.leverage !== payload.leverage &&
-      openCount > 0
-    ) {
-      payload.flatten_on_leverage_change = confirm(
-        `杠杆 ${lastConn.leverage}x → ${payload.leverage}x\n\n` +
-          `检测到 ${openCount} 个存量仓位。重连会重置策略台账，旧仓位将脱离策略管理。\n\n` +
-          `「确定」= 先自动市价平掉全部旧仓位（含遗留持仓与挂单），再以新杠杆连接\n` +
-          `「取消」= 保留旧仓位继续连接（需自行手动平仓）`,
-      );
-    }
     const res = await fetch("/api/connect", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -3253,6 +3253,17 @@ function renderRadarGuard(rg, conn) {
     tgBadge.textContent = webhookOk ? "Telegram 已配置" : "Telegram 待配置";
     tgBadge.className = webhookOk ? "tag up" : "tag";
   }
+  const muteBadge = document.getElementById("rg-mute-badge");
+  if (muteBadge) {
+    const ms = latestRadarGuard.mute_status || {};
+    if (ms.muted) {
+      const rsn = String(ms.reason || "免打扰");
+      muteBadge.textContent = rsn.includes("夜间") ? `🌙 ${rsn}` : `🔕 ${rsn}`;
+      muteBadge.className = "tag tag-warn";
+    } else {
+      muteBadge.className = "tag hidden";
+    }
+  }
   const quickToggle = document.getElementById("quick-guard-only-toggle");
   if (quickToggle) {
     quickToggle.checked = guardOnly;
@@ -3274,7 +3285,44 @@ function renderRadarGuard(rg, conn) {
 
   const posSummaryEl = document.getElementById("rg-pos-summary");
   if (posSummaryEl) {
-    posSummaryEl.textContent = `全局止损 -$${Number(cfg.hard_stop_loss_usd || 0)} / -${Number(cfg.hard_stop_loss_pct || 0)}% · 止盈 +${Number(cfg.take_profit_pct || 0)}% · 移动 +${Number(cfg.trailing_activate_pct || 0)}% 回撤 ${Number(cfg.trailing_callback_pct || 0)}%`;
+    const parts = [];
+    if (cfg.enable_loss_usd_alert !== false) parts.push(`浮亏≤-$${Number(cfg.hard_stop_loss_usd || 0)}`);
+    if (cfg.enable_loss_pct_alert !== false) parts.push(`浮亏≤-${Number(cfg.hard_stop_loss_pct || 0)}%`);
+    if (cfg.enable_trailing_usd_alert !== false) parts.push(`回吐≥$${Number(cfg.trailing_drawdown_usd || 0)}`);
+    if (cfg.enable_trailing_pct_alert !== false) parts.push(`回撤≥${Number(cfg.trailing_callback_pct || 0)}%`);
+    if (cfg.enable_account_dd_pct_alert !== false) parts.push(`账户回撤≥${Number(cfg.account_max_dd_pct || 0)}%`);
+    if (cfg.enable_total_upnl_loss_alert !== false) parts.push(`总浮亏≤-$${Number(cfg.total_upnl_loss_usd || 0)}`);
+    posSummaryEl.textContent = parts.length > 0 ? `生效规则：${parts.join(" · ")}` : "未启用任何通知规则";
+  }
+
+  const accGuard = (latestRadarGuard && latestRadarGuard.account_guard) || {};
+  const peakEq = Number(accGuard.peak_equity || 0);
+  const ddUsd = Number(accGuard.drawdown_usd || 0);
+  const ddPct = Number(accGuard.drawdown_pct || 0);
+  const totalUpnl = Number(accGuard.total_upnl_usd || 0);
+  const dailyPnlAcc = Number(accGuard.daily_pnl_usd || 0);
+  const accPeakEl = document.getElementById("rg-acc-peak");
+  if (accPeakEl) accPeakEl.textContent = peakEq > 0 ? `$${fmtUsd(peakEq)}` : "--";
+  const accDdEl = document.getElementById("rg-acc-dd");
+  if (accDdEl) {
+    accDdEl.textContent = ddUsd > 0.005 ? `-$${fmtUsd(ddUsd)} (-${ddPct.toFixed(2)}%)` : "$0.00 (0.00%)";
+    accDdEl.className = `mono ${ddUsd > 0.005 ? "down" : "up"}`;
+  }
+  const accUpnlEl = document.getElementById("rg-acc-upnl");
+  if (accUpnlEl) {
+    accUpnlEl.textContent = `${totalUpnl >= 0 ? "+" : "-"}$${fmtUsd(Math.abs(totalUpnl))}`;
+    accUpnlEl.className = `mono ${totalUpnl >= 0 ? "up" : "down"}`;
+  }
+  const accDailyEl = document.getElementById("rg-acc-daily");
+  if (accDailyEl) {
+    accDailyEl.textContent = `${dailyPnlAcc >= 0 ? "+" : "-"}$${fmtUsd(Math.abs(dailyPnlAcc))}`;
+    accDailyEl.className = `mono ${dailyPnlAcc >= 0 ? "up" : "down"}`;
+  }
+  const settingsAccMeta = document.getElementById("rg-settings-acc-meta");
+  if (settingsAccMeta) {
+    settingsAccMeta.textContent = peakEq > 0
+      ? `当前峰值：$${fmtUsd(peakEq)} · 当前回撤：-$${fmtUsd(ddUsd)} (-${ddPct.toFixed(2)}%)`
+      : "当前峰值：待同步 · 当前回撤：--";
   }
 
   const posBody = document.getElementById("rg-positions-body");
@@ -3289,6 +3337,9 @@ function renderRadarGuard(rg, conn) {
           const upnl = Number(p.unrealized_pnl || 0);
           const pnlPct = Number(p.pnl_pct || 0);
           const peakPct = Number(p.peak_pnl_pct || 0);
+          const peakUsd = Number(p.peak_unrealized_pnl || 0);
+          const ddPosUsd = Number(p.drawdown_from_peak_usd || 0);
+          const ddPosPct = Number(p.drawdown_from_peak_pct || 0);
           const pnlCls = upnl >= 0 ? "up" : "down";
           const slTxt = p.trailing_stop_price
             ? `移 ${_fmtPxSmart(p.trailing_stop_price)}`
@@ -3303,14 +3354,14 @@ function renderRadarGuard(rg, conn) {
           const modeTag = p.auto_close_effective
             ? `<span class="tag tag-danger">自动平</span>`
             : `<span class="tag up">仅提醒</span>`;
-          const armedTag = p.trailing_armed ? ` <span class="tag tag-warn">追踪中</span>` : "";
+          const armedTag = (p.trailing_armed || p.trailing_usd_armed) ? ` <span class="tag tag-warn">追踪中</span>` : "";
           const dis = lockedNow ? " disabled" : "";
           return `
           <tr>
             <td class="card-primary" data-label="合约"><strong>${sym}</strong></td>
             <td data-label="方向/杠杆"><span class="${isLong ? "side-buy" : "side-sell"}">${isLong ? "多" : "空"}</span> <span class="tag">${escHtml(p.leverage)}x</span></td>
             <td class="num" data-label="开仓/标记价">${_fmtPxSmart(p.entry_price)}<br><span class="meta-text">${_fmtPxSmart(p.mark_price)}</span></td>
-            <td class="num ${pnlCls}" data-label="浮盈/峰值">${upnl >= 0 ? "+" : ""}$${fmtUsd(upnl)} (${pnlPct >= 0 ? "+" : ""}${pnlPct.toFixed(2)}%)<br><span class="meta-text">峰 ${peakPct >= 0 ? "+" : ""}${peakPct.toFixed(2)}%</span></td>
+            <td class="num ${pnlCls}" data-label="浮盈/峰值/回撤">${upnl >= 0 ? "+" : "-"}$${fmtUsd(Math.abs(upnl))} (${pnlPct >= 0 ? "+" : ""}${pnlPct.toFixed(2)}%)<br><span class="meta-text">峰 +$${fmtUsd(peakUsd)} (${peakPct >= 0 ? "+" : ""}${peakPct.toFixed(2)}%) · 回撤 $${fmtUsd(ddPosUsd)} (${ddPosPct.toFixed(2)}%)</span></td>
             <td class="num" data-label="止损/止盈线">${slTxt} · ${tpTxt}<br><span class="meta-text">${distStop} ${distTp}</span></td>
             <td data-label="模式">${modeTag}${armedTag}</td>
             <td data-label="操作"><div class="rg-pos-actions">
@@ -3366,8 +3417,43 @@ function _fillRadarSettingsForm(cfg) {
   const setChk = (id, val) => { const el = document.getElementById(id); if (el) el.checked = Boolean(val); };
   const setVal = (id, val) => { const el = document.getElementById(id); if (el && val !== undefined && val !== null) el.value = String(val); };
   setChk("rg-guard-only", c.guard_only_mode);
+  setChk("rg-bodyguard-enabled", c.bodyguard_enabled !== false);
+  setChk("rg-bodyguard-auto-close", c.bodyguard_auto_close);
+  setChk("rg-takeover-notify", Boolean(c.bodyguard_takeover_notify));
+  setChk("rg-mute-when-flat", Boolean(c.mute_when_flat));
+  setChk("rg-quiet-enabled", Boolean(c.quiet_hours_enabled));
+  setVal("rg-quiet-start", c.quiet_start_hm || "23:30");
+  setVal("rg-quiet-end", c.quiet_end_hm || "08:00");
+  setChk("rg-quiet-allow-pos", c.quiet_hours_allow_position_alerts !== false);
+  setVal("rg-bg-cooldown", c.bodyguard_alert_cooldown_sec ?? 300);
+
+  setChk("rg-en-acc-dd-pct", c.enable_account_dd_pct_alert !== false);
+  setVal("rg-acc-dd-pct", c.account_max_dd_pct ?? 5.0);
+  setChk("rg-en-acc-dd-usd", Boolean(c.enable_account_dd_usd_alert));
+  setVal("rg-acc-dd-usd", c.account_max_dd_usd ?? 100);
+  setChk("rg-en-total-upnl-loss", c.enable_total_upnl_loss_alert !== false);
+  setVal("rg-total-upnl-loss", c.total_upnl_loss_usd ?? 50);
+  setChk("rg-en-daily-loss", c.enable_daily_loss_alert !== false);
+  setVal("rg-daily-loss", c.daily_loss_limit_usd ?? 30);
+
+  setChk("rg-en-loss-usd", c.enable_loss_usd_alert !== false);
+  setVal("rg-sl-usd", c.hard_stop_loss_usd ?? 50);
+  setChk("rg-en-loss-pct", c.enable_loss_pct_alert !== false);
+  setVal("rg-sl-pct", c.hard_stop_loss_pct ?? 2.0);
+  setChk("rg-en-tr-usd", c.enable_trailing_usd_alert !== false);
+  setVal("rg-tr-act-usd", c.trailing_activate_usd ?? 50);
+  setVal("rg-tr-dd-usd", c.trailing_drawdown_usd ?? 20);
+  setChk("rg-en-tr-pct", c.enable_trailing_pct_alert !== false);
+  setVal("rg-tr-act", c.trailing_activate_pct ?? 1.2);
+  setVal("rg-tr-cb", c.trailing_callback_pct ?? 0.4);
+  setChk("rg-en-profit-usd", Boolean(c.enable_profit_usd_alert));
+  setVal("rg-tp-usd", c.take_profit_usd ?? 100);
+  setChk("rg-en-profit-pct", Boolean(c.enable_profit_pct_alert));
+  setVal("rg-tp-pct", c.take_profit_pct ?? 2.5);
+
   setChk("rg-radar-enabled", c.radar_enabled !== false);
-  setChk("rg-enable-spike", c.enable_spike_alert !== false);
+  setChk("rg-enable-spike-5m", c.enable_spike_5m_alert !== false);
+  setChk("rg-enable-spike-15m", c.enable_spike_15m_alert !== false);
   setChk("rg-enable-liq", c.enable_liq_alert !== false);
   setChk("rg-enable-cvd", c.enable_cvd_alert !== false);
   setChk("rg-enable-funding", c.enable_funding_alert !== false);
@@ -3379,14 +3465,7 @@ function _fillRadarSettingsForm(cfg) {
   setVal("rg-cvd-flow", c.cvd_big_flow_usd ?? 300000);
   setVal("rg-funding-pct", c.funding_abs_pct ?? 0.03);
   setVal("rg-funding-mins", c.funding_mins_window ?? 60);
-  setChk("rg-bodyguard-enabled", c.bodyguard_enabled !== false);
-  setChk("rg-bodyguard-auto-close", c.bodyguard_auto_close);
-  setVal("rg-sl-usd", c.hard_stop_loss_usd ?? 12);
-  setVal("rg-sl-pct", c.hard_stop_loss_pct ?? 1.5);
-  setVal("rg-tp-pct", c.take_profit_pct ?? 2.5);
-  setVal("rg-tr-act", c.trailing_activate_pct ?? 1.2);
-  setVal("rg-tr-cb", c.trailing_callback_pct ?? 0.4);
-  setVal("rg-daily-loss", c.daily_loss_limit_usd ?? 30);
+
   const badge = document.getElementById("rg-settings-badge");
   if (badge) {
     badge.textContent = c.guard_only_mode ? "🛡️ 辅助盯盘已开启" : "常规模式";
@@ -3424,7 +3503,9 @@ async function saveRadarGuardConfig(e) {
       .map((s) => s.trim())
       .filter(Boolean),
     cooldown_sec: Math.round(getNum("rg-cooldown-sec", 900)),
-    enable_spike_alert: getChk("rg-enable-spike"),
+    enable_spike_alert: getChk("rg-enable-spike-5m") || getChk("rg-enable-spike-15m"),
+    enable_spike_5m_alert: getChk("rg-enable-spike-5m"),
+    enable_spike_15m_alert: getChk("rg-enable-spike-15m"),
     spike_5m_pct: getNum("rg-spike-5m", 1.5),
     spike_15m_pct: getNum("rg-spike-15m", 2.5),
     enable_liq_alert: getChk("rg-enable-liq"),
@@ -3437,11 +3518,34 @@ async function saveRadarGuardConfig(e) {
     price_alerts: Array.isArray(prevCfg.price_alerts) ? prevCfg.price_alerts : [],
     bodyguard_enabled: getChk("rg-bodyguard-enabled"),
     bodyguard_auto_close: getChk("rg-bodyguard-auto-close"),
-    hard_stop_loss_usd: getNum("rg-sl-usd", 12),
-    hard_stop_loss_pct: getNum("rg-sl-pct", 1.5),
-    take_profit_pct: getNum("rg-tp-pct", 2.5),
+    bodyguard_takeover_notify: getChk("rg-takeover-notify"),
+    mute_when_flat: getChk("rg-mute-when-flat"),
+    quiet_hours_enabled: getChk("rg-quiet-enabled"),
+    quiet_start_hm: String(document.getElementById("rg-quiet-start")?.value || "23:30"),
+    quiet_end_hm: String(document.getElementById("rg-quiet-end")?.value || "08:00"),
+    quiet_hours_allow_position_alerts: getChk("rg-quiet-allow-pos"),
+    bodyguard_alert_cooldown_sec: Math.round(getNum("rg-bg-cooldown", 300)),
+    enable_loss_usd_alert: getChk("rg-en-loss-usd"),
+    hard_stop_loss_usd: getNum("rg-sl-usd", 50),
+    enable_loss_pct_alert: getChk("rg-en-loss-pct"),
+    hard_stop_loss_pct: getNum("rg-sl-pct", 2.0),
+    enable_trailing_usd_alert: getChk("rg-en-tr-usd"),
+    trailing_activate_usd: getNum("rg-tr-act-usd", 50),
+    trailing_drawdown_usd: getNum("rg-tr-dd-usd", 20),
+    enable_trailing_pct_alert: getChk("rg-en-tr-pct"),
     trailing_activate_pct: getNum("rg-tr-act", 1.2),
     trailing_callback_pct: getNum("rg-tr-cb", 0.4),
+    enable_profit_usd_alert: getChk("rg-en-profit-usd"),
+    take_profit_usd: getNum("rg-tp-usd", 100),
+    enable_profit_pct_alert: getChk("rg-en-profit-pct"),
+    take_profit_pct: getNum("rg-tp-pct", 2.5),
+    enable_account_dd_pct_alert: getChk("rg-en-acc-dd-pct"),
+    account_max_dd_pct: getNum("rg-acc-dd-pct", 5.0),
+    enable_account_dd_usd_alert: getChk("rg-en-acc-dd-usd"),
+    account_max_dd_usd: getNum("rg-acc-dd-usd", 100),
+    enable_total_upnl_loss_alert: getChk("rg-en-total-upnl-loss"),
+    total_upnl_loss_usd: getNum("rg-total-upnl-loss", 50),
+    enable_daily_loss_alert: getChk("rg-en-daily-loss"),
     daily_loss_limit_usd: getNum("rg-daily-loss", 30),
     position_overrides: prevCfg.position_overrides || {},
   };
@@ -3548,6 +3652,36 @@ function openCloseConfirmDialog(symbol, side, qty) {
   if (dlg && typeof dlg.showModal === "function") dlg.showModal();
 }
 
+async function resetRadarAccountPeak() {
+  try {
+    const res = await _authFetch("/api/radar-guard/reset-peak", { method: "POST" });
+    if (!res.ok) {
+      _showBannerError(await _readErrorDetail(res));
+      return;
+    }
+    const data = await res.json();
+    renderRadarGuard(data, lastConn);
+    const fb = document.getElementById("rg-feedback");
+    if (fb) fb.textContent = "✅ 已将当前净值设为新峰值基准";
+    fetchSnapshot();
+  } catch (err) {
+    _showBannerError(`重置峰值失败: ${err.message}`);
+  }
+}
+
+async function sendTestRadarAlert() {
+  const fb = document.getElementById("rg-feedback");
+  if (fb) fb.textContent = "正在发送测试通知…";
+  try {
+    const res = await _authFetch("/api/radar-guard/test-alert", { method: "POST" });
+    const data = await res.json();
+    if (fb) fb.textContent = data.ok ? `✅ ${data.detail}` : `⚠️ ${data.detail}`;
+    if (data.radar_guard) renderRadarGuard(data.radar_guard, lastConn);
+  } catch (err) {
+    if (fb) fb.textContent = `发送失败: ${err.message}`;
+  }
+}
+
 function openOverrideDialog(symbol) {
   _rgOverrideSymbol = symbol;
   const ov = _rgOverrideMap[symbol] || {};
@@ -3556,7 +3690,10 @@ function openOverrideDialog(symbol) {
   if (titleEl) titleEl.textContent = `逐仓保镖参数 · ${symbol}`;
   setOpt("rg-ov-sl-usd", ov.hard_stop_loss_usd);
   setOpt("rg-ov-sl-pct", ov.hard_stop_loss_pct);
+  setOpt("rg-ov-tp-usd", ov.take_profit_usd);
   setOpt("rg-ov-tp-pct", ov.take_profit_pct);
+  setOpt("rg-ov-tr-act-usd", ov.trailing_activate_usd);
+  setOpt("rg-ov-tr-dd-usd", ov.trailing_drawdown_usd);
   setOpt("rg-ov-tr-act", ov.trailing_activate_pct);
   setOpt("rg-ov-tr-cb", ov.trailing_callback_pct);
   const autoEl = document.getElementById("rg-ov-auto-close");
@@ -3583,6 +3720,12 @@ function _initRadarGuardBindings() {
   if (paForm) paForm.addEventListener("submit", submitPriceAlert);
   const clearBtn = document.getElementById("btn-clear-radar-events");
   if (clearBtn) clearBtn.addEventListener("click", clearRadarEvents);
+  const resetPeakBtn = document.getElementById("btn-reset-rg-peak");
+  if (resetPeakBtn) resetPeakBtn.addEventListener("click", resetRadarAccountPeak);
+  const quickResetPeakBtn = document.getElementById("btn-quick-reset-peak");
+  if (quickResetPeakBtn) quickResetPeakBtn.addEventListener("click", resetRadarAccountPeak);
+  const testAlertBtn = document.getElementById("btn-test-radar-alert");
+  if (testAlertBtn) testAlertBtn.addEventListener("click", sendTestRadarAlert);
 
   const section = document.getElementById("radar-guard-section");
   if (section) {
@@ -3643,7 +3786,10 @@ function _initRadarGuardBindings() {
         overridePayload = {
           hard_stop_loss_usd: optNum("rg-ov-sl-usd"),
           hard_stop_loss_pct: optNum("rg-ov-sl-pct"),
+          take_profit_usd: optNum("rg-ov-tp-usd"),
           take_profit_pct: optNum("rg-ov-tp-pct"),
+          trailing_activate_usd: optNum("rg-ov-tr-act-usd"),
+          trailing_drawdown_usd: optNum("rg-ov-tr-dd-usd"),
           trailing_activate_pct: optNum("rg-ov-tr-act"),
           trailing_callback_pct: optNum("rg-ov-tr-cb"),
           auto_close: autoRaw === "true" ? true : autoRaw === "false" ? false : null,

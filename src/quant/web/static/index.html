@@ -12,7 +12,7 @@
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="Quant Monitor" />
-  <link rel="stylesheet" href="/static/styles.css?v=17" />
+  <link rel="stylesheet" href="/static/styles.css?v=18" />
 </head>
 <body data-active-view="overview">
   <div class="app-shell">
@@ -22,7 +22,7 @@
         <div class="brand-dot"></div>
         <div class="brand-copy">
           <h1>Quant Local Monitor</h1>
-          <span class="subtitle">Crypto 实时大盘追击 · 动量轮动 / 秒级突破 / 动态网格</span>
+          <span class="subtitle">Crypto 实时盯盘 · 行情异动雷达 / 手动持仓风控保镖</span>
         </div>
       </div>
 
@@ -43,11 +43,9 @@
     <section id="settings-panel" class="card settings-card hidden">
       <div class="settings-tabs" role="tablist" aria-label="设置">
         <button type="button" class="settings-tab active" data-tab="api">API 配置</button>
+        <button type="button" class="settings-tab" data-tab="radar">雷达/保镖</button>
         <button type="button" class="settings-tab" data-tab="risk">风控通知</button>
         <button type="button" class="settings-tab" data-tab="db">数据库</button>
-        <button type="button" class="settings-tab" data-tab="strategies">策略管理</button>
-        <button type="button" class="settings-tab" data-tab="params">策略参数</button>
-        <button type="button" class="settings-tab" data-tab="radar">雷达/保镖</button>
         <button type="button" class="settings-tab" data-tab="debug">调试接口</button>
       </div>
 
@@ -75,11 +73,6 @@
             <select id="market-type">
               <option value="future" selected>U本位永续合约 (Futures)</option>
             </select>
-          </label>
-
-          <label class="field">
-            <span>合约杠杆 (1x-20x)</span>
-            <input id="leverage" type="number" min="1" max="20" value="3" />
           </label>
 
           <label class="field">
@@ -252,164 +245,286 @@
         <div id="db-feedback" class="meta-text" style="margin-top:8px;"></div>
       </div>
 
-      <div id="settings-tab-strategies" class="settings-tab-pane hidden">
-        <div class="card-header">
-          <div>
-            <h2>策略显示与启用管理</h2>
-            <p class="hint">开启或关闭策略在主页面的显示；关闭策略会自动暂停并平掉该策略持仓，不影响后台行情采集与其余策略。</p>
-          </div>
-          <span id="strategy-manage-count" class="tag">0 / 0 显示中</span>
-        </div>
-        <div id="strategy-manage-list" class="strategy-manage-list"></div>
-      </div>
-
-      <div id="settings-tab-params" class="settings-tab-pane hidden">
-        <div class="card-header">
-          <div>
-            <h2 id="strategy-params-heading">策略核心参数与风控闸门配置</h2>
-            <p class="hint">参数受服务端 Pydantic 严格边界校验并持久化至数据库 <code>app_settings</code>；策略参数将在下次小时信号刷新生效，硬风控闸门即时生效。</p>
-          </div>
-          <span id="params-custom-badge" class="tag">默认基线</span>
-        </div>
-        <div id="params-group-pills" class="params-group-pills" role="tablist" aria-label="选择参数分组"></div>
-        <form id="strategy-params-form" class="params-form" aria-labelledby="strategy-params-heading" method="POST" action="/api/strategies/params" novalidate>
-          <fieldset id="params-fieldset" class="params-fieldset">
-            <legend id="params-fieldset-legend">策略参数</legend>
-            <p id="params-group-desc" class="hint params-group-desc">加载中…</p>
-            <div id="params-fields-grid" class="params-grid"></div>
-          </fieldset>
-          <div class="params-actions">
-            <div class="btn-group">
-              <button type="submit" id="btn-save-params" class="btn btn-primary btn-sm" data-op>保存参数</button>
-              <button type="button" id="btn-reset-params" class="btn btn-ghost btn-sm" data-op>恢复默认</button>
-            </div>
-            <div id="params-feedback" class="meta-text" role="status" aria-live="polite"></div>
-          </div>
-        </form>
-      </div>
-
       <div id="settings-tab-radar" class="settings-tab-pane hidden">
         <div class="card-header">
           <div>
-            <h2 id="radar-settings-heading">行情雷达与手动持仓风控保镖设置</h2>
-            <p class="hint">配置持久化至数据库 <code>app_settings</code>。保镖默认仅提醒不平仓；只有显式打开「自动平仓保镖」后，触发止损/止盈才会执行 <code>reduceOnly</code> 市价平仓。</p>
+            <h2 id="radar-settings-heading">行情雷达与手动持仓风控保镖精细设置</h2>
+            <p class="hint">每条通知规则独立开关、独立阈值（保存至数据库 <code>app_settings</code>）。默认仅提醒不自动下单；仅当显式开启「自动平仓保镖」时才执行 <code>reduceOnly</code> 市价平仓。</p>
           </div>
           <span id="rg-settings-badge" class="tag">待同步</span>
         </div>
         <form id="radar-guard-form" class="params-form" aria-labelledby="radar-settings-heading" novalidate>
           <fieldset class="params-fieldset">
-            <legend>1. 全局辅助盯盘模式（禁止策略自动开仓）</legend>
-            <div class="rg-switch-row">
-              <label class="switch-label" for="rg-guard-only">
-                <input id="rg-guard-only" type="checkbox" switch data-op />
-                <span>开启辅助盯盘模式（自动暂停所有策略且不平仓，屏蔽策略自动发单与 Reconcile 漂移修仓，不影响后台数据采集）</span>
-              </label>
+            <legend>1. 总控与通知频控</legend>
+            <div class="rg-rule-list">
+              <div class="rg-rule-row">
+                <label class="switch-label" for="rg-guard-only">
+                  <input id="rg-guard-only" type="checkbox" switch data-op />
+                  <span>辅助盯盘模式（暂停所有策略且不平仓，屏蔽策略自动发单与 Reconcile 漂移修仓）</span>
+                </label>
+              </div>
+              <div class="rg-rule-row">
+                <label class="switch-label" for="rg-bodyguard-enabled">
+                  <input id="rg-bodyguard-enabled" type="checkbox" switch data-op />
+                  <span>启用手动持仓与账户回撤保镖总开关</span>
+                </label>
+              </div>
+              <div class="rg-rule-row">
+                <label class="switch-label rg-danger-switch" for="rg-bodyguard-auto-close">
+                  <input id="rg-bodyguard-auto-close" type="checkbox" switch data-op />
+                  <span>自动平仓保镖（触发单仓止损/止盈/利润回撤后自动 reduceOnly 市价平仓，绝不开新仓）</span>
+                </label>
+              </div>
+              <div class="rg-rule-row">
+                <label class="switch-label" for="rg-takeover-notify">
+                  <input id="rg-takeover-notify" type="checkbox" switch data-op />
+                  <span>新仓位接管通知（手动开仓后发一条 Telegram 确认）</span>
+                </label>
+              </div>
+              <div class="rg-rule-row">
+                <label class="switch-label" for="rg-mute-when-flat">
+                  <input id="rg-mute-when-flat" type="checkbox" switch data-op />
+                  <span>空仓免打扰（检测到未开单 / 无持仓时，不发送任何提醒消息）</span>
+                </label>
+              </div>
+              <div class="rg-rule-row">
+                <label class="switch-label" for="rg-quiet-enabled">
+                  <input id="rg-quiet-enabled" type="checkbox" switch data-op />
+                  <span>夜间免打扰时段（默认不发异动雷达）</span>
+                </label>
+                <div class="rg-rule-inputs">
+                  <input id="rg-quiet-start" type="time" value="23:30" aria-label="免打扰开始时间" />
+                  <span class="meta-text">至</span>
+                  <input id="rg-quiet-end" type="time" value="08:00" aria-label="免打扰结束时间" />
+                </div>
+              </div>
+              <div class="rg-rule-row">
+                <label class="switch-label" for="rg-quiet-allow-pos">
+                  <input id="rg-quiet-allow-pos" type="checkbox" switch data-op />
+                  <span>夜间有持仓触线时仍允许叫醒（推荐开启）</span>
+                </label>
+              </div>
+              <div class="rg-rule-row">
+                <span class="rg-rule-label">保镖重复提醒冷却时间</span>
+                <div class="rg-rule-inputs">
+                  <input id="rg-bg-cooldown" type="number" min="10" max="86400" step="10" value="300" aria-label="保镖重复提醒冷却秒数" />
+                  <span class="unit">秒</span>
+                </div>
+              </div>
             </div>
           </fieldset>
 
           <fieldset class="params-fieldset">
-            <legend>2. 行情异动雷达（推送 Telegram，带防刷屏冷却）</legend>
-            <div class="rg-switch-grid">
+            <legend>2. 账户级最大回撤与总浮亏通知</legend>
+            <div class="rg-acc-settings-head">
+              <span id="rg-settings-acc-meta" class="meta-text">当前峰值：-- · 当前回撤：--</span>
+              <button type="button" id="btn-reset-rg-peak" class="btn btn-outline btn-sm" data-op>重置峰值基准</button>
+            </div>
+            <div class="rg-rule-list">
+              <div class="rg-rule-row">
+                <label class="switch-label" for="rg-en-acc-dd-pct">
+                  <input id="rg-en-acc-dd-pct" type="checkbox" switch data-op />
+                  <span>账户净值最大回撤 (%) 达标通知</span>
+                </label>
+                <div class="rg-rule-inputs">
+                  <span class="meta-text">≥</span>
+                  <input id="rg-acc-dd-pct" type="number" min="0.1" max="80" step="0.1" value="5" aria-label="账户最大回撤百分比" />
+                  <span class="unit">%</span>
+                </div>
+              </div>
+              <div class="rg-rule-row">
+                <label class="switch-label" for="rg-en-acc-dd-usd">
+                  <input id="rg-en-acc-dd-usd" type="checkbox" switch data-op />
+                  <span>账户净值最大回撤 (USDT) 达标通知</span>
+                </label>
+                <div class="rg-rule-inputs">
+                  <span class="meta-text">≥</span>
+                  <input id="rg-acc-dd-usd" type="number" min="0" max="1000000" step="10" value="100" aria-label="账户最大回撤金额" />
+                  <span class="unit">USDT</span>
+                </div>
+              </div>
+              <div class="rg-rule-row">
+                <label class="switch-label" for="rg-en-total-upnl-loss">
+                  <input id="rg-en-total-upnl-loss" type="checkbox" switch data-op />
+                  <span>全部持仓合计浮亏达标通知</span>
+                </label>
+                <div class="rg-rule-inputs">
+                  <span class="meta-text">≤ -</span>
+                  <input id="rg-total-upnl-loss" type="number" min="0" max="1000000" step="5" value="50" aria-label="全部持仓合计浮亏金额" />
+                  <span class="unit">USDT</span>
+                </div>
+              </div>
+              <div class="rg-rule-row">
+                <label class="switch-label" for="rg-en-daily-loss">
+                  <input id="rg-en-daily-loss" type="checkbox" switch data-op />
+                  <span>单日净值亏损红线通知（每日一次）</span>
+                </label>
+                <div class="rg-rule-inputs">
+                  <span class="meta-text">≤ -</span>
+                  <input id="rg-daily-loss" type="number" min="0" max="1000000" step="5" value="30" aria-label="单日亏损红线金额" />
+                  <span class="unit">USDT</span>
+                </div>
+              </div>
+            </div>
+          </fieldset>
+
+          <fieldset class="params-fieldset">
+            <legend>3. 单仓浮亏 / 利润最大回撤 / 浮盈通知</legend>
+            <div class="rg-rule-list">
+              <div class="rg-rule-row">
+                <label class="switch-label" for="rg-en-loss-usd">
+                  <input id="rg-en-loss-usd" type="checkbox" switch data-op />
+                  <span>单仓浮亏金额通知</span>
+                </label>
+                <div class="rg-rule-inputs">
+                  <span class="meta-text">≤ -</span>
+                  <input id="rg-sl-usd" type="number" min="0" max="1000000" step="5" value="50" aria-label="单仓浮亏金额" />
+                  <span class="unit">USDT</span>
+                </div>
+              </div>
+              <div class="rg-rule-row">
+                <label class="switch-label" for="rg-en-loss-pct">
+                  <input id="rg-en-loss-pct" type="checkbox" switch data-op />
+                  <span>单仓浮亏幅度通知</span>
+                </label>
+                <div class="rg-rule-inputs">
+                  <span class="meta-text">≤ -</span>
+                  <input id="rg-sl-pct" type="number" min="0" max="80" step="0.1" value="2.0" aria-label="单仓浮亏幅度" />
+                  <span class="unit">%</span>
+                </div>
+              </div>
+              <div class="rg-rule-row">
+                <label class="switch-label" for="rg-en-tr-usd">
+                  <input id="rg-en-tr-usd" type="checkbox" switch data-op />
+                  <span>单仓利润最大回撤（按金额）</span>
+                </label>
+                <div class="rg-rule-inputs">
+                  <span class="meta-text">赚满</span>
+                  <input id="rg-tr-act-usd" type="number" min="0" max="1000000" step="5" value="50" aria-label="利润回撤启动金额" />
+                  <span class="meta-text">回吐</span>
+                  <input id="rg-tr-dd-usd" type="number" min="0" max="1000000" step="5" value="20" aria-label="利润回撤触发金额" />
+                  <span class="unit">USDT</span>
+                </div>
+              </div>
+              <div class="rg-rule-row">
+                <label class="switch-label" for="rg-en-tr-pct">
+                  <input id="rg-en-tr-pct" type="checkbox" switch data-op />
+                  <span>单仓利润最大回撤（按幅度）</span>
+                </label>
+                <div class="rg-rule-inputs">
+                  <span class="meta-text">赚满</span>
+                  <input id="rg-tr-act" type="number" min="0" max="100" step="0.1" value="1.2" aria-label="利润回撤启动幅度" />
+                  <span class="meta-text">回撤</span>
+                  <input id="rg-tr-cb" type="number" min="0.05" max="50" step="0.05" value="0.4" aria-label="利润回撤触发幅度" />
+                  <span class="unit">%</span>
+                </div>
+              </div>
+              <div class="rg-rule-row">
+                <label class="switch-label" for="rg-en-profit-usd">
+                  <input id="rg-en-profit-usd" type="checkbox" switch data-op />
+                  <span>单仓浮盈金额达标通知</span>
+                </label>
+                <div class="rg-rule-inputs">
+                  <span class="meta-text">≥ +</span>
+                  <input id="rg-tp-usd" type="number" min="0" max="1000000" step="5" value="100" aria-label="单仓浮盈金额" />
+                  <span class="unit">USDT</span>
+                </div>
+              </div>
+              <div class="rg-rule-row">
+                <label class="switch-label" for="rg-en-profit-pct">
+                  <input id="rg-en-profit-pct" type="checkbox" switch data-op />
+                  <span>单仓浮盈幅度达标通知</span>
+                </label>
+                <div class="rg-rule-inputs">
+                  <span class="meta-text">≥ +</span>
+                  <input id="rg-tp-pct" type="number" min="0" max="200" step="0.1" value="2.5" aria-label="单仓浮盈幅度" />
+                  <span class="unit">%</span>
+                </div>
+              </div>
+            </div>
+          </fieldset>
+
+          <fieldset class="params-fieldset">
+            <legend>4. 行情异动雷达（按币种）</legend>
+            <div class="rg-settings-grid rg-radar-top">
               <label class="switch-label" for="rg-radar-enabled">
                 <input id="rg-radar-enabled" type="checkbox" switch data-op />
-                <span>启用异动雷达总开关</span>
+                <span>启用异动雷达</span>
               </label>
-              <label class="switch-label" for="rg-enable-spike">
-                <input id="rg-enable-spike" type="checkbox" switch data-op />
-                <span>急涨急跌插针提醒</span>
-              </label>
-              <label class="switch-label" for="rg-enable-liq">
-                <input id="rg-enable-liq" type="checkbox" switch data-op />
-                <span>5m 爆仓踩踏提醒</span>
-              </label>
-              <label class="switch-label" for="rg-enable-cvd">
-                <input id="rg-enable-cvd" type="checkbox" switch data-op />
-                <span>5m CVD / 大单净流提醒</span>
-              </label>
-              <label class="switch-label" for="rg-enable-funding">
-                <input id="rg-enable-funding" type="checkbox" switch data-op />
-                <span>极端资金费率提醒</span>
-              </label>
-            </div>
-            <div class="rg-settings-grid">
               <label class="field rg-field-wide">
                 <span>监控币种（逗号分隔，最多 20 个）</span>
                 <input id="rg-watch-symbols" type="text" placeholder="BTC/USDT, ETH/USDT, SOL/USDT, BNB/USDT, XRP/USDT" />
               </label>
               <label class="field">
-                <span>冷却时间 (秒)</span>
+                <span>雷达冷却 (秒)</span>
                 <input id="rg-cooldown-sec" type="number" min="30" max="86400" step="30" value="900" />
               </label>
-              <label class="field">
-                <span>5m 涨跌阈值 (%)</span>
-                <input id="rg-spike-5m" type="number" min="0.2" max="30" step="0.1" value="1.5" />
-              </label>
-              <label class="field">
-                <span>15m 涨跌阈值 (%)</span>
-                <input id="rg-spike-15m" type="number" min="0.3" max="50" step="0.1" value="2.5" />
-              </label>
-              <label class="field">
-                <span>5m 爆仓阈值 (USDT)</span>
-                <input id="rg-liq-5m" type="number" min="10000" max="500000000" step="10000" value="500000" />
-              </label>
-              <label class="field">
-                <span>5m 大单/CVD 阈值 (USDT)</span>
-                <input id="rg-cvd-flow" type="number" min="10000" max="500000000" step="10000" value="300000" />
-              </label>
-              <label class="field">
-                <span>极端资金费率阈值 (%)</span>
-                <input id="rg-funding-pct" type="number" min="0.005" max="1" step="0.005" value="0.03" />
-              </label>
-              <label class="field">
-                <span>临近结算窗口 (分钟)</span>
-                <input id="rg-funding-mins" type="number" min="5" max="480" step="5" value="60" />
-              </label>
             </div>
-          </fieldset>
-
-          <fieldset class="params-fieldset">
-            <legend>3. 手动持仓风控保镖（可选项，默认仅报警不自动下单）</legend>
-            <div class="rg-switch-grid">
-              <label class="switch-label" for="rg-bodyguard-enabled">
-                <input id="rg-bodyguard-enabled" type="checkbox" switch data-op />
-                <span>启用手动持仓盯盘追踪与提醒</span>
-              </label>
-              <label class="switch-label rg-danger-switch" for="rg-bodyguard-auto-close">
-                <input id="rg-bodyguard-auto-close" type="checkbox" switch data-op />
-                <span>自动平仓保镖（触发止盈/止损后自动 reduceOnly 市价平仓，绝不开新仓）</span>
-              </label>
-            </div>
-            <div class="rg-settings-grid">
-              <label class="field">
-                <span>硬止损金额 (USDT，0=关闭)</span>
-                <input id="rg-sl-usd" type="number" min="0" max="100000" step="1" value="12" />
-              </label>
-              <label class="field">
-                <span>硬止损幅度 (% ，0=关闭)</span>
-                <input id="rg-sl-pct" type="number" min="0" max="50" step="0.1" value="1.5" />
-              </label>
-              <label class="field">
-                <span>固定止盈幅度 (% ，0=关闭)</span>
-                <input id="rg-tp-pct" type="number" min="0" max="100" step="0.1" value="2.5" />
-              </label>
-              <label class="field">
-                <span>移动止盈启动幅度 (%)</span>
-                <input id="rg-tr-act" type="number" min="0" max="50" step="0.1" value="1.2" />
-              </label>
-              <label class="field">
-                <span>移动止盈回撤幅度 (%)</span>
-                <input id="rg-tr-cb" type="number" min="0.05" max="25" step="0.05" value="0.4" />
-              </label>
-              <label class="field">
-                <span>单日亏损红线提醒 (USDT，0=关闭)</span>
-                <input id="rg-daily-loss" type="number" min="0" max="100000" step="1" value="30" />
-              </label>
+            <div class="rg-rule-list">
+              <div class="rg-rule-row">
+                <label class="switch-label" for="rg-enable-spike-5m">
+                  <input id="rg-enable-spike-5m" type="checkbox" switch data-op />
+                  <span>5 分钟急涨急跌提醒</span>
+                </label>
+                <div class="rg-rule-inputs">
+                  <span class="meta-text">|涨跌| ≥</span>
+                  <input id="rg-spike-5m" type="number" min="0.2" max="30" step="0.1" value="1.5" aria-label="5分钟涨跌阈值" />
+                  <span class="unit">%</span>
+                </div>
+              </div>
+              <div class="rg-rule-row">
+                <label class="switch-label" for="rg-enable-spike-15m">
+                  <input id="rg-enable-spike-15m" type="checkbox" switch data-op />
+                  <span>15 分钟急涨急跌提醒</span>
+                </label>
+                <div class="rg-rule-inputs">
+                  <span class="meta-text">|涨跌| ≥</span>
+                  <input id="rg-spike-15m" type="number" min="0.3" max="50" step="0.1" value="2.5" aria-label="15分钟涨跌阈值" />
+                  <span class="unit">%</span>
+                </div>
+              </div>
+              <div class="rg-rule-row">
+                <label class="switch-label" for="rg-enable-liq">
+                  <input id="rg-enable-liq" type="checkbox" switch data-op />
+                  <span>5m 爆仓突增提醒</span>
+                </label>
+                <div class="rg-rule-inputs">
+                  <span class="meta-text">≥</span>
+                  <input id="rg-liq-5m" type="number" min="10000" max="500000000" step="10000" value="500000" aria-label="5m爆仓阈值" />
+                  <span class="unit">USDT</span>
+                </div>
+              </div>
+              <div class="rg-rule-row">
+                <label class="switch-label" for="rg-enable-cvd">
+                  <input id="rg-enable-cvd" type="checkbox" switch data-op />
+                  <span>5m 大单 / CVD 净流异动</span>
+                </label>
+                <div class="rg-rule-inputs">
+                  <span class="meta-text">≥</span>
+                  <input id="rg-cvd-flow" type="number" min="10000" max="500000000" step="10000" value="300000" aria-label="大单CVD阈值" />
+                  <span class="unit">USDT</span>
+                </div>
+              </div>
+              <div class="rg-rule-row">
+                <label class="switch-label" for="rg-enable-funding">
+                  <input id="rg-enable-funding" type="checkbox" switch data-op />
+                  <span>极端资金费率提醒</span>
+                </label>
+                <div class="rg-rule-inputs">
+                  <span class="meta-text">≥</span>
+                  <input id="rg-funding-pct" type="number" min="0.005" max="1" step="0.005" value="0.03" aria-label="资金费率阈值" />
+                  <span class="meta-text">% · 距结算 ≤</span>
+                  <input id="rg-funding-mins" type="number" min="5" max="480" step="5" value="60" aria-label="临近结算分钟数" />
+                  <span class="unit">分</span>
+                </div>
+              </div>
             </div>
           </fieldset>
 
           <div class="params-actions">
             <div class="btn-group">
-              <button type="submit" id="btn-save-radar-guard" class="btn btn-primary btn-sm" data-op>保存雷达与保镖设置</button>
+              <button type="submit" id="btn-save-radar-guard" class="btn btn-primary btn-sm" data-op>保存设置</button>
+              <button type="button" id="btn-test-radar-alert" class="btn btn-outline btn-sm" data-op>🧪 发送测试通知</button>
             </div>
             <div id="rg-feedback" class="meta-text" role="status" aria-live="polite"></div>
           </div>
@@ -495,12 +610,12 @@
         <span id="kpi-total-ret" class="kpi-sub mono">账户变动 --</span>
       </div>
       <div class="card kpi-card">
-        <span class="kpi-label">运行中策略盈亏 (Active PnL)</span>
+        <span class="kpi-label">持仓未实现盈亏 (USDT)</span>
         <div id="kpi-strategy-pnl" class="kpi-value mono">--</div>
-        <span id="kpi-strategy-sub" class="kpi-sub mono">仅统计运行中策略账本净盈亏与浮盈</span>
+        <span id="kpi-strategy-sub" class="kpi-sub mono">当前交易所持仓总浮盈亏</span>
       </div>
       <div class="card kpi-card">
-        <span class="kpi-label">今日净值变动 / 持仓浮盈</span>
+        <span class="kpi-label">账户峰值回撤</span>
         <div id="kpi-daily-pnl" class="kpi-value mono">--</div>
         <span id="kpi-daily-pct" class="kpi-sub mono">--</span>
       </div>
@@ -519,6 +634,7 @@
           <div class="rg-badges">
             <span id="rg-mode-badge" class="tag">常规策略模式</span>
             <span id="rg-bg-badge" class="tag">保镖：仅提醒</span>
+            <span id="rg-mute-badge" class="tag hidden">🔕 免打扰</span>
             <span id="rg-tg-badge" class="tag">Telegram 待配置</span>
           </div>
         </div>
@@ -527,7 +643,8 @@
             <input id="quick-guard-only-toggle" type="checkbox" switch data-op />
             <span>辅助盯盘(禁自动开仓)</span>
           </label>
-          <button type="button" id="btn-open-radar-settings" class="btn btn-outline btn-sm view-only">⚙️ 参数设置</button>
+          <button type="button" id="btn-quick-reset-peak" class="btn btn-ghost btn-sm" data-op>重置峰值</button>
+          <button type="button" id="btn-open-radar-settings" class="btn btn-outline btn-sm view-only">⚙️ 精细设置</button>
         </div>
       </div>
 
@@ -540,6 +657,24 @@
             </div>
             <span id="rg-pos-count" class="tag">0 持仓</span>
           </div>
+          <div id="rg-account-strip" class="rg-acc-strip">
+            <div class="rg-acc-stat">
+              <span class="mini-stat-label">账户峰值权益</span>
+              <strong id="rg-acc-peak" class="mono">--</strong>
+            </div>
+            <div class="rg-acc-stat">
+              <span class="mini-stat-label">当前最大回撤</span>
+              <strong id="rg-acc-dd" class="mono">--</strong>
+            </div>
+            <div class="rg-acc-stat">
+              <span class="mini-stat-label">全部持仓总浮盈亏</span>
+              <strong id="rg-acc-upnl" class="mono">--</strong>
+            </div>
+            <div class="rg-acc-stat">
+              <span class="mini-stat-label">今日净值变动</span>
+              <strong id="rg-acc-daily" class="mono">--</strong>
+            </div>
+          </div>
           <div tabindex="0" role="region" aria-label="保镖监控持仓" class="table-wrap rg-table-wrap">
             <table class="sticky-table sticky-first-col mobile-cards-table">
               <thead>
@@ -547,7 +682,7 @@
                   <th>合约</th>
                   <th>方向/杠杆</th>
                   <th class="num">开仓 / 标记价</th>
-                  <th class="num">浮盈 / 峰值</th>
+                  <th class="num">浮盈 / 峰值 / 回撤</th>
                   <th class="num">止损 / 止盈线</th>
                   <th>模式</th>
                   <th>操作</th>
@@ -579,80 +714,6 @@
           <div id="rg-price-alerts-list" class="rg-alert-chips"></div>
           <div id="rg-events-list" class="rg-events-list" aria-live="polite"></div>
         </div>
-      </div>
-    </section>
-
-    <!-- Portfolio Risk Exposure & Live Execution Drift Monitor -->
-    <section id="exposure-drift-section" class="two-col-grid exposure-drift-grid" data-mobile-view="overview">
-      <div class="card exposure-card">
-        <div class="card-header">
-          <div>
-            <h2>账户组合总风险敞口</h2>
-            <span id="exp-sub-meta" class="meta-text">跨策略实盘净轧差 · 自动排除影子模拟策略</span>
-          </div>
-          <div class="btn-group">
-            <span id="exp-lev-badge" class="tag">毛杠杆 0.00x</span>
-            <span id="exp-shadow-badge" class="tag tag-shadow hidden">👻 影子 0</span>
-          </div>
-        </div>
-        <div class="mini-stat-grid">
-          <div class="mini-stat-box">
-            <span class="mini-stat-label">策略毛敞口 / 净轧差</span>
-            <div id="exp-gross" class="mini-stat-val mono">$0</div>
-            <span id="exp-net-gross" class="mini-stat-sub mono">轧差 $0 (0.00x)</span>
-          </div>
-          <div class="mini-stat-box">
-            <span class="mini-stat-label">实盘多头 / 空头</span>
-            <div id="exp-long-short" class="mini-stat-val mono">$0 / $0</div>
-            <span id="exp-active-syms" class="mini-stat-sub mono">活跃币种 0</span>
-          </div>
-          <div class="mini-stat-box">
-            <span class="mini-stat-label">净美元敞口</span>
-            <div id="exp-net-dollar" class="mini-stat-val mono">$0</div>
-            <span id="exp-net-dollar-pct" class="mini-stat-sub mono">占权益 0.0%</span>
-          </div>
-          <div class="mini-stat-box">
-            <span class="mini-stat-label">净 Beta 敞口</span>
-            <div id="exp-net-beta" class="mini-stat-val mono">0.000β</div>
-            <span id="exp-net-beta-usd" class="mini-stat-sub mono">等效 $0</span>
-          </div>
-        </div>
-        <div class="exposure-footer">
-          <span id="exp-netted-meta" class="meta-text">对冲轧差币种：无</span>
-          <span id="exp-veto-meta" class="meta-text">硬风控闸门：0 次拦截</span>
-        </div>
-      </div>
-
-      <div class="card drift-card">
-        <div class="card-header">
-          <div>
-            <h2>实盘执行与回撤漂移监控</h2>
-            <span id="drift-checked-meta" class="meta-text">14日窗口 · 滑点 / Maker占比 / 回测回撤包络</span>
-          </div>
-          <div class="btn-group">
-            <span id="drift-status-badge" class="tag up">✅ 正常 (OK)</span>
-            <button type="button" id="btn-refresh-drift" class="btn btn-outline btn-sm view-only">立即检测</button>
-          </div>
-        </div>
-        <div class="mini-stat-grid mini-stat-grid-3">
-          <div class="mini-stat-box">
-            <span class="mini-stat-label">14日均值滑点</span>
-            <div id="drift-slip" class="mini-stat-val mono">0.0 bps</div>
-            <span id="drift-trades" class="mini-stat-sub mono">样本 0 笔 · 线 12/20</span>
-          </div>
-          <div class="mini-stat-box">
-            <span class="mini-stat-label">Maker 成交占比</span>
-            <div id="drift-maker" class="mini-stat-val mono">0.0%</div>
-            <span class="mini-stat-sub mono">预警 &lt;60% · 告警 &lt;40%</span>
-          </div>
-          <div class="mini-stat-box">
-            <span class="mini-stat-label">高摩擦币种</span>
-            <div id="drift-friction" class="mini-stat-val mono">0 个</div>
-            <span id="drift-friction-syms" class="mini-stat-sub mono">无异常摩擦币</span>
-          </div>
-        </div>
-        <div id="drift-dd-list" class="drift-dd-strip"></div>
-        <div id="drift-alerts-list" class="drift-alert-list"></div>
       </div>
     </section>
 
@@ -707,7 +768,6 @@
         </div>
         <div class="btn-group">
           <span id="reconcile-badge" class="tag">待对账</span>
-          <button id="btn-reconcile" type="button" class="btn btn-outline btn-sm">仓位对账</button>
         </div>
       </div>
       <div tabindex="0" role="region" aria-label="永续合约实时持仓" class="table-wrap">
@@ -755,35 +815,6 @@
       </div>
     </section>
 
-    <!-- Strategy Performance Attribution (SQLite 30-day ledger) -->
-    <section class="card" data-mobile-view="overview">
-      <div class="card-header">
-        <div>
-          <h2>策略实战归因统计 (近 30 天)</h2>
-          <span id="attribution-meta" class="meta-text">基于 SQLite 持久化真实成交记录</span>
-        </div>
-        <span id="maker-rate-badge" class="tag">Maker 成率 --</span>
-      </div>
-      <div tabindex="0" role="region" aria-label="策略实战归因统计" class="table-wrap">
-        <table id="attribution-table" class="sticky-table sticky-first-col mobile-cards-table">
-          <thead>
-            <tr>
-              <th>策略</th>
-              <th class="num">总成交 / 已平仓</th>
-              <th class="num">胜率</th>
-              <th class="num">盈亏比</th>
-              <th class="num">Maker 占比</th>
-              <th class="num">累计净盈亏 (USDT)</th>
-              <th class="num">手续费 (USDT)</th>
-            </tr>
-          </thead>
-          <tbody id="attribution-body">
-            <tr><td colspan="7" style="text-align:center;color:#94a3b8;padding:14px 0;">暂无已落盘成交记录（开启策略产生交易后自动归因）</td></tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
-
     <!-- Market Overview -->
     <section class="card" data-mobile-view="markets">
       <div class="card-header">
@@ -810,73 +841,6 @@
       </div>
     </section>
 
-    <!-- Strategy Execution & Logs -->
-    <section class="two-col-grid strategy-logs-grid">
-      <div class="card strategy-card" data-mobile-view="strategies">
-        <div class="card-header strategy-header-bar">
-          <div>
-            <h2>实时大盘策略执行引擎</h2>
-            <span id="alloc-total-summary" class="meta-text">每秒扫描真实盘口自动计算信号、追踪持仓与移动止盈</span>
-          </div>
-          <div class="btn-group strategy-btn-grid">
-            <button id="btn-testnet-order" class="btn btn-outline btn-sm" title="连接 Testnet 或实盘账户时同步向交易所发送真实订单">模拟盘API发单: 开启</button>
-            <button id="btn-start-all" class="btn btn-primary btn-sm">一键全开</button>
-            <button id="btn-start-agg" class="btn btn-outline btn-sm">全开激进</button>
-            <button
-              type="button"
-              id="btn-stop-all"
-              class="btn btn-ghost btn-sm"
-              interestfor="tip-stop-all"
-              aria-describedby="tip-stop-all"
-            >一键全平</button>
-            <div popover="hint" id="tip-stop-all" role="tooltip" class="btn-hint-popover">
-              <strong>一键全平</strong><br />仅平掉全部持仓并撤销当前挂单，<b>不暂停</b>运行中的策略（保留历史盈亏与后台数据采集）。
-            </div>
-            <button
-              type="button"
-              id="btn-flat-rest"
-              class="btn btn-outline btn-sm"
-              interestfor="tip-flat-rest"
-              aria-describedby="tip-flat-rest"
-            >🛋️ 一键躺平</button>
-            <div popover="hint" id="tip-flat-rest" role="tooltip" class="btn-hint-popover">
-              <strong>🛋️ 一键躺平</strong><br />平掉全部持仓、撤销全部挂单并<b>暂停所有策略</b>；保留历史盈亏，后台继续采集行情与指标数据。
-            </div>
-          </div>
-        </div>
-        <div id="strategy-filter-bar" class="filter-bar" role="group" aria-label="策略状态筛选">
-          <button type="button" class="filter-pill view-only active" data-filter="all">全部</button>
-          <button type="button" class="filter-pill view-only" data-filter="running">运行中</button>
-          <button type="button" class="filter-pill view-only" data-filter="paused">已暂停</button>
-        </div>
-        <div id="strategies-list" class="strategy-list"></div>
-      </div>
-
-      <div class="card logs-card" data-mobile-view="logs">
-        <div class="card-header">
-          <h2>实时成交与执行日志</h2>
-          <span class="meta-text">表头已冻结 · 悬停或点击任意行查看手续费与滑点明细</span>
-        </div>
-        <div class="logs-body-shell">
-          <div tabindex="0" role="region" aria-label="实时成交与执行日志" class="table-wrap logs-wrap">
-            <table id="logs-table" class="sticky-table sticky-first-col mobile-cards-table">
-              <thead>
-                <tr>
-                  <th>时间</th>
-                  <th>策略</th>
-                  <th>标的 / 方向</th>
-                  <th class="num">成交价 (USDT)</th>
-                  <th class="num">成交数量 (币)</th>
-                  <th class="num">盈亏 (USDT)</th>
-                  <th class="num">状态</th>
-                </tr>
-              </thead>
-              <tbody id="logs-body"></tbody>
-            </table>
-          </div>
-        </div>
-      </div>
-    </section>
   </div>
 
   <nav id="mobile-nav" class="mobile-nav" aria-label="移动端页面导航">
@@ -887,14 +851,6 @@
     <button type="button" class="mobile-nav-btn view-only" data-view="markets">
       <span class="mobile-nav-icon" aria-hidden="true">📈</span>
       <span>行情</span>
-    </button>
-    <button type="button" class="mobile-nav-btn view-only" data-view="strategies">
-      <span class="mobile-nav-icon" aria-hidden="true">🤖</span>
-      <span>策略</span>
-    </button>
-    <button type="button" class="mobile-nav-btn view-only" data-view="logs">
-      <span class="mobile-nav-icon" aria-hidden="true">🧾</span>
-      <span>日志</span>
     </button>
   </nav>
 
@@ -943,24 +899,36 @@
     <form id="rg-override-form" method="dialog" class="rg-override-form">
       <div class="rg-settings-grid">
         <label class="field">
-          <span>硬止损金额 (USDT)</span>
-          <input id="rg-ov-sl-usd" type="number" min="0" max="100000" step="1" placeholder="沿用全局" />
+          <span>浮亏金额线 (USDT)</span>
+          <input id="rg-ov-sl-usd" type="number" min="0" max="1000000" step="5" placeholder="沿用全局" />
         </label>
         <label class="field">
-          <span>硬止损幅度 (%)</span>
-          <input id="rg-ov-sl-pct" type="number" min="0" max="50" step="0.1" placeholder="沿用全局" />
+          <span>浮亏幅度线 (%)</span>
+          <input id="rg-ov-sl-pct" type="number" min="0" max="80" step="0.1" placeholder="沿用全局" />
         </label>
         <label class="field">
-          <span>固定止盈幅度 (%)</span>
-          <input id="rg-ov-tp-pct" type="number" min="0" max="100" step="0.1" placeholder="沿用全局" />
+          <span>浮盈金额线 (USDT)</span>
+          <input id="rg-ov-tp-usd" type="number" min="0" max="1000000" step="5" placeholder="沿用全局" />
         </label>
         <label class="field">
-          <span>移动止盈启动 (%)</span>
-          <input id="rg-ov-tr-act" type="number" min="0" max="50" step="0.1" placeholder="沿用全局" />
+          <span>浮盈幅度线 (%)</span>
+          <input id="rg-ov-tp-pct" type="number" min="0" max="200" step="0.1" placeholder="沿用全局" />
         </label>
         <label class="field">
-          <span>移动止盈回撤 (%)</span>
-          <input id="rg-ov-tr-cb" type="number" min="0.05" max="25" step="0.05" placeholder="沿用全局" />
+          <span>利润回撤启动 (USDT)</span>
+          <input id="rg-ov-tr-act-usd" type="number" min="0" max="1000000" step="5" placeholder="沿用全局" />
+        </label>
+        <label class="field">
+          <span>利润回撤触发 (USDT)</span>
+          <input id="rg-ov-tr-dd-usd" type="number" min="0" max="1000000" step="5" placeholder="沿用全局" />
+        </label>
+        <label class="field">
+          <span>利润回撤启动 (%)</span>
+          <input id="rg-ov-tr-act" type="number" min="0" max="100" step="0.1" placeholder="沿用全局" />
+        </label>
+        <label class="field">
+          <span>利润回撤触发 (%)</span>
+          <input id="rg-ov-tr-cb" type="number" min="0.05" max="50" step="0.05" placeholder="沿用全局" />
         </label>
         <label class="field">
           <span>本仓自动平仓模式</span>
@@ -979,6 +947,6 @@
     </form>
   </dialog>
 
-  <script src="/static/app.js?v=38"></script>
+  <script src="/static/app.js?v=39"></script>
 </body>
 </html>

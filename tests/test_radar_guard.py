@@ -464,3 +464,323 @@ def test_radar_guard_api_endpoints_and_html_presence(tmp_path: Path) -> None:
         'id="rg-override-dialog"',
     ):
         assert marker in html
+
+
+# ---------------------------------------------------------------------------
+# Granular Alert Rules & Account Drawdown Tracking
+# ---------------------------------------------------------------------------
+
+
+def test_granular_trailing_usd_profit_usd_loss_toggles_and_takeover() -> None:
+    # Takeover notify off by default -> no takeover noise event
+    eng = RadarGuardEngine(
+        RadarGuardConfig(
+            bodyguard_enabled=True,
+            bodyguard_auto_close=False,
+            bodyguard_takeover_notify=False,
+            enable_loss_usd_alert=True,
+            hard_stop_loss_usd=50.0,
+            enable_loss_pct_alert=False,  # pct disabled
+            enable_trailing_usd_alert=True,
+            trailing_activate_usd=60.0,
+            trailing_drawdown_usd=25.0,
+            enable_trailing_pct_alert=False,
+            enable_profit_usd_alert=False,
+            enable_profit_pct_alert=False,
+            enable_account_dd_pct_alert=False,
+            enable_total_upnl_loss_alert=False,
+            enable_daily_loss_alert=False,
+        )
+    )
+
+    def _mk_pos(mark: float, upnl: float) -> PositionItem:
+        return PositionItem(
+            symbol="ETH/USDT",
+            side="SHORT",
+            contracts=1.0,
+            entry_price=2000.0,
+            mark_price=mark,
+            liquidation_price=3000.0,
+            leverage=3,
+            unrealized_pnl=upnl,
+            margin_usdt=666.0,
+        )
+
+    # First sight reaches +$80 profit: arms USD trailing, NO takeover event
+    st1, ev1, cr1 = eng.evaluate_positions(100.0, [_mk_pos(1920.0, 80.0)])
+    assert ev1 == []
+    assert cr1 == []
+    assert st1[0].trailing_usd_armed is True
+    assert st1[0].drawdown_from_peak_usd == 0.0
+
+    # Retrace from +$80 -> +$50 (drawdown $30 >= $25) -> triggers trailing USD alert
+    st2, ev2, cr2 = eng.evaluate_positions(110.0, [_mk_pos(1950.0, 50.0)])
+    assert cr2 == []
+    assert st2[0].drawdown_from_peak_usd == 30.0
+    assert [e.category for e in ev2] == ["bodyguard_alert"]
+    assert "金额线" in ev2[0].detail
+
+    # Disable loss % and test big % loss with small USD loss -> stays silent
+    eng2 = RadarGuardEngine(
+        RadarGuardConfig(
+            bodyguard_enabled=True,
+            enable_loss_usd_alert=True,
+            hard_stop_loss_usd=50.0,
+            enable_loss_pct_alert=False,
+            hard_stop_loss_pct=1.0,
+            enable_trailing_usd_alert=False,
+            enable_trailing_pct_alert=False,
+            enable_profit_usd_alert=True,
+            take_profit_usd=40.0,
+            enable_account_dd_pct_alert=False,
+            enable_total_upnl_loss_alert=False,
+            enable_daily_loss_alert=False,
+        )
+    )
+    _, ev_small_usd, _ = eng2.evaluate_positions(100.0, [_mk_pos(2100.0, -10.0)])
+    assert ev_small_usd == []
+
+    # Hit floating profit USD target (+45 >= +40)
+    _, ev_tp_usd, _ = eng2.evaluate_positions(110.0, [_mk_pos(1955.0, 45.0)])
+    assert [e.category for e in ev_tp_usd] == ["bodyguard_alert"]
+    assert "浮盈达金额线" in ev_tp_usd[0].detail
+
+    # Disabling trailing_usd_alert suppresses USD pullback alert
+    eng3 = RadarGuardEngine(
+        RadarGuardConfig(
+            bodyguard_enabled=True,
+            enable_loss_usd_alert=False,
+            enable_loss_pct_alert=False,
+            enable_trailing_usd_alert=False,
+            trailing_activate_usd=20.0,
+            trailing_drawdown_usd=5.0,
+            enable_trailing_pct_alert=False,
+            enable_account_dd_pct_alert=False,
+            enable_total_upnl_loss_alert=False,
+            enable_daily_loss_alert=False,
+        )
+    )
+    eng3.evaluate_positions(100.0, [_mk_pos(1950.0, 50.0)])
+    _, ev_silent, _ = eng3.evaluate_positions(110.0, [_mk_pos(1980.0, 20.0)])
+    assert ev_silent == []
+
+
+def test_account_drawdown_total_upnl_reset_peak_test_alert_and_spike_split(
+    tmp_path: Path,
+) -> None:
+    st = _make_state(tmp_path)
+    st.update_radar_guard_config(
+        RadarGuardConfig(
+            bodyguard_enabled=True,
+            bodyguard_alert_cooldown_sec=300,
+            enable_account_dd_pct_alert=True,
+            account_max_dd_pct=3.0,
+            enable_account_dd_usd_alert=True,
+            account_max_dd_usd=200.0,
+            enable_total_upnl_loss_alert=True,
+            total_upnl_loss_usd=80.0,
+            enable_daily_loss_alert=False,
+            enable_loss_usd_alert=False,
+            enable_loss_pct_alert=False,
+            enable_trailing_usd_alert=False,
+            enable_trailing_pct_alert=False,
+            enable_spike_5m_alert=False,
+            enable_spike_15m_alert=True,
+            spike_5m_pct=1.0,
+            spike_15m_pct=5.0,
+        )
+    )
+
+    # Spike 5m disabled: +2% 5m jump stays silent
+    bars_5m = _sample_bars([100.0, 100.0, 100.0, 100.0, 100.0, 102.0])
+    ev_sp, _ = st._radar_guard.evaluate_radar(
+        now_mono=100.0,
+        prices={"BTC/USDT": 102.0},
+        micro_bars_by_sym={"BTC/USDT": bars_5m},
+    )
+    assert [e for e in ev_sp if e.category == "spike"] == []
+
+    # Set account peak at $10,000 then drop to $9,600 (-$400 / -4.0%) with total uPnL -$90
+    st._evaluate_radar_and_bodyguard(positions=[], daily_pnl_usd=0.0, total_equity=10_000.0)
+    pos_loss = PositionItem(
+        symbol="BTC/USDT",
+        side="LONG",
+        contracts=0.1,
+        entry_price=50_000.0,
+        mark_price=49_100.0,
+        liquidation_price=30_000.0,
+        leverage=3,
+        unrealized_pnl=-90.0,
+        margin_usdt=1636.0,
+    )
+    st._evaluate_radar_and_bodyguard(
+        positions=[pos_loss], daily_pnl_usd=-400.0, total_equity=9_600.0
+    )
+    snap = st.get_radar_guard_snapshot()
+    acc = snap["account_guard"]
+    assert acc["peak_equity"] == 10_000.0  # type: ignore[index]
+    assert acc["drawdown_usd"] == 400.0  # type: ignore[index]
+    assert acc["drawdown_pct"] == 4.0  # type: ignore[index]
+    assert acc["total_upnl_usd"] == -90.0  # type: ignore[index]
+    cats = {e["category"] for e in snap["events"]}  # type: ignore[index]
+    assert {"account_dd_pct", "account_dd_usd", "total_upnl_loss"}.issubset(cats)
+
+    # Reset peak via API
+    client = TestClient(create_app(state=st))
+    st._mode = "live"
+    st._cached_live_total_eq = 9_600.0
+    r_reset = client.post("/api/radar-guard/reset-peak")
+    assert r_reset.status_code == 200
+    assert r_reset.json()["account_guard"]["peak_equity"] == 9_600.0
+    assert r_reset.json()["account_guard"]["drawdown_usd"] == 0.0
+
+    # Test alert endpoint without webhook configured returns ok=False clearly
+    r_test = client.post("/api/radar-guard/test-alert")
+    assert r_test.status_code == 200
+    assert r_test.json()["ok"] is False
+
+    # With webhook configured sends test alert
+    st.update_risk_config(
+        RiskConfig(enabled=True, notify_alerts=True, webhook_url="https://example.com/hook")
+    )
+    st._notifier.notify_async = MagicMock()  # type: ignore[method-assign]
+    r_test2 = client.post("/api/radar-guard/test-alert")
+    assert r_test2.status_code == 200
+    assert r_test2.json()["ok"] is True
+    assert st._notifier.notify_async.call_count == 1
+
+
+# ---------------------------------------------------------------------------
+# Do-Not-Disturb: mute_when_flat & quiet_hours
+# ---------------------------------------------------------------------------
+
+
+def test_mute_when_flat_suppresses_radar_price_alert_and_account_dd(tmp_path: Path) -> None:
+    st = _make_state(tmp_path)
+    st.update_radar_guard_config(
+        RadarGuardConfig(
+            mute_when_flat=True,
+            spike_5m_pct=1.0,
+            enable_account_dd_pct_alert=True,
+            account_max_dd_pct=2.0,
+            price_alerts=[
+                PriceAlertRule(symbol="BTC/USDT", direction="above", target_price=50_000.0)
+            ],
+        )
+    )
+    bars = _sample_bars([50_000.0, 50_000.0, 50_000.0, 50_000.0, 50_000.0, 51_000.0])
+
+    # Flat: spike, one-shot price alert, and account DD are all muted and NOT consumed
+    ev_flat, chg_flat = st._radar_guard.evaluate_radar(
+        now_mono=100.0,
+        prices={"BTC/USDT": 51_000.0},
+        micro_bars_by_sym={"BTC/USDT": bars},
+        has_open_position=False,
+    )
+    assert ev_flat == []
+    assert chg_flat is False
+    assert st._radar_guard.get_config().price_alerts[0].enabled is True
+
+    st._radar_guard.evaluate_positions(100.0, [], total_equity=10_000.0)
+    _, ev_dd_flat, _ = st._radar_guard.evaluate_positions(110.0, [], total_equity=9_500.0)
+    assert ev_dd_flat == []
+
+    # Open position exists: radar spike & one-shot price alert fire normally!
+    ev_open, chg_open = st._radar_guard.evaluate_radar(
+        now_mono=120.0,
+        prices={"BTC/USDT": 51_000.0},
+        micro_bars_by_sym={"BTC/USDT": bars},
+        has_open_position=True,
+    )
+    cats_open = {e.category for e in ev_open}
+    assert {"spike", "price_alert"}.issubset(cats_open)
+    assert chg_open is True
+    assert st._radar_guard.get_config().price_alerts[0].enabled is False
+
+    # Persisted via config API
+    client = TestClient(create_app(state=st))
+    r_get = client.get("/api/radar-guard")
+    assert r_get.status_code == 200
+    assert r_get.json()["config"]["mute_when_flat"] is True
+    assert r_get.json()["mute_status"]["muted"] is True
+    assert r_get.json()["mute_status"]["reason"] == "空仓免打扰"
+
+
+def test_quiet_hours_cross_midnight_and_allow_position_wakeup(tmp_path: Path) -> None:
+    st = _make_state(tmp_path)
+    cfg = RadarGuardConfig(
+        quiet_hours_enabled=True,
+        quiet_start_hm="23:30",
+        quiet_end_hm="08:00",
+        quiet_hours_allow_position_alerts=True,
+        spike_5m_pct=1.0,
+        enable_loss_usd_alert=True,
+        hard_stop_loss_usd=50.0,
+        enable_loss_pct_alert=False,
+        enable_trailing_usd_alert=False,
+        enable_trailing_pct_alert=False,
+        enable_account_dd_pct_alert=False,
+        enable_total_upnl_loss_alert=False,
+        enable_daily_loss_alert=False,
+    )
+    eng = RadarGuardEngine(cfg)
+    bars = _sample_bars([100.0, 100.0, 100.0, 100.0, 100.0, 103.0])
+    pos = PositionItem(
+        symbol="ETH/USDT",
+        side="LONG",
+        contracts=1.0,
+        entry_price=2000.0,
+        mark_price=1920.0,
+        liquidation_price=1000.0,
+        leverage=3,
+        unrealized_pnl=-80.0,
+        margin_usdt=666.0,
+    )
+
+    # At 01:00 with allow_position_alerts=True: radar muted, position loss STILL wakes up
+    ev_r1, _ = eng.evaluate_radar(
+        now_mono=100.0,
+        prices={"BTC/USDT": 103.0},
+        micro_bars_by_sym={"BTC/USDT": bars},
+        has_open_position=True,
+        now_hm="01:00",
+    )
+    assert ev_r1 == []
+    _, ev_p1, _ = eng.evaluate_positions(100.0, [pos], now_hm="01:00")
+    assert [e.category for e in ev_p1] == ["bodyguard_alert"]
+
+    # At 01:00 with allow_position_alerts=False: both radar & position muted
+    cfg.quiet_hours_allow_position_alerts = False
+    eng2 = RadarGuardEngine(cfg)
+    ev_r2, _ = eng2.evaluate_radar(
+        now_mono=100.0,
+        prices={"BTC/USDT": 103.0},
+        micro_bars_by_sym={"BTC/USDT": bars},
+        has_open_position=True,
+        now_hm="01:00",
+    )
+    _, ev_p2, _ = eng2.evaluate_positions(100.0, [pos], now_hm="01:00")
+    assert ev_r2 == []
+    assert ev_p2 == []
+
+    # At 10:00 (outside quiet window): both fire normally
+    ev_r3, _ = eng2.evaluate_radar(
+        now_mono=200.0,
+        prices={"BTC/USDT": 103.0},
+        micro_bars_by_sym={"BTC/USDT": bars},
+        has_open_position=True,
+        now_hm="10:00",
+    )
+    _, ev_p3, _ = eng2.evaluate_positions(200.0, [pos], now_hm="10:00")
+    assert [e.category for e in ev_r3] == ["spike"]
+    assert [e.category for e in ev_p3] == ["bodyguard_alert"]
+
+    # API config round-trip persistence
+    client = TestClient(create_app(state=st))
+    payload = cfg.model_dump()
+    r_post = client.post("/api/radar-guard/config", json=payload)
+    assert r_post.status_code == 200
+    assert r_post.json()["config"]["quiet_hours_enabled"] is True
+    assert r_post.json()["config"]["quiet_start_hm"] == "23:30"
+    assert r_post.json()["config"]["quiet_end_hm"] == "08:00"
+    assert r_post.json()["config"]["quiet_hours_allow_position_alerts"] is False

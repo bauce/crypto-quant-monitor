@@ -41,7 +41,7 @@ def test_index_serves_html() -> None:
     assert resp.status_code == 200
     assert "Quant Local Monitor" in resp.text
     assert 'id="settings-panel" class="card settings-card hidden"' in resp.text
-    assert 'id="btn-start-all"' in resp.text
+    assert 'id="radar-guard-section"' in resp.text
 
 
 def test_snapshot_returns_demo_pnl_markets_and_strategies() -> None:

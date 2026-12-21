@@ -1953,10 +1953,58 @@ class DashboardState:
             "detail": f"已发送 reduceOnly 市价平仓 {norm_sym} {close_qty:g}",
         }
 
+    def reset_radar_account_peak(self) -> dict[str, object]:
+        cur_eq = (
+            float(self._cached_live_total_eq)
+            if self._mode == "live" and self._cached_live_total_eq > 0.0
+            else (
+                float(self._live_equity_history[-1].equity)
+                if self._mode == "live" and self._live_equity_history
+                else (
+                    float(self._equity_history[-1].equity)
+                    if self._equity_history
+                    else 0.0
+                )
+            )
+        )
+        res = self._radar_guard.reset_account_peak(cur_eq if cur_eq > 0.0 else None)
+        self._radar_guard.record_external_event(
+            symbol="",
+            category="peak_reset",
+            severity="info",
+            title="🔄 已重置账户最大回撤峰值基准",
+            detail=f"新峰值基准：${res['peak_equity']:,.2f}",
+        )
+        self._invalidate_snapshot_cache()
+        return self.get_radar_guard_snapshot()
+
+    def send_test_radar_alert(self) -> dict[str, object]:
+        cfg = self._risk_guard.config
+        if not cfg.webhook_url.strip():
+            return {
+                "ok": False,
+                "detail": "尚未配置 Webhook / Telegram Bot Token，请先到「风控通知」填写",
+            }
+        ev = self._radar_guard.record_external_event(
+            symbol="",
+            category="test_alert",
+            severity="info",
+            title="🧪 雷达与保镖测试通知",
+            detail="这是一条来自手动盯盘保镖的测试推送，收到即代表通知链路正常。",
+        )
+        self._notify_radar_event(ev)
+        self._invalidate_snapshot_cache()
+        return {
+            "ok": True,
+            "detail": "已发送测试通知到已配置的推送通道",
+            "radar_guard": self.get_radar_guard_snapshot(),
+        }
+
     def _evaluate_radar_and_bodyguard(
         self,
         positions: list[PositionItem] | None = None,
         daily_pnl_usd: float = 0.0,
+        total_equity: float = 0.0,
     ) -> None:
         now_mono = time.monotonic()
         cfg = self._radar_guard.get_config()
@@ -1978,12 +2026,16 @@ class DashboardState:
             prices_copy = dict(self._prices)
             funding_copy = dict(self._funding_rates_pct)
 
+        has_open_pos = bool(
+            positions and any(abs(float(p.contracts)) > 1e-8 for p in positions)
+        )
         radar_events, cfg_changed = self._radar_guard.evaluate_radar(
             now_mono=now_mono,
             prices=prices_copy,
             funding_rates_pct=funding_copy,
             micro_bars_by_sym=micro_bars,
             mins_to_funding=mins_to_funding,
+            has_open_position=has_open_pos,
         )
         if cfg_changed:
             self._save_radar_guard_config()
@@ -1996,6 +2048,7 @@ class DashboardState:
                 positions=positions,
                 daily_pnl_usd=daily_pnl_usd,
                 today_ymd=today_ymd(),
+                total_equity=total_equity,
             )
 
         for ev in radar_events + pos_events:
@@ -6618,6 +6671,7 @@ class DashboardState:
                 self._evaluate_radar_and_bodyguard(
                     positions=positions if self._market_type == "future" else [],
                     daily_pnl_usd=(total_eq - daily_base_cur),
+                    total_equity=total_eq,
                 )
                 self._maybe_alert_drift(now)
                 if self._tick_error is not None:
@@ -6692,7 +6746,9 @@ class DashboardState:
             new_eq = round(max(100.0, self._demo_base_equity + self._engine.total_strategy_pnl), 2)
             self._equity_history.append(EquityPoint(timestamp=_now_iso(), equity=new_eq))
             self._evaluate_risk_and_record(new_eq, self._engine.total_strategy_fees)
-            self._evaluate_radar_and_bodyguard(positions=None, daily_pnl_usd=0.0)
+            self._evaluate_radar_and_bodyguard(
+                positions=None, daily_pnl_usd=0.0, total_equity=new_eq
+            )
 
         eq_values = [pt.equity for pt in self._equity_history]
         total_eq = eq_values[-1]

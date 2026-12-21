@@ -18,11 +18,50 @@ import threading
 import uuid
 from collections import deque
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
-from quant.web.timeutil import format_hms, now_epoch_ms
+from quant.web.timeutil import display_tz, format_hms, now_epoch_ms
+
+_UNMUTED_CATEGORIES = frozenset(
+    {"test_alert", "guard_mode", "peak_reset", "bodyguard_closed", "bodyguard_close_error"}
+)
+_POSITION_RISK_CATEGORIES = frozenset(
+    {
+        "bodyguard_alert",
+        "bodyguard_close",
+        "bodyguard_takeover",
+        "total_upnl_loss",
+        "account_dd_pct",
+        "account_dd_usd",
+        "daily_loss",
+    }
+)
+
+
+def is_in_quiet_hours(now_hm: str, start_hm: str, end_hm: str) -> bool:
+    """Return True if local 'HH:MM' falls within [start_hm, end_hm), supporting cross-midnight."""
+    def _to_min(hm: str) -> int:
+        hh, mm = str(hm).split(":", 1)
+        return int(hh) * 60 + int(mm)
+
+    try:
+        cur = _to_min(now_hm)
+        st = _to_min(start_hm)
+        en = _to_min(end_hm)
+    except (ValueError, TypeError):
+        return False
+    if st == en:
+        return False
+    if st < en:
+        return st <= cur < en
+    return cur >= st or cur < en
+
+
+def _current_hm() -> str:
+    return datetime.now(display_tz()).strftime("%H:%M")
 
 DEFAULT_WATCH_SYMBOLS: list[str] = [
     "BTC/USDT",
@@ -86,11 +125,14 @@ class PriceAlertRule(BaseModel):
 
 
 class PositionRuleOverride(BaseModel):
-    hard_stop_loss_usd: float | None = Field(default=None, ge=0.0, le=100_000.0)
-    hard_stop_loss_pct: float | None = Field(default=None, ge=0.0, le=50.0)
-    take_profit_pct: float | None = Field(default=None, ge=0.0, le=100.0)
-    trailing_activate_pct: float | None = Field(default=None, ge=0.0, le=50.0)
-    trailing_callback_pct: float | None = Field(default=None, ge=0.05, le=25.0)
+    hard_stop_loss_usd: float | None = Field(default=None, ge=0.0, le=1_000_000.0)
+    hard_stop_loss_pct: float | None = Field(default=None, ge=0.0, le=80.0)
+    take_profit_usd: float | None = Field(default=None, ge=0.0, le=1_000_000.0)
+    take_profit_pct: float | None = Field(default=None, ge=0.0, le=200.0)
+    trailing_activate_usd: float | None = Field(default=None, ge=0.0, le=1_000_000.0)
+    trailing_drawdown_usd: float | None = Field(default=None, ge=0.0, le=1_000_000.0)
+    trailing_activate_pct: float | None = Field(default=None, ge=0.0, le=100.0)
+    trailing_callback_pct: float | None = Field(default=None, ge=0.05, le=50.0)
     auto_close: bool | None = None
 
 
@@ -103,6 +145,8 @@ class RadarGuardConfig(BaseModel):
     watch_symbols: list[str] = Field(default_factory=lambda: list(DEFAULT_WATCH_SYMBOLS))
     cooldown_sec: int = Field(default=900, ge=30, le=86_400)
     enable_spike_alert: bool = True
+    enable_spike_5m_alert: bool = True
+    enable_spike_15m_alert: bool = True
     spike_5m_pct: float = Field(default=1.5, ge=0.2, le=30.0)
     spike_15m_pct: float = Field(default=2.5, ge=0.3, le=50.0)
     enable_liq_alert: bool = True
@@ -114,15 +158,49 @@ class RadarGuardConfig(BaseModel):
     funding_mins_window: float = Field(default=60.0, ge=5.0, le=480.0)
     price_alerts: list[PriceAlertRule] = Field(default_factory=list)
 
-    # Module 3 (setting): manual position bodyguard (default alert-only)
+    # Module 3 (setting): granular manual position & account bodyguard (default alert-only)
     bodyguard_enabled: bool = True
     bodyguard_auto_close: bool = False
-    hard_stop_loss_usd: float = Field(default=12.0, ge=0.0, le=100_000.0)
-    hard_stop_loss_pct: float = Field(default=1.5, ge=0.0, le=50.0)
-    take_profit_pct: float = Field(default=2.5, ge=0.0, le=100.0)
-    trailing_activate_pct: float = Field(default=1.2, ge=0.0, le=50.0)
-    trailing_callback_pct: float = Field(default=0.4, ge=0.05, le=25.0)
-    daily_loss_limit_usd: float = Field(default=30.0, ge=0.0, le=100_000.0)
+    bodyguard_takeover_notify: bool = False
+    bodyguard_alert_cooldown_sec: int = Field(default=300, ge=10, le=86_400)
+
+    # Do-Not-Disturb settings
+    mute_when_flat: bool = False
+    quiet_hours_enabled: bool = False
+    quiet_start_hm: str = Field(default="23:30", pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    quiet_end_hm: str = Field(default="08:00", pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    quiet_hours_allow_position_alerts: bool = True
+
+    # Single-position floating loss
+    enable_loss_usd_alert: bool = True
+    hard_stop_loss_usd: float = Field(default=50.0, ge=0.0, le=1_000_000.0)
+    enable_loss_pct_alert: bool = True
+    hard_stop_loss_pct: float = Field(default=2.0, ge=0.0, le=80.0)
+
+    # Single-position peak profit drawdown (trailing)
+    enable_trailing_usd_alert: bool = True
+    trailing_activate_usd: float = Field(default=50.0, ge=0.0, le=1_000_000.0)
+    trailing_drawdown_usd: float = Field(default=20.0, ge=0.0, le=1_000_000.0)
+    enable_trailing_pct_alert: bool = True
+    trailing_activate_pct: float = Field(default=1.2, ge=0.0, le=100.0)
+    trailing_callback_pct: float = Field(default=0.4, ge=0.05, le=50.0)
+
+    # Single-position floating profit target
+    enable_profit_usd_alert: bool = False
+    take_profit_usd: float = Field(default=100.0, ge=0.0, le=1_000_000.0)
+    enable_profit_pct_alert: bool = False
+    take_profit_pct: float = Field(default=2.5, ge=0.0, le=200.0)
+
+    # Account-level max drawdown & total floating loss
+    enable_account_dd_pct_alert: bool = True
+    account_max_dd_pct: float = Field(default=5.0, ge=0.1, le=80.0)
+    enable_account_dd_usd_alert: bool = False
+    account_max_dd_usd: float = Field(default=100.0, ge=0.0, le=1_000_000.0)
+    enable_total_upnl_loss_alert: bool = True
+    total_upnl_loss_usd: float = Field(default=50.0, ge=0.0, le=1_000_000.0)
+    enable_daily_loss_alert: bool = True
+    daily_loss_limit_usd: float = Field(default=30.0, ge=0.0, le=1_000_000.0)
+
     position_overrides: dict[str, PositionRuleOverride] = Field(default_factory=dict)
 
     @field_validator("watch_symbols", mode="before")
@@ -181,7 +259,10 @@ class GuardedPositionStatus(BaseModel):
     pnl_pct: float
     peak_pnl_pct: float
     peak_unrealized_pnl: float
+    drawdown_from_peak_usd: float = 0.0
+    drawdown_from_peak_pct: float = 0.0
     trailing_armed: bool = False
+    trailing_usd_armed: bool = False
     stop_loss_price: float | None = None
     take_profit_price: float | None = None
     trailing_stop_price: float | None = None
@@ -217,6 +298,30 @@ class RadarGuardEngine:
         self._tracked_positions: dict[str, _TrackedPos] = {}
         self._last_guarded: list[GuardedPositionStatus] = []
         self._daily_loss_alert_day: str = ""
+        self._account_peak_equity: float = 0.0
+        self._account_current_equity: float = 0.0
+        self._account_total_upnl: float = 0.0
+        self._account_daily_pnl: float = 0.0
+
+    def reset_account_peak(self, current_equity: float | None = None) -> dict[str, float]:
+        """Reset account drawdown peak baseline to current equity and clear DD cooldowns."""
+        with self._lock:
+            eq = (
+                float(current_equity)
+                if current_equity is not None and current_equity > 0.0
+                else self._account_current_equity
+            )
+            if eq > 0.0:
+                self._account_current_equity = eq
+                self._account_peak_equity = eq
+            else:
+                self._account_peak_equity = 0.0
+            for k in ("acc_dd_pct", "acc_dd_usd", "acc_total_upnl"):
+                self._cooldowns.pop(k, None)
+            return {
+                "current_equity": round(self._account_current_equity, 2),
+                "peak_equity": round(self._account_peak_equity, 2),
+            }
 
     def get_config(self) -> RadarGuardConfig:
         with self._lock:
@@ -257,7 +362,10 @@ class RadarGuardEngine:
             if override is None or (
                 override.hard_stop_loss_usd is None
                 and override.hard_stop_loss_pct is None
+                and override.take_profit_usd is None
                 and override.take_profit_pct is None
+                and override.trailing_activate_usd is None
+                and override.trailing_drawdown_usd is None
                 and override.trailing_activate_pct is None
                 and override.trailing_callback_pct is None
                 and override.auto_close is None
@@ -342,6 +450,31 @@ class RadarGuardEngine:
             return None
         return ((latest_px / base_px) - 1.0) * 100.0
 
+    def should_mute_event(
+        self,
+        category: str,
+        has_open_position: bool,
+        now_hm: str | None = None,
+    ) -> tuple[bool, str]:
+        """Return `(muted, reason)` for a candidate alert category."""
+        if category in _UNMUTED_CATEGORIES:
+            return False, ""
+        with self._lock:
+            cfg = self._config
+            if cfg.mute_when_flat and not has_open_position:
+                return True, "空仓免打扰"
+            if cfg.quiet_hours_enabled:
+                hm = now_hm if now_hm is not None else _current_hm()
+                if is_in_quiet_hours(hm, cfg.quiet_start_hm, cfg.quiet_end_hm):
+                    if (
+                        cfg.quiet_hours_allow_position_alerts
+                        and has_open_position
+                        and category in _POSITION_RISK_CATEGORIES
+                    ):
+                        return False, ""
+                    return True, f"夜间免打扰({cfg.quiet_start_hm}-{cfg.quiet_end_hm})"
+        return False, ""
+
     def evaluate_radar(
         self,
         now_mono: float,
@@ -349,6 +482,8 @@ class RadarGuardEngine:
         funding_rates_pct: dict[str, float] | None = None,
         micro_bars_by_sym: dict[str, list[Any]] | None = None,
         mins_to_funding: float | None = None,
+        has_open_position: bool | None = None,
+        now_hm: str | None = None,
     ) -> tuple[list[RadarEvent], bool]:
         """Evaluate anomaly radar + custom price alerts.
 
@@ -371,6 +506,12 @@ class RadarGuardEngine:
 
         with self._lock:
             self._record_price_locked(now_mono, norm_prices)
+            if has_open_position is not None:
+                muted_radar, _ = self.should_mute_event(
+                    "spike", has_open_position=has_open_position, now_hm=now_hm
+                )
+                if muted_radar:
+                    return [], False
             cfg = self._config
             cd = float(cfg.cooldown_sec)
 
@@ -379,28 +520,40 @@ class RadarGuardEngine:
                     px = norm_prices.get(sym, 0.0)
                     bars = bars_map.get(sym, [])
 
-                    # 1. 5m / 15m price spike
-                    if cfg.enable_spike_alert:
+                    # 1. 5m / 15m price spike (independent toggles)
+                    if cfg.enable_spike_alert and (
+                        cfg.enable_spike_5m_alert or cfg.enable_spike_15m_alert
+                    ):
                         ret_5m: float | None = None
                         ret_15m: float | None = None
-                        if len(bars) >= 6:
-                            c0 = _bar_val(bars[-6], "close")
-                            c1 = _bar_val(bars[-1], "close")
-                            if c0 > 0 and c1 > 0:
-                                ret_5m = ((c1 / c0) - 1.0) * 100.0
-                        if ret_5m is None:
-                            ret_5m = self._fallback_ret_locked(sym, now_mono, 300.0, 60.0)
+                        if cfg.enable_spike_5m_alert:
+                            if len(bars) >= 6:
+                                c0 = _bar_val(bars[-6], "close")
+                                c1 = _bar_val(bars[-1], "close")
+                                if c0 > 0 and c1 > 0:
+                                    ret_5m = ((c1 / c0) - 1.0) * 100.0
+                            if ret_5m is None:
+                                ret_5m = self._fallback_ret_locked(sym, now_mono, 300.0, 60.0)
 
-                        if len(bars) >= 16:
-                            c0 = _bar_val(bars[-16], "close")
-                            c1 = _bar_val(bars[-1], "close")
-                            if c0 > 0 and c1 > 0:
-                                ret_15m = ((c1 / c0) - 1.0) * 100.0
-                        if ret_15m is None:
-                            ret_15m = self._fallback_ret_locked(sym, now_mono, 900.0, 300.0)
+                        if cfg.enable_spike_15m_alert:
+                            if len(bars) >= 16:
+                                c0 = _bar_val(bars[-16], "close")
+                                c1 = _bar_val(bars[-1], "close")
+                                if c0 > 0 and c1 > 0:
+                                    ret_15m = ((c1 / c0) - 1.0) * 100.0
+                            if ret_15m is None:
+                                ret_15m = self._fallback_ret_locked(sym, now_mono, 900.0, 300.0)
 
-                        hit_5m = ret_5m is not None and abs(ret_5m) >= cfg.spike_5m_pct
-                        hit_15m = ret_15m is not None and abs(ret_15m) >= cfg.spike_15m_pct
+                        hit_5m = (
+                            cfg.enable_spike_5m_alert
+                            and ret_5m is not None
+                            and abs(ret_5m) >= cfg.spike_5m_pct
+                        )
+                        hit_15m = (
+                            cfg.enable_spike_15m_alert
+                            and ret_15m is not None
+                            and abs(ret_15m) >= cfg.spike_15m_pct
+                        )
                         if (hit_5m or hit_15m) and self._cooldown_ready(
                             f"spike:{sym}", now_mono, cd
                         ):
@@ -561,8 +714,10 @@ class RadarGuardEngine:
         positions: list[Any],
         daily_pnl_usd: float = 0.0,
         today_ymd: str = "",
+        total_equity: float = 0.0,
+        now_hm: str | None = None,
     ) -> tuple[list[GuardedPositionStatus], list[RadarEvent], list[dict[str, object]]]:
-        """Evaluate live exchange positions against bodyguard rules.
+        """Evaluate live exchange positions & account drawdown against bodyguard rules.
 
         Returns `(guarded_statuses, emitted_events, close_requests)`.
         `close_requests` is strictly non-empty ONLY when `bodyguard_enabled=True`
@@ -574,7 +729,9 @@ class RadarGuardEngine:
 
         with self._lock:
             cfg = self._config
+            alert_cd = float(cfg.bodyguard_alert_cooldown_sec)
             active_syms: set[str] = set()
+            total_upnl = 0.0
 
             for pos in positions:
                 raw_sym = str(_pos_val(pos, "symbol", "") or "")
@@ -594,6 +751,7 @@ class RadarGuardEngine:
                 )
                 abs_qty = abs(contracts)
                 active_syms.add(sym)
+                total_upnl += upnl
 
                 sign = 1.0 if side == "LONG" else -1.0
                 pnl_pct = ((mark_price - entry_price) / entry_price) * 100.0 * sign
@@ -608,29 +766,33 @@ class RadarGuardEngine:
                         opened_at=format_hms(),
                     )
                     self._tracked_positions[sym] = tracked
-                    if cfg.bodyguard_enabled:
-                        ov_init = cfg.position_overrides.get(sym)
-                        init_auto = (
-                            ov_init.auto_close
-                            if ov_init is not None and ov_init.auto_close is not None
-                            else cfg.bodyguard_auto_close
+                    if cfg.bodyguard_enabled and cfg.bodyguard_takeover_notify:
+                        muted_tk, _ = self.should_mute_event(
+                            "bodyguard_takeover", has_open_position=True, now_hm=now_hm
                         )
-                        side_txt = "多" if side == "LONG" else "空"
-                        mode_txt = "自动平仓" if init_auto else "仅提醒"
-                        emitted.append(
-                            self._append_event(
-                                RadarEvent(
-                                    symbol=sym,
-                                    category="bodyguard_takeover",
-                                    severity="info",
-                                    title=f"🛡️ 保镖接管 {sym} {side_txt}仓",
-                                    detail=(
-                                        f"数量 {abs_qty:g} · 入场 {entry_price:g} · "
-                                        f"模式 {mode_txt}"
-                                    ),
+                        if not muted_tk:
+                            ov_init = cfg.position_overrides.get(sym)
+                            init_auto = (
+                                ov_init.auto_close
+                                if ov_init is not None and ov_init.auto_close is not None
+                                else cfg.bodyguard_auto_close
+                            )
+                            side_txt = "多" if side == "LONG" else "空"
+                            mode_txt = "自动平仓" if init_auto else "仅提醒"
+                            emitted.append(
+                                self._append_event(
+                                    RadarEvent(
+                                        symbol=sym,
+                                        category="bodyguard_takeover",
+                                        severity="info",
+                                        title=f"🛡️ 保镖接管 {sym} {side_txt}仓",
+                                        detail=(
+                                            f"数量 {abs_qty:g} · 入场 {entry_price:g} · "
+                                            f"模式 {mode_txt}"
+                                        ),
+                                    )
                                 )
                             )
-                        )
                 else:
                     tracked.entry_price = entry_price
                     if pnl_pct > tracked.peak_pnl_pct:
@@ -639,6 +801,25 @@ class RadarGuardEngine:
                         tracked.peak_unrealized_pnl = upnl
 
                 ov = cfg.position_overrides.get(sym)
+                sl_usd_on = cfg.enable_loss_usd_alert or (
+                    ov is not None and ov.hard_stop_loss_usd is not None
+                )
+                sl_pct_on = cfg.enable_loss_pct_alert or (
+                    ov is not None and ov.hard_stop_loss_pct is not None
+                )
+                tp_usd_on = cfg.enable_profit_usd_alert or (
+                    ov is not None and ov.take_profit_usd is not None
+                )
+                tp_pct_on = cfg.enable_profit_pct_alert or (
+                    ov is not None and ov.take_profit_pct is not None
+                )
+                tr_usd_on = cfg.enable_trailing_usd_alert or (
+                    ov is not None and ov.trailing_drawdown_usd is not None
+                )
+                tr_pct_on = cfg.enable_trailing_pct_alert or (
+                    ov is not None and ov.trailing_callback_pct is not None
+                )
+
                 sl_usd = (
                     ov.hard_stop_loss_usd
                     if ov is not None and ov.hard_stop_loss_usd is not None
@@ -649,10 +830,25 @@ class RadarGuardEngine:
                     if ov is not None and ov.hard_stop_loss_pct is not None
                     else cfg.hard_stop_loss_pct
                 )
+                tp_usd = (
+                    ov.take_profit_usd
+                    if ov is not None and ov.take_profit_usd is not None
+                    else cfg.take_profit_usd
+                )
                 tp_pct = (
                     ov.take_profit_pct
                     if ov is not None and ov.take_profit_pct is not None
                     else cfg.take_profit_pct
+                )
+                tr_act_usd = (
+                    ov.trailing_activate_usd
+                    if ov is not None and ov.trailing_activate_usd is not None
+                    else cfg.trailing_activate_usd
+                )
+                tr_dd_usd = (
+                    ov.trailing_drawdown_usd
+                    if ov is not None and ov.trailing_drawdown_usd is not None
+                    else cfg.trailing_drawdown_usd
                 )
                 tr_act = (
                     ov.trailing_activate_pct
@@ -670,15 +866,24 @@ class RadarGuardEngine:
                     else cfg.bodyguard_auto_close
                 )
 
-                trailing_armed = tr_act > 0.0 and tracked.peak_pnl_pct >= tr_act
+                dd_from_peak_usd = max(0.0, tracked.peak_unrealized_pnl - upnl)
+                dd_from_peak_pct = max(0.0, tracked.peak_pnl_pct - pnl_pct)
+                trailing_armed = tr_pct_on and tr_act > 0.0 and tracked.peak_pnl_pct >= tr_act
+                trailing_usd_armed = (
+                    tr_usd_on
+                    and tr_dd_usd > 0.0
+                    and tracked.peak_unrealized_pnl > 0.0
+                    and tracked.peak_unrealized_pnl >= tr_act_usd
+                )
+
                 sl_price = (
                     round(entry_price * (1.0 - sign * sl_pct / 100.0), 6)
-                    if sl_pct > 0.0
+                    if sl_pct_on and sl_pct > 0.0
                     else None
                 )
                 tp_price = (
                     round(entry_price * (1.0 + sign * tp_pct / 100.0), 6)
-                    if tp_pct > 0.0
+                    if tp_pct_on and tp_pct > 0.0
                     else None
                 )
                 trailing_stop_price = (
@@ -709,20 +914,29 @@ class RadarGuardEngine:
                 trigger_type = ""
                 trigger_reason = ""
                 if cfg.bodyguard_enabled:
-                    if sl_usd > 0.0 and upnl <= -sl_usd:
+                    if sl_usd_on and sl_usd > 0.0 and upnl <= -sl_usd:
                         trigger_type = "hard_sl_usd"
-                        trigger_reason = f"触发金额硬止损 ({upnl:+.2f} ≤ -{sl_usd:.2f} USDT)"
-                    elif sl_pct > 0.0 and pnl_pct <= -sl_pct:
+                        trigger_reason = f"单仓浮亏达金额线 ({upnl:+.2f} ≤ -{sl_usd:.2f} USDT)"
+                    elif sl_pct_on and sl_pct > 0.0 and pnl_pct <= -sl_pct:
                         trigger_type = "hard_sl_pct"
-                        trigger_reason = f"触发幅度硬止损 ({pnl_pct:+.2f}% ≤ -{sl_pct:.2f}%)"
-                    elif tp_pct > 0.0 and pnl_pct >= tp_pct:
-                        trigger_type = "take_profit"
-                        trigger_reason = f"触发固定止盈 ({pnl_pct:+.2f}% ≥ +{tp_pct:.2f}%)"
-                    elif trailing_armed and (tracked.peak_pnl_pct - pnl_pct) >= tr_cb:
-                        trigger_type = "trailing_tp"
+                        trigger_reason = f"单仓浮亏达幅度线 ({pnl_pct:+.2f}% ≤ -{sl_pct:.2f}%)"
+                    elif tp_usd_on and tp_usd > 0.0 and upnl >= tp_usd:
+                        trigger_type = "take_profit_usd"
+                        trigger_reason = f"单仓浮盈达金额线 ({upnl:+.2f} ≥ +{tp_usd:.2f} USDT)"
+                    elif tp_pct_on and tp_pct > 0.0 and pnl_pct >= tp_pct:
+                        trigger_type = "take_profit_pct"
+                        trigger_reason = f"单仓浮盈达幅度线 ({pnl_pct:+.2f}% ≥ +{tp_pct:.2f}%)"
+                    elif trailing_usd_armed and dd_from_peak_usd >= tr_dd_usd:
+                        trigger_type = "trailing_tp_usd"
                         trigger_reason = (
-                            f"触发移动止盈 (峰值 {tracked.peak_pnl_pct:+.2f}% "
-                            f"→ 当前 {pnl_pct:+.2f}%，回撤 {tracked.peak_pnl_pct - pnl_pct:.2f}%)"
+                            f"单仓利润回撤达金额线 (峰值 +{tracked.peak_unrealized_pnl:.2f} "
+                            f"→ 当前 {upnl:+.2f}，回吐 ${dd_from_peak_usd:.2f} ≥ ${tr_dd_usd:.2f})"
+                        )
+                    elif trailing_armed and dd_from_peak_pct >= tr_cb:
+                        trigger_type = "trailing_tp_pct"
+                        trigger_reason = (
+                            f"单仓利润回撤达幅度线 (峰值 {tracked.peak_pnl_pct:+.2f}% "
+                            f"→ 当前 {pnl_pct:+.2f}%，回撤 {dd_from_peak_pct:.2f}% ≥ {tr_cb:.2f}%)"
                         )
 
                 status_str = "monitoring" if cfg.bodyguard_enabled else "paused"
@@ -753,19 +967,24 @@ class RadarGuardEngine:
                             )
                     else:
                         status_str = "alert_triggered"
-                        if self._cooldown_ready(f"bg_alert:{sym}:{trigger_type}", now_mono, 60.0):
+                        muted_bg, _ = self.should_mute_event(
+                            "bodyguard_alert", has_open_position=True, now_hm=now_hm
+                        )
+                        if not muted_bg and self._cooldown_ready(
+                            f"bg_alert:{sym}:{trigger_type}", now_mono, alert_cd
+                        ):
                             emitted.append(
                                 self._append_event(
                                     RadarEvent(
                                         symbol=sym,
                                         category="bodyguard_alert",
                                         severity="warn",
-                                        title=f"⚠️ {sym} 持仓触线提醒（未开自动平仓）",
-                                        detail=f"{trigger_reason} · 请及时手动处理或开启自动平仓",
+                                        title=f"⚠️ {sym} 持仓触线提醒",
+                                        detail=f"{trigger_reason}（仅提醒，未开启自动平仓）",
                                     )
                                 )
                             )
-                elif trailing_armed:
+                elif trailing_armed or trailing_usd_armed:
                     status_str = "trailing_armed"
 
                 statuses.append(
@@ -780,7 +999,10 @@ class RadarGuardEngine:
                         pnl_pct=round(pnl_pct, 2),
                         peak_pnl_pct=round(tracked.peak_pnl_pct, 2),
                         peak_unrealized_pnl=round(tracked.peak_unrealized_pnl, 2),
+                        drawdown_from_peak_usd=round(dd_from_peak_usd, 2),
+                        drawdown_from_peak_pct=round(dd_from_peak_pct, 2),
                         trailing_armed=trailing_armed,
+                        trailing_usd_armed=trailing_usd_armed,
                         stop_loss_price=sl_price,
                         take_profit_price=tp_price,
                         trailing_stop_price=trailing_stop_price,
@@ -799,38 +1021,151 @@ class RadarGuardEngine:
                 if stale_sym not in active_syms:
                     self._tracked_positions.pop(stale_sym, None)
 
-            # Daily loss limit alert (once per day)
-            if (
-                cfg.bodyguard_enabled
-                and cfg.daily_loss_limit_usd > 0.0
-                and daily_pnl_usd <= -cfg.daily_loss_limit_usd
-                and today_ymd
-                and self._daily_loss_alert_day != today_ymd
-            ):
-                self._daily_loss_alert_day = today_ymd
-                emitted.append(
-                    self._append_event(
-                        RadarEvent(
-                            symbol="",
-                            category="daily_loss",
-                            severity="alert",
-                            title=f"🚨 单日亏损红线提醒 ({daily_pnl_usd:+.2f} USDT)",
-                            detail=(
-                                f"当日净值变动已达红线 -{cfg.daily_loss_limit_usd:.2f} USDT，"
-                                "建议立即停手复盘，避免情绪化扛单或报复性开仓。"
-                            ),
+            # Account-level drawdown & total floating loss metrics
+            if total_equity > 0.0:
+                self._account_current_equity = float(total_equity)
+                if float(total_equity) > self._account_peak_equity:
+                    self._account_peak_equity = float(total_equity)
+            self._account_total_upnl = round(total_upnl, 2)
+            self._account_daily_pnl = round(float(daily_pnl_usd), 2)
+
+            peak_eq = self._account_peak_equity
+            cur_eq = self._account_current_equity
+            acc_dd_usd = max(0.0, peak_eq - cur_eq) if peak_eq > 0.0 and cur_eq > 0.0 else 0.0
+            acc_dd_pct = (acc_dd_usd / peak_eq * 100.0) if peak_eq > 0.0 else 0.0
+
+            has_open_pos = len(statuses) > 0
+            if cfg.bodyguard_enabled:
+                muted_dd_pct, _ = self.should_mute_event(
+                    "account_dd_pct", has_open_position=has_open_pos, now_hm=now_hm
+                )
+                if (
+                    not muted_dd_pct
+                    and cfg.enable_account_dd_pct_alert
+                    and cfg.account_max_dd_pct > 0.0
+                    and acc_dd_pct >= cfg.account_max_dd_pct
+                    and self._cooldown_ready("acc_dd_pct", now_mono, alert_cd)
+                ):
+                    emitted.append(
+                        self._append_event(
+                            RadarEvent(
+                                symbol="",
+                                category="account_dd_pct",
+                                severity="alert",
+                                title=f"🚨 账户最大回撤告警 (-{acc_dd_pct:.2f}%)",
+                                detail=(
+                                    f"峰值 ${peak_eq:,.2f} → 当前 ${cur_eq:,.2f} "
+                                    f"(回撤 -${acc_dd_usd:,.2f} ≥ "
+                                    f"{cfg.account_max_dd_pct:.2f}%)"
+                                ),
+                            )
                         )
                     )
+                muted_dd_usd, _ = self.should_mute_event(
+                    "account_dd_usd", has_open_position=has_open_pos, now_hm=now_hm
                 )
+                if (
+                    not muted_dd_usd
+                    and cfg.enable_account_dd_usd_alert
+                    and cfg.account_max_dd_usd > 0.0
+                    and acc_dd_usd >= cfg.account_max_dd_usd
+                    and self._cooldown_ready("acc_dd_usd", now_mono, alert_cd)
+                ):
+                    emitted.append(
+                        self._append_event(
+                            RadarEvent(
+                                symbol="",
+                                category="account_dd_usd",
+                                severity="alert",
+                                title=f"🚨 账户回撤金额告警 (-${acc_dd_usd:,.2f})",
+                                detail=(
+                                    f"峰值 ${peak_eq:,.2f} → 当前 ${cur_eq:,.2f} "
+                                    f"(≥ 阈值 ${cfg.account_max_dd_usd:,.2f})"
+                                ),
+                            )
+                        )
+                    )
+                muted_upnl, _ = self.should_mute_event(
+                    "total_upnl_loss", has_open_position=has_open_pos, now_hm=now_hm
+                )
+                if (
+                    not muted_upnl
+                    and cfg.enable_total_upnl_loss_alert
+                    and cfg.total_upnl_loss_usd > 0.0
+                    and total_upnl <= -cfg.total_upnl_loss_usd
+                    and self._cooldown_ready("acc_total_upnl", now_mono, alert_cd)
+                ):
+                    emitted.append(
+                        self._append_event(
+                            RadarEvent(
+                                symbol="",
+                                category="total_upnl_loss",
+                                severity="alert",
+                                title=f"🚨 全部持仓合计浮亏告警 (${total_upnl:+.2f})",
+                                detail=(
+                                    f"当前 {len(statuses)} 个持仓总浮亏已达阈值 "
+                                    f"-${cfg.total_upnl_loss_usd:,.2f} USDT"
+                                ),
+                            )
+                        )
+                    )
+                # Daily loss limit alert (once per day)
+                muted_daily, _ = self.should_mute_event(
+                    "daily_loss", has_open_position=has_open_pos, now_hm=now_hm
+                )
+                if (
+                    not muted_daily
+                    and cfg.enable_daily_loss_alert
+                    and cfg.daily_loss_limit_usd > 0.0
+                    and daily_pnl_usd <= -cfg.daily_loss_limit_usd
+                    and today_ymd
+                    and self._daily_loss_alert_day != today_ymd
+                ):
+                    self._daily_loss_alert_day = today_ymd
+                    emitted.append(
+                        self._append_event(
+                            RadarEvent(
+                                symbol="",
+                                category="daily_loss",
+                                severity="alert",
+                                title=f"🚨 单日亏损红线提醒 ({daily_pnl_usd:+.2f} USDT)",
+                                detail=(
+                                    f"当日净值变动已达红线 -{cfg.daily_loss_limit_usd:.2f} USDT，"
+                                    "建议立即停手复盘，避免情绪化扛单。"
+                                ),
+                            )
+                        )
+                    )
 
             self._last_guarded = statuses
             return statuses, emitted, close_requests
 
     def snapshot_dict(self, webhook_configured: bool = False) -> dict[str, object]:
         with self._lock:
+            peak_eq = self._account_peak_equity
+            cur_eq = self._account_current_equity
+            dd_usd = max(0.0, peak_eq - cur_eq) if peak_eq > 0.0 and cur_eq > 0.0 else 0.0
+            dd_pct = (dd_usd / peak_eq * 100.0) if peak_eq > 0.0 else 0.0
+            has_open_pos = len(self._last_guarded) > 0
+            muted_now, mute_reason = self.should_mute_event(
+                "spike", has_open_position=has_open_pos
+            )
             return {
                 "config": self._config.model_dump(),
                 "guarded_positions": [p.model_dump() for p in self._last_guarded],
+                "account_guard": {
+                    "current_equity": round(cur_eq, 2),
+                    "peak_equity": round(peak_eq, 2),
+                    "drawdown_usd": round(dd_usd, 2),
+                    "drawdown_pct": round(dd_pct, 2),
+                    "total_upnl_usd": round(self._account_total_upnl, 2),
+                    "daily_pnl_usd": round(self._account_daily_pnl, 2),
+                },
+                "mute_status": {
+                    "muted": muted_now,
+                    "reason": mute_reason,
+                    "has_open_position": has_open_pos,
+                },
                 "events": [e.model_dump() for e in list(self._events)[:50]],
                 "webhook_configured": bool(webhook_configured),
             }

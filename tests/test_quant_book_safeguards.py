@@ -360,13 +360,11 @@ def test_strategy_params_api_validation_persistence_and_reset(tmp_path) -> None:
     )
     client = TestClient(create_app(state))
 
-    # Dashboard HTML exposes exposure/drift card & strategy params tab
+    # Dashboard HTML exposes radar/bodyguard workbench (legacy strategy UI removed)
     html = client.get("/").text
-    assert 'id="exposure-drift-section"' in html
-    assert 'id="drift-status-badge"' in html
-    assert 'id="settings-tab-params"' in html
-    assert 'id="strategy-params-form"' in html
-    assert 'data-tab="params"' in html
+    assert 'id="radar-guard-section"' in html
+    assert 'id="settings-tab-radar"' in html
+    assert 'data-tab="radar"' in html
 
     # GET returns all 4 parameter groups at clean baseline
     r_get = client.get("/api/strategies/params")

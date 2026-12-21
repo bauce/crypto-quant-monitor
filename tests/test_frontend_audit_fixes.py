@@ -54,21 +54,30 @@ def test_asset_cache_busters_and_sw_version_aligned() -> None:
     html = INDEX_HTML.read_text(encoding="utf-8")
     sw = SW_JS.read_text(encoding="utf-8")
 
-    assert "/static/styles.css?v=17" in html
-    assert "/static/app.js?v=38" in html
-    assert 'CACHE_NAME = "quant-monitor-shell-v11"' in sw
+    assert "/static/styles.css?v=18" in html
+    assert "/static/app.js?v=39" in html
+    assert 'CACHE_NAME = "quant-monitor-shell-v12"' in sw
     assert 'cache: "reload"' in sw
-    assert 'id="btn-flat-rest"' in html
-    assert 'data-tab="strategies"' in html
+    assert 'data-tab="radar"' in html
+    assert 'id="settings-tab-radar"' in html
+    assert 'id="radar-guard-section"' in html
     assert 'data-tab="debug"' in html
     assert 'id="settings-tab-debug"' in html
     assert 'id="btn-reset-debug-key"' in html
-    assert 'id="tip-stop-all"' in html
-    assert 'id="tip-flat-rest"' in html
+    for removed in (
+        'id="leverage"',
+        'id="strategies-list"',
+        'id="logs-body"',
+        'id="attribution-table"',
+        'id="exposure-drift-section"',
+        'data-tab="strategies"',
+        'data-tab="params"',
+    ):
+        assert removed not in html, f"Removed UI element still present: {removed}"
     api_tab_pos = html.index('id="settings-tab-api"')
     reset_pos = html.index('id="btn-reset-all"')
-    strategy_grid_pos = html.index('class="btn-group strategy-btn-grid"')
-    assert api_tab_pos < reset_pos < strategy_grid_pos
+    radar_pos = html.index('id="radar-guard-section"')
+    assert api_tab_pos < reset_pos < radar_pos
 
 
 def test_no_inline_event_handlers_in_html_or_js_templates() -> None:
