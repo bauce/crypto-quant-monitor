@@ -3942,7 +3942,16 @@ class DashboardState:
                                     self._last_intraday_prune_ts <= 0.0
                                     or (now_p - self._last_intraday_prune_ts) >= 86_400.0
                                 ):
-                                    self._db.prune_intraday_funding_snapshots(keep_days=90)
+                                    try:
+                                        keep_days = int(
+                                            os.environ.get("QUANT_INTRADAY_KEEP_DAYS", "365")
+                                        )
+                                    except ValueError:
+                                        keep_days = 365
+                                    if keep_days > 0:
+                                        self._db.prune_intraday_funding_snapshots(
+                                            keep_days=keep_days
+                                        )
                                     self._last_intraday_prune_ts = now_p
                             except Exception:  # noqa: BLE001
                                 pass

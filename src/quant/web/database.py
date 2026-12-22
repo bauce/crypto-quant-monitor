@@ -875,8 +875,10 @@ class Database:
                 ).scalar()
         return int(cnt or 0)
 
-    def prune_intraday_funding_snapshots(self, keep_days: int = 90) -> int:
-        cutoff_ms = int((time.time() - max(1, keep_days) * 86_400) * 1000)
+    def prune_intraday_funding_snapshots(self, keep_days: int = 365) -> int:
+        if keep_days <= 0:
+            return 0
+        cutoff_ms = int((time.time() - keep_days * 86_400) * 1000)
         with self._lock:
             with self._engine.begin() as conn:
                 res = conn.execute(
