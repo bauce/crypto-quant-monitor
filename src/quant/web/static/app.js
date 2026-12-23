@@ -450,10 +450,10 @@ function renderSnapshot(data) {
 
   const orderBtn = document.getElementById("btn-testnet-order");
   if (orderBtn) {
-    orderBtn.disabled = _isLocked();
+    orderBtn.disabled = _isLocked() || conn.collection_only;
     const isLiveReal = conn.mode === "live" && !conn.sandbox;
     const prefix = isLiveReal ? "实盘API发单" : "模拟盘API发单";
-    orderBtn.textContent = `${prefix}: ${conn.testnet_auto_order ? "开启" : "关闭"}`;
+    orderBtn.textContent = conn.collection_only ? "仅采集 · 自动发单已暂停" : `${prefix}: ${conn.testnet_auto_order ? "开启" : "关闭"}`;
   }
 
   _syncErrorBanner(conn);
@@ -590,7 +590,10 @@ function renderSnapshot(data) {
     const recBadge = document.getElementById("reconcile-badge");
     const recBtn = document.getElementById("btn-reconcile");
     if (recBadge) {
-      if (conn.guard_only_mode) {
+      if (conn.collection_only) {
+        recBadge.textContent = "仅采集 · 自动保护暂停";
+        recBadge.className = "tag tag-warn";
+      } else if (conn.guard_only_mode) {
         recBadge.textContent = "🛡️ 辅助盯盘(免修仓)";
         recBadge.className = "tag tag-warn";
       } else {
@@ -616,7 +619,7 @@ function renderSnapshot(data) {
       recBtn.dataset.repair = "1";
       if (recBtn.dataset.busy !== "1") {
         recBtn.textContent = "仓位对账/修复";
-        recBtn.disabled = _isLocked();
+        recBtn.disabled = _isLocked() || conn.collection_only;
       }
     }
     if (positions.length === 0) {
@@ -1818,7 +1821,7 @@ const _OP_BUTTON_IDS = [
   "btn-connect", "btn-disconnect", "btn-reconcile", "btn-testnet-order",
   "btn-save-risk", "btn-reset-risk", "btn-sync-risk-baseline", "btn-test-webhook", "btn-restart-server",
   "btn-save-db", "btn-save-params", "btn-reset-params", "btn-reset-debug-key",
-  "btn-save-radar-guard", "btn-add-price-alert", "btn-clear-radar-events", "quick-guard-only-toggle",
+  "btn-save-radar-guard", "btn-add-price-alert", "btn-clear-radar-events", "quick-guard-only-toggle", "collection-only-toggle",
   "btn-reset-rg-peak", "btn-quick-reset-peak", "btn-test-radar-alert",
 ];
 
@@ -2200,12 +2203,19 @@ async function loadRiskStatus() {
     const st = await resp.json();
     const badge = document.getElementById("risk-status-badge");
     const meta = document.getElementById("risk-metrics-meta");
-    if (badge) {
+    const collecting = Boolean(lastConn?.collection_only);
+    if (badge && collecting) {
+      badge.textContent = "仅采集 · 自动保护暂停";
+      badge.className = "tag tag-warn";
+      badge.title = "风控指标未更新，自动平仓和推送已暂停";
+    } else if (badge) {
       badge.textContent = st.tripped ? "⛔ 已触发熔断" : "风控正常";
       badge.className = st.tripped ? "tag down" : "tag up";
       badge.title = st.tripped ? (st.trip_reason || "已触发账户级风控熔断") : "风控状态正常";
     }
-    if (meta) {
+    if (meta && collecting) {
+      meta.textContent = "权益继续记录，风控指标暂停更新";
+    } else if (meta) {
       const baseNote =
         Number(st.peak_equity || 0) > 0
           ? `（日初 $${Number(st.daily_start_equity || 0).toLocaleString(undefined, { maximumFractionDigits: 2 })} · 峰值 $${Number(st.peak_equity || 0).toLocaleString(undefined, { maximumFractionDigits: 2 })}）`
@@ -3221,7 +3231,13 @@ function renderRadarGuard(rg, conn) {
   const events = Array.isArray(latestRadarGuard.events) ? latestRadarGuard.events : [];
   const webhookOk = Boolean(latestRadarGuard.webhook_configured);
   const guardOnly = Boolean(cfg.guard_only_mode ?? (conn && conn.guard_only_mode));
-  const bgEnabled = cfg.bodyguard_enabled !== false;
+  const collecting = Boolean(latestRadarGuard.collection_only ?? conn?.collection_only);
+  const collectionToggle = document.getElementById("collection-only-toggle");
+  if (collectionToggle && !collectionToggle.dataset.busy) {
+    collectionToggle.checked = collecting;
+    collectionToggle.disabled = _isLocked();
+  }
+  const bgEnabled = !collecting && cfg.bodyguard_enabled !== false;
   const bgAuto = Boolean(cfg.bodyguard_auto_close);
   const lockedNow = _isLocked();
 
@@ -3232,8 +3248,8 @@ function renderRadarGuard(rg, conn) {
 
   const modeBadge = document.getElementById("rg-mode-badge");
   if (modeBadge) {
-    modeBadge.textContent = guardOnly ? "🛡️ 辅助盯盘模式（策略禁开仓）" : "常规策略模式";
-    modeBadge.className = guardOnly ? "tag tag-warn" : "tag";
+    modeBadge.textContent = collecting ? "仅采集 · 已静默 · 自动保护暂停" : guardOnly ? "🛡️ 辅助盯盘模式（策略禁开仓）" : "常规策略模式";
+    modeBadge.className = collecting || guardOnly ? "tag tag-warn" : "tag";
   }
   const bgBadge = document.getElementById("rg-bg-badge");
   if (bgBadge) {
@@ -3267,7 +3283,7 @@ function renderRadarGuard(rg, conn) {
   const quickToggle = document.getElementById("quick-guard-only-toggle");
   if (quickToggle) {
     quickToggle.checked = guardOnly;
-    quickToggle.disabled = lockedNow;
+    quickToggle.disabled = lockedNow || collecting;
   }
 
   const watchMeta = document.getElementById("rg-watch-meta");
@@ -3571,6 +3587,36 @@ async function saveRadarGuardConfig(e) {
   }
 }
 
+async function toggleCollectionOnly(event) {
+  const toggle = event.currentTarget;
+  const enabled = toggle.checked;
+  const message = enabled
+    ? "开启仅采集模式？所有推送、策略、自动修仓和自动平仓保护将暂停。已有仓位与挂单会保留，挂单仍可能成交。"
+    : "退出仅采集模式？通知和自动保护将按原配置恢复，已暂停的策略不会自动启动。";
+  if (!window.confirm(message)) {
+    toggle.checked = !enabled;
+    return;
+  }
+  toggle.dataset.busy = "1";
+  toggle.disabled = true;
+  try {
+    const res = await _authFetch("/api/radar-guard/collection-only", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled }),
+    });
+    if (!res.ok) throw new Error(await _readErrorDetail(res));
+    renderRadarGuard(await res.json(), lastConn);
+  } catch (err) {
+    toggle.checked = !enabled;
+    _showBannerError(`切换仅采集模式失败: ${err.message}`);
+  } finally {
+    delete toggle.dataset.busy;
+    toggle.disabled = _isLocked();
+    fetchSnapshot();
+  }
+}
+
 async function toggleGuardOnlyMode(enabled) {
   try {
     const res = await _authFetch("/api/radar-guard/mode", {
@@ -3714,6 +3760,7 @@ function _initRadarGuardBindings() {
   if (quickToggle) {
     quickToggle.addEventListener("change", () => toggleGuardOnlyMode(quickToggle.checked));
   }
+  document.getElementById("collection-only-toggle")?.addEventListener("change", toggleCollectionOnly);
   const rgForm = document.getElementById("radar-guard-form");
   if (rgForm) rgForm.addEventListener("submit", saveRadarGuardConfig);
   const paForm = document.getElementById("rg-price-alert-form");

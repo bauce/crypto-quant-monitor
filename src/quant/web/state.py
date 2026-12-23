@@ -335,6 +335,7 @@ class ConnectionStatus(BaseModel):
     runtime_restored: bool = False
     testnet_auto_order: bool = True
     guard_only_mode: bool = False
+    collection_only: bool = False
     masked_api_key: str = ""
     proxy: str | None = None
     market_source: str = "离线模拟数据"
@@ -1032,6 +1033,7 @@ class DashboardState:
             "last_liq_event": None,
         }
         self._risk_guard = AccountRiskGuard()
+        self._collection_only = False
         self._notifier = WebhookNotifier(proxy=self._proxy)
         self._radar_guard = RadarGuardEngine()
         self._user_ws: BinanceUserDataStream | None = None
@@ -1086,10 +1088,15 @@ class DashboardState:
             self._live_reset_epoch_ms = 0
 
         if auto_load_saved:
+            # Mute before reconnecting the user stream, then pause restored strategies.
+            self._collection_only = bool(self._db.get_setting("collection_only", False))
+            self._notifier.muted = self._collection_only
             self._load_saved_credentials()
             self._load_runtime_state()
             self._load_strategy_params()
             self._load_radar_guard_config()
+            if self._collection_only:
+                self._apply_collection_only(True)
 
     def _save_runtime_state(self, force: bool = False) -> None:
         """Persist enabled strategies, allocations, positions, and logs to the database.
@@ -1438,17 +1445,20 @@ class DashboardState:
             return self._connection_status()
 
     def toggle_strategy(self, strategy_id: str) -> StrategyItem | None:
-        if self._radar_guard.get_config().guard_only_mode:
-            target = next((s for s in self._engine.strategies if s.id == strategy_id), None)
-            if target is not None and target.status != "running":
-                raise ValueError("辅助盯盘模式已开启，禁止启动自动策略；请先关闭辅助盯盘模式")
-        updated = self._engine.toggle_strategy(
-            strategy_id, self._prices, exchange=self._exchange, is_sandbox=self._sandbox
-        )
-        if updated:
-            self._force_save_runtime_state()
-            self._invalidate_snapshot_cache()
-        return _to_strategy_item(updated) if updated else None
+        with self._step_lock:
+            if self._collection_only:
+                raise ValueError("仅采集模式下不能切换策略")
+            if self._radar_guard.get_config().guard_only_mode:
+                target = next((s for s in self._engine.strategies if s.id == strategy_id), None)
+                if target is not None and target.status != "running":
+                    raise ValueError("辅助盯盘模式已开启，禁止启动自动策略；请先关闭辅助盯盘模式")
+            updated = self._engine.toggle_strategy(
+                strategy_id, self._prices, exchange=self._exchange, is_sandbox=self._sandbox
+            )
+            if updated:
+                self._force_save_runtime_state()
+                self._invalidate_snapshot_cache()
+            return _to_strategy_item(updated) if updated else None
 
     def toggle_strategy_notify(self, strategy_id: str) -> StrategyItem | None:
         updated = self._engine.toggle_notify(strategy_id)
@@ -1760,9 +1770,9 @@ class DashboardState:
             saved = self._db.get_setting("radar_guard_config")
             if isinstance(saved, dict):
                 cfg = self._radar_guard.update_config(saved)
-                self._engine.guard_only_mode = bool(cfg.guard_only_mode)
+                self._engine.guard_only_mode = self._collection_only or cfg.guard_only_mode
             else:
-                self._engine.guard_only_mode = False
+                self._engine.guard_only_mode = self._collection_only
         except Exception as exc:  # noqa: BLE001
             logger.warning("Failed to load saved radar_guard_config: %s", exc)
 
@@ -1776,7 +1786,29 @@ class DashboardState:
 
     def get_radar_guard_snapshot(self) -> dict[str, object]:
         webhook_ok = bool(self._risk_guard.config.webhook_url.strip())
-        return self._radar_guard.snapshot_dict(webhook_configured=webhook_ok)
+        snapshot = self._radar_guard.snapshot_dict(webhook_configured=webhook_ok)
+        snapshot["collection_only"] = self._collection_only
+        return snapshot
+
+    def _apply_collection_only(self, enabled: bool) -> None:
+        self._collection_only = enabled
+        self._notifier.muted = enabled
+        self._engine.guard_only_mode = enabled or self._radar_guard.get_config().guard_only_mode
+        if enabled:
+            self._engine.pause_all_without_close()
+            self._notifier.clear_error()
+
+    def set_collection_only(self, enabled: bool) -> dict[str, object]:
+        # Serialize with the worker so no tick spans the mode change.
+        with self._step_lock:
+            if enabled != self._collection_only:
+                if enabled and self._has_inflight_engine_orders():
+                    raise ValueError("有策略订单正在执行，请在执行结束后重试")
+                self._db.set_setting("collection_only", enabled)
+                self._apply_collection_only(enabled)
+                self._force_save_runtime_state()
+                self._invalidate_snapshot_cache()
+            return self.get_radar_guard_snapshot()
 
     def update_radar_guard_config(
         self, raw: RadarGuardConfig | dict[str, object]
@@ -1785,7 +1817,7 @@ class DashboardState:
         cfg = self._radar_guard.update_config(raw)
         entered_guard_only = (not prev.guard_only_mode) and cfg.guard_only_mode
         exited_guard_only = prev.guard_only_mode and (not cfg.guard_only_mode)
-        self._engine.guard_only_mode = bool(cfg.guard_only_mode)
+        self._engine.guard_only_mode = self._collection_only or cfg.guard_only_mode
         if entered_guard_only:
             paused_n = self._engine.pause_all_without_close()
             self._connect_notice = (
@@ -1979,6 +2011,8 @@ class DashboardState:
         return self.get_radar_guard_snapshot()
 
     def send_test_radar_alert(self) -> dict[str, object]:
+        if self._collection_only:
+            return {"ok": False, "detail": "仅采集模式已禁止通知"}
         cfg = self._risk_guard.config
         if not cfg.webhook_url.strip():
             return {
@@ -2006,6 +2040,8 @@ class DashboardState:
         daily_pnl_usd: float = 0.0,
         total_equity: float = 0.0,
     ) -> None:
+        if self._collection_only:
+            return
         now_mono = time.monotonic()
         cfg = self._radar_guard.get_config()
         micro_bars: dict[str, list[object]] = {}
@@ -2062,24 +2098,34 @@ class DashboardState:
                 )
 
     def set_all_aggressive(self, running: bool) -> list[StrategyItem]:
-        if running and self._radar_guard.get_config().guard_only_mode:
-            raise ValueError("辅助盯盘模式已开启，禁止启动自动策略；请先关闭辅助盯盘模式")
-        self._engine.set_all_aggressive(
-            running, self._prices, exchange=self._exchange, is_sandbox=self._sandbox
-        )
-        self._force_save_runtime_state()
-        self._invalidate_snapshot_cache()
-        return [_to_strategy_item(s) for s in self._engine.strategies]
+        with self._step_lock:
+            if self._collection_only:
+                if running:
+                    raise ValueError("仅采集模式下不能启动策略")
+                return [_to_strategy_item(s) for s in self._engine.strategies]
+            if running and self._radar_guard.get_config().guard_only_mode:
+                raise ValueError("辅助盯盘模式已开启，禁止启动自动策略；请先关闭辅助盯盘模式")
+            self._engine.set_all_aggressive(
+                running, self._prices, exchange=self._exchange, is_sandbox=self._sandbox
+            )
+            self._force_save_runtime_state()
+            self._invalidate_snapshot_cache()
+            return [_to_strategy_item(s) for s in self._engine.strategies]
 
     def set_all_strategies(self, running: bool) -> list[StrategyItem]:
-        if running and self._radar_guard.get_config().guard_only_mode:
-            raise ValueError("辅助盯盘模式已开启，禁止启动自动策略；请先关闭辅助盯盘模式")
-        self._engine.set_all_strategies(
-            running, self._prices, exchange=self._exchange, is_sandbox=self._sandbox
-        )
-        self._force_save_runtime_state()
-        self._invalidate_snapshot_cache()
-        return [_to_strategy_item(s) for s in self._engine.strategies]
+        with self._step_lock:
+            if self._collection_only:
+                if running:
+                    raise ValueError("仅采集模式下不能启动策略")
+                return [_to_strategy_item(s) for s in self._engine.strategies]
+            if running and self._radar_guard.get_config().guard_only_mode:
+                raise ValueError("辅助盯盘模式已开启，禁止启动自动策略；请先关闭辅助盯盘模式")
+            self._engine.set_all_strategies(
+                running, self._prices, exchange=self._exchange, is_sandbox=self._sandbox
+            )
+            self._force_save_runtime_state()
+            self._invalidate_snapshot_cache()
+            return [_to_strategy_item(s) for s in self._engine.strategies]
 
     def _has_inflight_engine_orders(self) -> bool:
         """True while an async engine order thread may still hit the exchange."""
@@ -2679,6 +2725,9 @@ class DashboardState:
     def _evaluate_risk_and_record(
         self, total_equity: float, total_fees: float
     ) -> None:
+        if self._collection_only:
+            self._record_equity(total_equity, total_fees)
+            return
         if self._mode == "live":
             if total_equity <= 0.0:
                 self._live_zero_eq_streak += 1
@@ -2731,6 +2780,9 @@ class DashboardState:
                     level="ALERT",
                     min_interval_sec=30.0,
                 )
+        self._record_equity(total_equity, total_fees)
+
+    def _record_equity(self, total_equity: float, total_fees: float) -> None:
         try:
             wrote = self._db.record_equity(
                 mode=self._mode,
@@ -2980,6 +3032,8 @@ class DashboardState:
         return st
 
     def send_test_notification(self) -> tuple[bool, str]:
+        if self._collection_only:
+            return False, "仅采集模式已禁止通知"
         cfg = self._risk_guard.config
         norm_url, kind = self._notifier.normalize_url(cfg.webhook_url, cfg.webhook_type)
         if not norm_url:
@@ -3093,6 +3147,7 @@ class DashboardState:
             saved_locally=self._saved_locally,
             runtime_restored=self._runtime_restored,
             testnet_auto_order=self._engine.testnet_order_enabled,
+            collection_only=self._collection_only,
             guard_only_mode=self._radar_guard.get_config().guard_only_mode,
             masked_api_key=_mask_key(self._api_key) if self._api_key else "",
             proxy=self._proxy,
@@ -6162,11 +6217,14 @@ class DashboardState:
         self, positions: list[PositionItem], repair: bool = False
     ) -> ReconcileReport:
         """Reconcile strategy expected positions vs exchange positions; repair when enabled."""
-        if self._radar_guard.get_config().guard_only_mode:
+        if self._collection_only or self._radar_guard.get_config().guard_only_mode:
             rep = ReconcileReport(
                 status="OK",
                 mismatches=0,
-                summary="辅助盯盘模式：已停用策略自动对账与修仓（手动仓位由保镖接管）",
+                summary=(
+                    "仅采集模式，已停用对账与修仓" if self._collection_only
+                    else "辅助盯盘模式：已停用策略自动对账与修仓（手动仓位由保镖接管）"
+                ),
                 checked_at=_now_iso(),
             )
             self._last_reconcile_report = rep
@@ -6387,11 +6445,14 @@ class DashboardState:
 
     def reconcile_now(self, repair: bool = False) -> ReconcileReport:
         """Run immediate position reconciliation against connected futures account."""
-        if self._radar_guard.get_config().guard_only_mode:
+        if self._collection_only or self._radar_guard.get_config().guard_only_mode:
             rep = ReconcileReport(
                 status="OK",
                 mismatches=0,
-                summary="辅助盯盘模式：已停用策略自动对账与修仓（手动仓位由保镖接管）",
+                summary=(
+                    "仅采集模式，已停用对账与修仓" if self._collection_only
+                    else "辅助盯盘模式：已停用策略自动对账与修仓（手动仓位由保镖接管）"
+                ),
                 checked_at=_now_iso(),
             )
             self._last_reconcile_report = rep
@@ -6630,26 +6691,27 @@ class DashboardState:
                 # Risk must be evaluated BEFORE the tick: otherwise the very tick that
                 # breaches a limit still emits new opening orders.
                 self._evaluate_risk_and_record(total_eq, total_fees)
-                self._engine.on_market_tick(
-                    tick_prices,
-                    self._changes_24h,
-                    funding_rates_pct=funding_copy,
-                    futures_pro_targets=fpro_copy,
-                    futures_pro_crowding=fpro_crowding_copy,
-                    futures_pro_stops=fpro_stops_copy,
-                    fusion_targets=fusion_copy,
-                    macro_trend_targets=macro_copy,
-                    macro_trend_meta=macro_meta_copy,
-                    dip_buyer_targets=dip_copy,
-                    dip_buyer_meta=dip_meta_copy,
-                    cs_neutral_targets=cs50_copy,
-                    cs_neutral_meta=cs50_meta_copy,
-                    whale_signals=whale_copy,
-                    micro_closes_1m=self._collect_micro_closes_1m(),
-                    exchange=exchange,
-                    is_sandbox=self._sandbox,
-                    execution_gate=self._compute_micro_execution_gate(),
-                )
+                if not self._collection_only:
+                    self._engine.on_market_tick(
+                        tick_prices,
+                        self._changes_24h,
+                        funding_rates_pct=funding_copy,
+                        futures_pro_targets=fpro_copy,
+                        futures_pro_crowding=fpro_crowding_copy,
+                        futures_pro_stops=fpro_stops_copy,
+                        fusion_targets=fusion_copy,
+                        macro_trend_targets=macro_copy,
+                        macro_trend_meta=macro_meta_copy,
+                        dip_buyer_targets=dip_copy,
+                        dip_buyer_meta=dip_meta_copy,
+                        cs_neutral_targets=cs50_copy,
+                        cs_neutral_meta=cs50_meta_copy,
+                        whale_signals=whale_copy,
+                        micro_closes_1m=self._collect_micro_closes_1m(),
+                        exchange=exchange,
+                        is_sandbox=self._sandbox,
+                        execution_gate=self._compute_micro_execution_gate(),
+                    )
                 if self._market_type == "future":
                     pos_upnl_total = round(sum(float(p.unrealized_pnl) for p in positions), 2)
                     for b in balances:
@@ -6669,7 +6731,7 @@ class DashboardState:
                 ):
                     # _state_dirty：关键状态变更/上次持久化失败，绕过 10s 节流立即重试
                     self._save_runtime_state()
-                if self._market_type == "future":
+                if not self._collection_only and self._market_type == "future":
                     self._evaluate_liquidation_proximity(positions)
                 risk_st_cur = self._risk_guard.status()
                 daily_base_cur = (
@@ -6682,7 +6744,8 @@ class DashboardState:
                     daily_pnl_usd=(total_eq - daily_base_cur),
                     total_equity=total_eq,
                 )
-                self._maybe_alert_drift(now)
+                if not self._collection_only:
+                    self._maybe_alert_drift(now)
                 if self._tick_error is not None:
                     self._last_error = self._tick_error
                 elif self._notifier.last_error:
@@ -6726,26 +6789,27 @@ class DashboardState:
                 cs50_copy = dict(self._cs_neutral_targets)
                 cs50_meta_copy = dict(self._cs_neutral_meta)
                 whale_copy = dict(self._whale_signals)
-            self._engine.on_market_tick(
-                self._prices,
-                self._changes_24h,
-                funding_rates_pct=funding_copy,
-                futures_pro_targets=fpro_copy,
-                futures_pro_crowding=fpro_crowding_copy,
-                futures_pro_stops=fpro_stops_copy,
-                fusion_targets=fusion_copy,
-                macro_trend_targets=macro_copy,
-                macro_trend_meta=macro_meta_copy,
-                dip_buyer_targets=dip_copy,
-                dip_buyer_meta=dip_meta_copy,
-                cs_neutral_targets=cs50_copy,
-                cs_neutral_meta=cs50_meta_copy,
-                whale_signals=whale_copy,
-                micro_closes_1m=self._collect_micro_closes_1m(),
-                exchange=None,
-                is_sandbox=False,
-                execution_gate=self._compute_micro_execution_gate(),
-            )
+            if not self._collection_only:
+                self._engine.on_market_tick(
+                    self._prices,
+                    self._changes_24h,
+                    funding_rates_pct=funding_copy,
+                    futures_pro_targets=fpro_copy,
+                    futures_pro_crowding=fpro_crowding_copy,
+                    futures_pro_stops=fpro_stops_copy,
+                    fusion_targets=fusion_copy,
+                    macro_trend_targets=macro_copy,
+                    macro_trend_meta=macro_meta_copy,
+                    dip_buyer_targets=dip_copy,
+                    dip_buyer_meta=dip_meta_copy,
+                    cs_neutral_targets=cs50_copy,
+                    cs_neutral_meta=cs50_meta_copy,
+                    whale_signals=whale_copy,
+                    micro_closes_1m=self._collect_micro_closes_1m(),
+                    exchange=None,
+                    is_sandbox=False,
+                    execution_gate=self._compute_micro_execution_gate(),
+                )
             cur_trades = sum(s.trades_count for s in self._engine.strategies)
             if self._state_dirty or (
                 cur_trades != self._last_saved_trade_count

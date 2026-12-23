@@ -55,8 +55,8 @@ def test_asset_cache_busters_and_sw_version_aligned() -> None:
     sw = SW_JS.read_text(encoding="utf-8")
 
     assert "/static/styles.css?v=18" in html
-    assert "/static/app.js?v=39" in html
-    assert 'CACHE_NAME = "quant-monitor-shell-v12"' in sw
+    assert "/static/app.js?v=40" in html
+    assert 'CACHE_NAME = "quant-monitor-shell-v13"' in sw
     assert 'cache: "reload"' in sw
     assert 'data-tab="radar"' in html
     assert 'id="settings-tab-radar"' in html

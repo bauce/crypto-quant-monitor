@@ -784,3 +784,60 @@ def test_quiet_hours_cross_midnight_and_allow_position_wakeup(tmp_path: Path) ->
     assert r_post.json()["config"]["quiet_start_hm"] == "23:30"
     assert r_post.json()["config"]["quiet_end_hm"] == "08:00"
     assert r_post.json()["config"]["quiet_hours_allow_position_alerts"] is False
+
+
+def test_collection_only_pauses_silences_and_persists(tmp_path: Path) -> None:
+    st = _make_state(tmp_path)
+    st.toggle_strategy("macro-trend-majors")
+    client = TestClient(create_app(state=st))
+    endpoint = "/api/radar-guard/collection-only"
+    assert client.post(endpoint, json={"enabled": True}).json()["collection_only"]
+    assert all(s.status != "running" for s in st._engine.strategies)
+    with pytest.raises(ValueError, match="仅采集"):
+        st.set_all_strategies(True)
+    assert not st.send_test_notification()[0]
+    assert not st.send_test_radar_alert()["ok"]
+    assert not st._notifier.send_sync("https://example.invalid", {})[0]
+    assert not st._notifier.notify_async(
+        RiskConfig(webhook_url="https://example.invalid"), "key", "title", "body"
+    )
+    restored = _make_state(tmp_path, auto_load_saved=True)
+    assert restored._notifier.muted
+    assert restored._engine.guard_only_mode
+    assert restored.get_radar_guard_snapshot()["collection_only"]
+    restored.set_guard_only_mode(True)
+    restored.set_collection_only(False)
+    assert restored._engine.guard_only_mode
+    assert not restored._notifier.muted
+    assert all(s.status != "running" for s in restored._engine.strategies)
+
+
+def test_collection_only_keeps_live_data_without_orders(tmp_path: Path) -> None:
+    st = _make_state(tmp_path)
+    st.set_collection_only(True)
+    st._mode = "live"
+    st._market_type = "future"
+    st._exchange = MagicMock()
+    st._fetch_live_markets_and_balances = MagicMock(return_value=([], [], 100.0))
+    st._refresh_open_orders = MagicMock()
+    st._refresh_live_trades_async = MagicMock()
+    st._refresh_futures_pro_targets_async = MagicMock()
+    st._refresh_cs_neutral_targets_async = MagicMock()
+    st._refresh_cs50_prices_async = MagicMock()
+    st._refresh_whale_flow_async = MagicMock()
+    st._engine.on_market_tick = MagicMock()
+    st._risk_guard.evaluate = MagicMock()
+    st._radar_guard.evaluate_positions = MagicMock()
+    st._db.record_equity = MagicMock(return_value=True)
+    st._run_realtime_jobs = MagicMock()
+    snap = st.step_once()
+    assert snap.connection.collection_only
+    assert not snap.connection.last_error
+    st._db.record_equity.assert_called_once()
+    st._refresh_live_trades_async.assert_called_once()
+    st._refresh_cs50_prices_async.assert_called_once()
+    st._run_realtime_jobs.assert_called_once()
+    st._risk_guard.evaluate.assert_not_called()
+    st._engine.on_market_tick.assert_not_called()
+    st._radar_guard.evaluate_positions.assert_not_called()
+    st._exchange.create_order.assert_not_called()

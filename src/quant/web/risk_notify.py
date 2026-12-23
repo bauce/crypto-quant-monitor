@@ -317,6 +317,7 @@ class WebhookNotifier:
     def __init__(self, proxy: str | None = None) -> None:
         self._proxy = proxy.strip() if proxy and proxy.strip() else None
         self._lock = threading.Lock()
+        self.muted = False
         self._last_sent: dict[str, float] = {}
         self._sending: set[str] = set()
         self._last_error: str = ""
@@ -418,6 +419,8 @@ class WebhookNotifier:
         kind: str = "generic",
         timeout: float = 5.0,
     ) -> tuple[bool, str]:
+        if self.muted:
+            return False, "仅采集模式已禁止通知"
         clean_url = url.strip()
         if not clean_url:
             return False, "未配置 Webhook URL"
@@ -514,6 +517,8 @@ class WebhookNotifier:
         level: str = "INFO",
         min_interval_sec: float = 5.0,
     ) -> bool:
+        if self.muted:
+            return False
         norm_url, kind = self.normalize_url(config.webhook_url, config.webhook_type)
         if not norm_url:
             return False

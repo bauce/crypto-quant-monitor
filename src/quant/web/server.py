@@ -53,6 +53,10 @@ STATIC_DIR = Path(__file__).parent / "static"
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 
+class CollectionModeRequest(BaseModel):
+    enabled: bool
+
+
 class GuardModeRequest(BaseModel):
     guard_only_mode: bool
 
@@ -508,6 +512,13 @@ def create_app(state: DashboardState | None = None) -> FastAPI:
     @app.post("/api/radar-guard/config")
     def update_radar_guard_config(cfg: RadarGuardConfig) -> dict[str, object]:
         return dashboard_state.update_radar_guard_config(cfg)
+
+    @app.post("/api/radar-guard/collection-only")
+    def set_collection_only(req: CollectionModeRequest) -> dict[str, object]:
+        try:
+            return dashboard_state.set_collection_only(req.enabled)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/radar-guard/mode")
     def set_guard_only_mode(req: GuardModeRequest) -> dict[str, object]:
